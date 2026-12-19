@@ -70,6 +70,7 @@ const DEMO_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
 struct BackingPages {
     rsdp_pa: Option<u64>,
     hsave_pa: u64,
+    host_vmcb_pa: u64,
     vmcb1_pa: u64,
     vmcb2_pa: u64,
     iopm_pa: u64,
@@ -248,7 +249,8 @@ fn main() -> Status {
     let rsdp_pa = find_rsdp_pa();
 
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
-    let (Ok(hsave_ptr), Ok(vmcb1_ptr), Ok(vmcb2_ptr), Ok(iopm_ptr), Ok(npt_ptr)) = (
+    let (Ok(hsave_ptr), Ok(host_vmcb_ptr), Ok(vmcb1_ptr), Ok(vmcb2_ptr), Ok(iopm_ptr), Ok(npt_ptr)) = (
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
@@ -266,6 +268,7 @@ fn main() -> Status {
     // SAFETY: each pointer owns its freshly allocated contiguous 4 KiB pages.
     unsafe {
         core::ptr::write_bytes(hsave_ptr.as_ptr(), 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(host_vmcb_ptr.as_ptr(), 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(vmcb1_ptr.as_ptr(), 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(vmcb2_ptr.as_ptr(), 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(iopm_ptr.as_ptr(), 0, 3 * PAGE_SIZE as usize);
@@ -275,6 +278,7 @@ fn main() -> Status {
     let pages = BackingPages {
         rsdp_pa,
         hsave_pa: hsave_ptr.as_ptr() as u64,
+        host_vmcb_pa: host_vmcb_ptr.as_ptr() as u64,
         vmcb1_pa: vmcb1_ptr.as_ptr() as u64,
         vmcb2_pa: vmcb2_ptr.as_ptr() as u64,
         iopm_pa: iopm_ptr.as_ptr() as u64,
@@ -524,6 +528,14 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb2.enable_npt(npt2.phys);
     vmcb2.enable_iopm(pages.iopm_pa);
 
+    // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) so
+    // `vmrun_full` isolates them cleanly per slot.
+    // SAFETY: ring 0, SVM enabled, `vmcb1_pa` and `vmcb2_pa` are valid 4 KiB VMCBs.
+    unsafe {
+        svm::vmsave(pages.vmcb1_pa);
+        svm::vmsave(pages.vmcb2_pa);
+    }
+
     let mut regs1 = GuestRegs {
         rdx: u64::from(acpi_plat.pm1a_cnt_port),
         r8: scratch_1,
@@ -558,8 +570,8 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             (&mut *vmcb2, pages.vmcb2_pa, &mut regs2, &mut *shared2)
         };
 
-        // SAFETY: ring 0, IF=0, SVM enabled, valid initialized VMCB.
-        unsafe { svm::vmrun_with_regs(vmcb_pa, regs) };
+        // SAFETY: ring 0, IF=0, SVM enabled, distinct valid guest/host VMCBs.
+        unsafe { svm::vmrun_full(vmcb_pa, pages.host_vmcb_pa, regs) };
 
         let code = vmcb.exitcode();
         let rip = vmcb.rip();

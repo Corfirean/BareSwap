@@ -998,8 +998,73 @@ core::arch::global_asm!(
 );
 
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global bareswap_vmrun_full_trampoline",
+    "bareswap_vmrun_full_trampoline:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rdx", // [rsp + 16] = *mut GuestRegs
+    "push rsi", // [rsp + 8]  = host_vmcb_pa
+    "push rdi", // [rsp + 0]  = guest_vmcb_pa
+    "clgi",
+    "mov rax, [rsp + 8]",
+    "vmsave",
+    "mov rax, [rsp + 0]",
+    "vmload",
+    "mov rsi, [rsp + 16]",
+    "mov rbx, [rsi + 0x00]",
+    "mov rcx, [rsi + 0x08]",
+    "mov rdx, [rsi + 0x10]",
+    "mov rdi, [rsi + 0x20]",
+    "mov rbp, [rsi + 0x28]",
+    "mov r8,  [rsi + 0x30]",
+    "mov r9,  [rsi + 0x38]",
+    "mov r10, [rsi + 0x40]",
+    "mov r11, [rsi + 0x48]",
+    "mov r12, [rsi + 0x50]",
+    "mov r13, [rsi + 0x58]",
+    "mov r14, [rsi + 0x60]",
+    "mov r15, [rsi + 0x68]",
+    "mov rsi, [rsi + 0x18]",
+    "vmrun",
+    "mov rax, [rsp + 16]",
+    "mov [rax + 0x00], rbx",
+    "mov [rax + 0x08], rcx",
+    "mov [rax + 0x10], rdx",
+    "mov [rax + 0x18], rsi",
+    "mov [rax + 0x20], rdi",
+    "mov [rax + 0x28], rbp",
+    "mov [rax + 0x30], r8",
+    "mov [rax + 0x38], r9",
+    "mov [rax + 0x40], r10",
+    "mov [rax + 0x48], r11",
+    "mov [rax + 0x50], r12",
+    "mov [rax + 0x58], r13",
+    "mov [rax + 0x60], r14",
+    "mov [rax + 0x68], r15",
+    "mov rax, [rsp + 0]",
+    "vmsave",
+    "mov rax, [rsp + 8]",
+    "vmload",
+    "stgi",
+    "add rsp, 24",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+);
+
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 unsafe extern "sysv64" {
     fn bareswap_vmrun_trampoline(vmcb_pa: u64, regs: *mut GuestRegs);
+    fn bareswap_vmrun_full_trampoline(guest_vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRegs);
 }
 
 /// Enter guest mode via `vmrun`, saving and restoring host callee-saved
@@ -1015,6 +1080,26 @@ pub unsafe fn vmrun_with_regs(vmcb_pa: u64, regs: &mut GuestRegs) {
     // SAFETY: caller guarantees ring 0, IF=0, SVM enabled, and valid VMCB.
     unsafe {
         bareswap_vmrun_trampoline(vmcb_pa, regs);
+    }
+}
+
+/// Full AMD-V guest entry with `VMSAVE`/`VMLOAD` isolation of `FS`, `GS`,
+/// `TR`, `LDTR`, `KERNEL_GS_BASE`, and `SYSCALL`/`SYSENTER` MSRs across
+/// `guest_vmcb_pa` and `host_vmcb_pa` while `GIF=0`.
+///
+/// Required for real OS guests (Linux/Windows) so per-OS TLS, `swapgs`, and
+/// syscall MSRs never leak between slots or into the hypervisor.
+///
+/// # Safety
+/// Ring 0, interrupts disabled (`cli`), SVM enabled via [`enable_svm`], and
+/// both `guest_vmcb_pa` and `host_vmcb_pa` must point to distinct valid
+/// 4 KiB-aligned [`Vmcb`] pages (with `guest_vmcb_pa` seeded via [`vmsave`]
+/// or explicit segment/MSR writes before first entry).
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn vmrun_full(guest_vmcb_pa: u64, host_vmcb_pa: u64, regs: &mut GuestRegs) {
+    // SAFETY: caller guarantees ring 0, IF=0, SVM enabled, and distinct valid VMCBs.
+    unsafe {
+        bareswap_vmrun_full_trampoline(guest_vmcb_pa, host_vmcb_pa, regs);
     }
 }
 
