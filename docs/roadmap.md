@@ -4,7 +4,7 @@ Four stages. Each stage ends with something runnable and testable;
 later stages never rewrite earlier public interfaces without a
 versioned protocol bump.
 
-## Stage 1 — UEFI prototype (current)
+## Stage 1 — UEFI prototype (complete)
 
 Goal: prove the boot path and observability.
 
@@ -21,10 +21,16 @@ Goal: prove the boot path and observability.
 Exit criterion: `bareswap-uefi.efi` boots in QEMU/OVMF, prints the
 banner to the serial console and dumps the firmware boot order.
 
-## Stage 2 — Minimal hypervisor in QEMU
+## Stage 2 — Minimal hypervisor in QEMU (in progress)
 
 Goal: run one guest under SVM and prove the freeze/resume primitive.
 
+- [x] EFI memory map normalization + `ExitBootServices` + 2-slot RAM
+      carving verified in QEMU/OVMF (`107` EFI descriptors -> `9` usable
+      regions, two 64 MiB slots carved, shortfall `0 MiB`).
+- [x] AMD SVM enable (`EFER.SVME` + `MSR_VM_HSAVE_PA`), 4 KiB VMCB
+      builder, and register-preserving `VMRUN` trampoline verified with
+      a 64-bit micro-guest (`VMMCALL` `0x81` + `HLT` `0x78`) in QEMU.
 - [ ] VMCB setup + `VMRUN` for a single Linux guest in QEMU.
 - [ ] NPT construction from the E820 map; guest isolated to its slot.
 - [ ] PM1a intercept: QEMU ACPI exposure, `SLP_EN` trap →

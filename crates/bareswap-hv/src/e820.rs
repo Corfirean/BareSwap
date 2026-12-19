@@ -195,22 +195,11 @@ fn subtract_interval(
     Ok(())
 }
 
-/// Normalize a raw E820 table into sorted, non-overlapping, 4 KiB-aligned
-/// `Usable` [`Region`]s with all non-usable overlaps subtracted.
-///
-/// Steps:
-/// 1. Collect non-empty `Usable` intervals (`[start, start + length)`),
-///    saturating at `u64::MAX`.
-/// 2. Sort and merge adjacent/overlapping usable intervals.
-/// 3. Subtract every non-usable entry (`Reserved`, `AcpiReclaim`, `AcpiNvs`,
-///    unknown) because firmware maps treat the more restrictive type as winning.
-/// 4. Shrink remaining intervals inward to 4 KiB page boundaries and drop any
-///    empty result.
-///
-/// # Errors
-/// Returns [`MapError::BufferTooSmall`] if the internal scratch buffer
-/// ([`MAX_NORMALIZED_REGIONS`]) or the caller's `out` slice is too small.
-pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize, MapError> {
+/// Shared normalization core for already-decoded half-open [`Region`] items.
+fn normalize_iter<I>(entries: I, out: &mut [Region]) -> Result<usize, MapError>
+where
+    I: Iterator<Item = Region> + Clone,
+{
     let mut buf: [Region; MAX_NORMALIZED_REGIONS] = [Region {
         start: 0,
         end: 0,
@@ -219,26 +208,14 @@ pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize
     let mut n = 0usize;
 
     // 1) Collect usable regions.
-    for e in entries {
-        if e.length == 0 {
-            continue;
-        }
-        let kind = RegionType::from_e820(e.kind);
-        if !kind.is_allocatable() {
-            continue;
-        }
-        let end = e.start.saturating_add(e.length);
-        if end <= e.start {
+    for r in entries.clone() {
+        if r.end <= r.start || !r.kind.is_allocatable() {
             continue;
         }
         if n == buf.len() {
             return Err(MapError::BufferTooSmall);
         }
-        buf[n] = Region {
-            start: e.start,
-            end,
-            kind,
-        };
+        buf[n] = r;
         n += 1;
     }
     if n == 0 {
@@ -249,19 +226,11 @@ pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize
     n = sort_and_merge(&mut buf, n);
 
     // 3) Subtract all non-usable regions (Reserved, AcpiReclaim, AcpiNvs, ...).
-    for e in entries {
-        if e.length == 0 {
+    for r in entries {
+        if r.end <= r.start || r.kind.is_allocatable() {
             continue;
         }
-        let kind = RegionType::from_e820(e.kind);
-        if kind.is_allocatable() {
-            continue;
-        }
-        let end = e.start.saturating_add(e.length);
-        if end <= e.start {
-            continue;
-        }
-        subtract_interval(&mut buf, &mut n, e.start, end)?;
+        subtract_interval(&mut buf, &mut n, r.start, r.end)?;
     }
 
     // 4) Shrink usable intervals inward to 4 KiB page boundaries.
@@ -288,6 +257,32 @@ pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize
     }
     out[..final_len].copy_from_slice(&buf[..final_len]);
     Ok(final_len)
+}
+
+/// Normalize a slice of half-open [`Region`]s (e.g. converted from a UEFI
+/// memory map) into sorted, non-overlapping, 4 KiB-aligned `Usable` regions
+/// with all non-usable overlaps subtracted.
+///
+/// # Errors
+/// Returns [`MapError::BufferTooSmall`] if the internal scratch buffer
+/// ([`MAX_NORMALIZED_REGIONS`]) or the caller's `out` slice is too small.
+pub fn normalize_regions(entries: &[Region], out: &mut [Region]) -> Result<usize, MapError> {
+    normalize_iter(entries.iter().copied(), out)
+}
+
+/// Normalize a raw E820 table into sorted, non-overlapping, 4 KiB-aligned
+/// `Usable` [`Region`]s with all non-usable overlaps subtracted.
+///
+/// # Errors
+/// Returns [`MapError::BufferTooSmall`] if the internal scratch buffer
+/// ([`MAX_NORMALIZED_REGIONS`]) or the caller's `out` slice is too small.
+pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize, MapError> {
+    let iter = entries.iter().map(|e| Region {
+        start: e.start,
+        end: e.start.saturating_add(e.length),
+        kind: RegionType::from_e820(e.kind),
+    });
+    normalize_iter(iter, out)
 }
 
 /// Errors from memory map normalization.
@@ -436,6 +431,40 @@ mod tests {
         assert_eq!(out[0].end, 0x14_0000);
         assert_eq!(out[1].start, 0x16_0000);
         assert_eq!(out[1].end, 0x1E_0000);
+    }
+
+    #[test]
+    fn normalize_regions_handles_efi_overlaps_and_alignment() {
+        let raw = [
+            Region {
+                start: 0x20_0100,
+                end: 0x30_0500,
+                kind: RegionType::Usable,
+            },
+            Region {
+                start: 0x24_0000,
+                end: 0x25_0000,
+                kind: RegionType::AcpiNvs,
+            },
+            Region {
+                start: 0x2E_0000,
+                end: 0x31_0000,
+                kind: RegionType::Reserved,
+            },
+        ];
+        let mut out = [empty_region(); 8];
+        let n = normalize_regions(&raw, &mut out).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(out[0].start, 0x20_1000);
+        assert_eq!(out[0].end, 0x24_0000);
+        assert_eq!(out[1].start, 0x25_0000);
+        assert_eq!(out[1].end, 0x2E_0000);
+    }
+
+    #[test]
+    fn normalize_regions_empty_input() {
+        let mut out = [empty_region(); 4];
+        assert_eq!(normalize_regions(&[], &mut out), Ok(0));
     }
 
     #[test]

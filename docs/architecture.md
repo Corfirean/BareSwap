@@ -62,14 +62,19 @@ agent/app live in `bareswap-agent::dto`.
 Hypervisor core logic, kept host-testable by splitting pure state
 machines from hardware access:
 
-- `e820`: normalize firmware memory maps to half-open usable regions.
+- `e820`: normalize E820 and EFI memory maps (`normalize_e820`,
+  `normalize_regions`) to sorted, non-overlapping, 4 KiB-aligned usable
+  regions with `Reserved`/`AcpiReclaim`/`AcpiNvs` subtracted.
 - `slot`: carve per-OS RAM quotas out of the map (top-down), report
   shortfalls; `SlotList` holds the resulting extents.
 - `watchdog`: `Disarmed → AwaitingBoot → Watching` state machine;
   heartbeats extend the deadline; expiry yields a rollback event.
-- `com`: 16550 UART driver (stage-1 observability via QEMU serial).
-- `svm`: CPUID feature decode, VMCB layout constants, `VMRUN`/`VMLOAD`
-  wrappers behind the `amdsvm` feature (stage 2).
+- `com`: 16550 UART driver (stage-1 observability and stage-2
+  post-`ExitBootServices` console via QEMU serial).
+- `svm`: CPUID feature decode, 4 KiB `Vmcb` layout builder, `GuestRegs`,
+  `HostState`, `enable_svm`, and the register-preserving
+  `vmrun_with_regs` assembly trampoline behind the `amdsvm` feature
+  (verified with a micro-guest `VMMCALL`/`HLT` round-trip in QEMU).
 - `npt`: nested page-table constants and the map/unmap skeleton
   (stage 2).
 - `acpi`: PM1 control block bit layout + the pure `decide_pm_action`

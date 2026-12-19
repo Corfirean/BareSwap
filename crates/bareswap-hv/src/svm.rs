@@ -2,17 +2,19 @@
 
 //! AMD-V (SVM) plumbing.
 //!
-//! Stage 1 deliverable is a *documented skeleton*: CPU feature detection
-//! and the known-good pieces of the SVM ABI. The actual
-//! `VMRUN`/`VMLOAD`/`VMMCALL` flow lands in stage 2 inside QEMU.
+//! Stage 1 delivered CPU feature detection and verified constants. Stage 2
+//! adds the 4 KiB [`Vmcb`] layout builder, [`GuestRegs`], host state capture,
+//! SVM enable (`EFER.SVME` + `MSR_VM_HSAVE_PA`), and a register-preserving
+//! `VMRUN` assembly trampoline (`vmrun_with_regs`).
 //!
 //! References:
 //! * AMD APM Vol. 2, Ch. 15 "SVM" (VMCB layout, instruction semantics).
+//! * AMD APM Vol. 2, Table B-1 / B-2 (VMCB control and state-save areas).
 //! * AMD APM Vol. 2, Appendix C (SVM intercept exit codes).
 //!
-//! SAFETY: functions in this module execute privileged virtualization
-//! instructions. They must only run in ring 0 with SVM enabled by the
-//! firmware, and only on CPUs where [`svm_supported`] reported support.
+//! SAFETY: privileged virtualization functions must only run in ring 0 with
+//! SVM enabled by firmware, and only on CPUs where [`svm_supported`] reports
+//! support.
 
 /// Extended CPUID leaf reporting the maximum extended leaf.
 pub const CPUID_LEAF_AMDAWARE: u32 = 0x8000_0000;
@@ -20,6 +22,21 @@ pub const CPUID_LEAF_AMDAWARE: u32 = 0x8000_0000;
 pub const CPUID_LEAF_EXT_FEATURES: u32 = 0x8000_0001;
 /// CPUID leaf reporting SVM revision and sub-features in EDX.
 pub const CPUID_LEAF_SVM: u32 = 0x8000_000A;
+
+/// SVM-related MSR addresses and bit definitions (AMD APM Vol. 2 §15.30).
+pub mod msr {
+    /// Extended Feature Enable Register.
+    pub const EFER: u32 = 0xC000_0080;
+    /// SVM Control Register.
+    pub const VM_CR: u32 = 0xC001_0114;
+    /// Physical address of the 4 KiB host state-save area.
+    pub const VM_HSAVE_PA: u32 = 0xC001_0117;
+
+    /// `EFER.SVME` (bit 12): enables AMD SVM instructions.
+    pub const EFER_SVME: u64 = 1 << 12;
+    /// `VM_CR.SVMDIS` (bit 4): when set, SVM is disabled in firmware.
+    pub const VM_CR_SVMDIS: u64 = 1 << 4;
+}
 
 /// Extended feature bits in CPUID leaf 0x80000001 ECX.
 pub mod ext_cpuid_ecx {
@@ -33,7 +50,7 @@ pub mod svm_cpuid_edx {
     pub const NPT: u32 = 1 << 0;
     /// LBR virtualization.
     pub const LBRV: u32 = 1 << 1;
-    /// SVM lock (VM_CR.LOCK support).
+    /// SVM lock (`VM_CR.LOCK` support).
     pub const SVML: u32 = 1 << 2;
     /// Next-RIP save on VMEXIT.
     pub const NRIPS: u32 = 1 << 3;
@@ -80,9 +97,6 @@ pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
 ///
 /// Checks the `"AuthenticAMD"` vendor string, CPUID `0x8000_0001:ECX[2]`, and
 /// (when available) CPUID `0x8000_000A:EDX`.
-///
-/// TODO(stage-2): also check `MSR_VM_CR` (`0xC001_0114`) bit 4 (`SVMDIS`) to
-/// detect when firmware has disabled SVM in BIOS setup.
 #[cfg(target_arch = "x86_64")]
 #[must_use]
 pub fn svm_supported() -> SvmFeatures {
@@ -132,26 +146,76 @@ pub const VMCB_EXITCODE_OFFSET: u64 = 0x0070;
 /// Start offset of the VMCB state-save area from the beginning of the VMCB.
 pub const VMCB_STATE_SAVE_OFFSET: u64 = 0x0400;
 
+/// Default x86-64 PAT value (WB / WT / UC- / UC repeated).
+pub const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
+
+/// VMCB control-area offsets and intercept bits (AMD APM Vol. 2, Table B-1).
+pub mod vmcb_ctrl {
+    /// Intercept vector 3 (`u32`, miscellaneous instructions 1).
+    pub const INTERCEPT_MISC1: usize = 0x000C;
+    /// Intercept vector 4 (`u32`, miscellaneous instructions 2).
+    pub const INTERCEPT_MISC2: usize = 0x0010;
+    /// Guest ASID (`u32`, must be non-zero).
+    pub const GUEST_ASID: usize = 0x0058;
+    /// 64-bit exit reason code.
+    pub const EXITCODE: usize = 0x0070;
+    /// 64-bit exit information 1.
+    pub const EXITINFO1: usize = 0x0078;
+    /// 64-bit exit information 2.
+    pub const EXITINFO2: usize = 0x0080;
+    /// Nested paging enable (`u64`, bit 0).
+    pub const NP_ENABLE: usize = 0x0090;
+    /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
+    pub const NRIP: usize = 0x00C8;
+
+    /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
+    pub const INTERCEPT_HLT: u32 = 1 << 24;
+    /// `INTERCEPT_MISC2` bit 0: intercept `vmrun` (required by AMD SVM).
+    pub const INTERCEPT_VMRUN: u32 = 1 << 0;
+    /// `INTERCEPT_MISC2` bit 1: intercept `vmmcall`.
+    pub const INTERCEPT_VMMCALL: u32 = 1 << 1;
+}
+
 /// VMCB state-save area offsets relative to [`VMCB_STATE_SAVE_OFFSET`].
 ///
 /// Offsets are from AMD APM Vol. 2, Table B-2 (VMCB Layout, State Save Area).
 pub mod vmcb_state {
-    /// Offset of the ES selector (2 bytes).
+    /// Offset of the ES segment descriptor (16 bytes).
     pub const ES_SEL: u64 = 0x0000;
-    /// Offset of the CS selector (2 bytes).
+    /// Offset of the CS segment descriptor (16 bytes).
     pub const CS_SEL: u64 = 0x0010;
-    /// Offset of the SS selector (2 bytes).
+    /// Offset of the SS segment descriptor (16 bytes).
     pub const SS_SEL: u64 = 0x0020;
-    /// Offset of the DS selector (2 bytes).
+    /// Offset of the DS segment descriptor (16 bytes).
     pub const DS_SEL: u64 = 0x0030;
+    /// Offset of the GDTR descriptor (16 bytes).
+    pub const GDTR: u64 = 0x0060;
     /// Offset of the IDTR descriptor (16 bytes).
     pub const IDTR: u64 = 0x0080;
+    /// Offset of CPL (1 byte).
+    pub const CPL: u64 = 0x00CB;
+    /// Offset of guest EFER (8 bytes).
+    pub const EFER: u64 = 0x00D0;
+    /// Offset of guest CR4 (8 bytes).
+    pub const CR4: u64 = 0x0148;
+    /// Offset of guest CR3 (8 bytes).
+    pub const CR3: u64 = 0x0150;
+    /// Offset of guest CR0 (8 bytes).
+    pub const CR0: u64 = 0x0158;
+    /// Offset of guest DR7 (8 bytes).
+    pub const DR7: u64 = 0x0160;
+    /// Offset of guest DR6 (8 bytes).
+    pub const DR6: u64 = 0x0168;
+    /// Offset of guest RFLAGS (8 bytes).
+    pub const RFLAGS: u64 = 0x0170;
     /// Offset of RIP (8 bytes).
     pub const RIP: u64 = 0x0178;
     /// Offset of RSP (8 bytes).
     pub const RSP: u64 = 0x01D8;
     /// Offset of RAX (8 bytes).
     pub const RAX: u64 = 0x01F8;
+    /// Offset of guest PAT (8 bytes).
+    pub const G_PAT: u64 = 0x0268;
 }
 
 /// 64-bit VMEXIT reason codes stored at VMCB offset [`VMCB_EXITCODE_OFFSET`]
@@ -173,35 +237,435 @@ pub mod exit_codes {
     pub const INVALID: u64 = u64::MAX;
 }
 
+/// 4 KiB-aligned Virtual Machine Control Block (VMCB).
+#[repr(C, align(4096))]
+pub struct Vmcb {
+    /// Raw VMCB bytes (control area `0x000..0x400`, state save `0x400..0x1000`).
+    pub bytes: [u8; 4096],
+}
+
+const _: () = assert!(core::mem::size_of::<Vmcb>() == 4096);
+const _: () = assert!(core::mem::align_of::<Vmcb>() == 4096);
+
+impl Vmcb {
+    /// Create a zeroed VMCB.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0; 4096] }
+    }
+
+    /// Zero all bytes of this VMCB in place.
+    pub fn zero(&mut self) {
+        self.bytes.fill(0);
+    }
+
+    /// Write a `u8` at byte offset `off`.
+    pub fn write_u8(&mut self, off: usize, val: u8) {
+        self.bytes[off] = val;
+    }
+
+    /// Write a little-endian `u16` at byte offset `off`.
+    pub fn write_u16(&mut self, off: usize, val: u16) {
+        self.bytes[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Write a little-endian `u32` at byte offset `off`.
+    pub fn write_u32(&mut self, off: usize, val: u32) {
+        self.bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Write a little-endian `u64` at byte offset `off`.
+    pub fn write_u64(&mut self, off: usize, val: u64) {
+        self.bytes[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Read a little-endian `u64` at byte offset `off`.
+    #[must_use]
+    pub fn read_u64(&self, off: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&self.bytes[off..off + 8]);
+        u64::from_le_bytes(buf)
+    }
+
+    /// Write a 16-byte VMCB segment/descriptor entry at `state_off` (relative
+    /// to [`VMCB_STATE_SAVE_OFFSET`]).
+    pub fn write_segment(&mut self, state_off: u64, sel: u16, attrib: u16, limit: u32, base: u64) {
+        let off = (VMCB_STATE_SAVE_OFFSET + state_off) as usize;
+        self.write_u16(off, sel);
+        self.write_u16(off + 2, attrib);
+        self.write_u32(off + 4, limit);
+        self.write_u64(off + 8, base);
+    }
+
+    /// Read the 64-bit `EXITCODE` field.
+    #[must_use]
+    pub fn exitcode(&self) -> u64 {
+        self.read_u64(vmcb_ctrl::EXITCODE)
+    }
+
+    /// Read the 64-bit `EXITINFO1` field.
+    #[must_use]
+    pub fn exitinfo1(&self) -> u64 {
+        self.read_u64(vmcb_ctrl::EXITINFO1)
+    }
+
+    /// Read the 64-bit `EXITINFO2` field.
+    #[must_use]
+    pub fn exitinfo2(&self) -> u64 {
+        self.read_u64(vmcb_ctrl::EXITINFO2)
+    }
+
+    /// Read the 64-bit `NRIP` field.
+    #[must_use]
+    pub fn nrip(&self) -> u64 {
+        self.read_u64(vmcb_ctrl::NRIP)
+    }
+
+    /// Read guest `RIP`.
+    #[must_use]
+    pub fn rip(&self) -> u64 {
+        self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RIP) as usize)
+    }
+
+    /// Write guest `RIP`.
+    pub fn set_rip(&mut self, rip: u64) {
+        self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RIP) as usize, rip);
+    }
+
+    /// Read guest `RAX`.
+    #[must_use]
+    pub fn rax(&self) -> u64 {
+        self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RAX) as usize)
+    }
+
+    /// Write guest `RAX`.
+    pub fn set_rax(&mut self, rax: u64) {
+        self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RAX) as usize, rax);
+    }
+}
+
+/// Guest general-purpose registers saved/restored around `vmrun` by
+/// [`vmrun_with_regs`].
+///
+/// Guest `RAX` and `RSP` live in the [`Vmcb`] state-save area.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GuestRegs {
+    /// Guest RBX (offset `0x00`).
+    pub rbx: u64,
+    /// Guest RCX (offset `0x08`).
+    pub rcx: u64,
+    /// Guest RDX (offset `0x10`).
+    pub rdx: u64,
+    /// Guest RSI (offset `0x18`).
+    pub rsi: u64,
+    /// Guest RDI (offset `0x20`).
+    pub rdi: u64,
+    /// Guest RBP (offset `0x28`).
+    pub rbp: u64,
+    /// Guest R8 (offset `0x30`).
+    pub r8: u64,
+    /// Guest R9 (offset `0x38`).
+    pub r9: u64,
+    /// Guest R10 (offset `0x40`).
+    pub r10: u64,
+    /// Guest R11 (offset `0x48`).
+    pub r11: u64,
+    /// Guest R12 (offset `0x50`).
+    pub r12: u64,
+    /// Guest R13 (offset `0x58`).
+    pub r13: u64,
+    /// Guest R14 (offset `0x60`).
+    pub r14: u64,
+    /// Guest R15 (offset `0x68`).
+    pub r15: u64,
+}
+
+// Keep struct offsets locked to `bareswap_vmrun_trampoline`.
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rbx) == 0x00);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rcx) == 0x08);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rdx) == 0x10);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rsi) == 0x18);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rdi) == 0x20);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, rbp) == 0x28);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r8) == 0x30);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r9) == 0x38);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r10) == 0x40);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r11) == 0x48);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r12) == 0x50);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r13) == 0x58);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r14) == 0x60);
+const _: () = assert!(core::mem::offset_of!(GuestRegs, r15) == 0x68);
+
+/// Snapshot of host control/segment state used to seed a minimal long-mode guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostState {
+    /// Host `CR0`.
+    pub cr0: u64,
+    /// Host `CR3` (shared identity-mapped page tables for stage-2 micro-guest).
+    pub cr3: u64,
+    /// Host `CR4`.
+    pub cr4: u64,
+    /// Host `EFER`.
+    pub efer: u64,
+    /// Host `GDTR` base address.
+    pub gdtr_base: u64,
+    /// Host `GDTR` limit.
+    pub gdtr_limit: u16,
+    /// Host `IDTR` base address.
+    pub idtr_base: u64,
+    /// Host `IDTR` limit.
+    pub idtr_limit: u16,
+    /// Host `CS` selector.
+    pub cs: u16,
+    /// Host `DS` selector.
+    pub ds: u16,
+    /// Host `ES` selector.
+    pub es: u16,
+    /// Host `SS` selector.
+    pub ss: u16,
+}
+
+/// Errors returned when attempting to enable AMD SVM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvmEnableError {
+    /// CPU does not advertise `"AuthenticAMD"` + `0x8000_0001:ECX[2]`.
+    Unsupported,
+    /// Firmware locked SVM off via `VM_CR.SVMDIS`.
+    DisabledInBios,
+    /// `HSAVE` physical address was null or not 4 KiB-aligned.
+    UnalignedHsave,
+}
+
+/// Stage-2.2 micro-guest machine code (14 bytes):
+///
+/// ```text
+/// mov eax, 0x4253_5750  ; "BSWP" (protocol magic)
+/// mov ebx, 0x1337_C0DE  ; MICRO_GUEST_RBX_MAGIC
+/// vmmcall               ; VMEXIT_VMMCALL (0x81)
+/// hlt                   ; VMEXIT_HLT (0x78)
+/// ```
+pub const MICRO_GUEST_CODE: [u8; 14] = [
+    0xB8, 0x50, 0x57, 0x53, 0x42, // mov eax, 0x42535750
+    0xBB, 0xDE, 0xC0, 0x37, 0x13, // mov ebx, 0x1337C0DE
+    0x0F, 0x01, 0xD9, // vmmcall (3 bytes)
+    0xF4, // hlt (1 byte)
+];
+
+/// Expected `RBX` value delivered by [`MICRO_GUEST_CODE`] on `VMMCALL`.
+pub const MICRO_GUEST_RBX_MAGIC: u64 = 0x1337_C0DE;
+
+/// Initialize a [`Vmcb`] for a minimal 64-bit ring-0 guest sharing the host's
+/// identity-mapped page tables and descriptor tables.
+///
+/// Intercepts `VMRUN` (mandatory), `VMMCALL`, and `HLT`.
+pub fn init_long_mode_vmcb(vmcb: &mut Vmcb, host: &HostState, guest_rip: u64, guest_rsp: u64) {
+    vmcb.zero();
+
+    // Control area.
+    vmcb.write_u32(vmcb_ctrl::INTERCEPT_MISC1, vmcb_ctrl::INTERCEPT_HLT);
+    vmcb.write_u32(
+        vmcb_ctrl::INTERCEPT_MISC2,
+        vmcb_ctrl::INTERCEPT_VMRUN | vmcb_ctrl::INTERCEPT_VMMCALL,
+    );
+    vmcb.write_u32(vmcb_ctrl::GUEST_ASID, 1);
+
+    // State-save area: flat 64-bit code/data segments.
+    vmcb.write_segment(vmcb_state::CS_SEL, host.cs, 0x029B, 0xFFFF_FFFF, 0);
+    vmcb.write_segment(vmcb_state::SS_SEL, host.ss, 0x0093, 0xFFFF_FFFF, 0);
+    vmcb.write_segment(vmcb_state::DS_SEL, host.ds, 0x0093, 0xFFFF_FFFF, 0);
+    vmcb.write_segment(vmcb_state::ES_SEL, host.es, 0x0093, 0xFFFF_FFFF, 0);
+    vmcb.write_segment(
+        vmcb_state::GDTR,
+        0,
+        0,
+        u32::from(host.gdtr_limit),
+        host.gdtr_base,
+    );
+    vmcb.write_segment(
+        vmcb_state::IDTR,
+        0,
+        0,
+        u32::from(host.idtr_limit),
+        host.idtr_base,
+    );
+
+    let ss = VMCB_STATE_SAVE_OFFSET as usize;
+    vmcb.write_u8(ss + vmcb_state::CPL as usize, 0);
+    vmcb.write_u64(ss + vmcb_state::EFER as usize, host.efer | msr::EFER_SVME);
+    vmcb.write_u64(ss + vmcb_state::CR4 as usize, host.cr4);
+    vmcb.write_u64(ss + vmcb_state::CR3 as usize, host.cr3);
+    vmcb.write_u64(ss + vmcb_state::CR0 as usize, host.cr0);
+    vmcb.write_u64(ss + vmcb_state::DR7 as usize, 0x0400);
+    vmcb.write_u64(ss + vmcb_state::DR6 as usize, 0xFFFF_0FF0);
+    vmcb.write_u64(ss + vmcb_state::RFLAGS as usize, 0x0002);
+    vmcb.write_u64(ss + vmcb_state::RIP as usize, guest_rip);
+    vmcb.write_u64(ss + vmcb_state::RSP as usize, guest_rsp);
+    vmcb.write_u64(ss + vmcb_state::G_PAT as usize, DEFAULT_PAT);
+}
+
+/// Read a 64-bit model-specific register.
+///
+/// # Safety
+/// Ring 0 only; `msr` must be a valid MSR on the current CPU.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+#[must_use]
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: caller guarantees ring 0 and valid MSR address.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") low,
+            out("edx") high,
+            options(nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Write a 64-bit model-specific register.
+///
+/// # Safety
+/// Ring 0 only; `msr` and `val` must be valid for the current CPU.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn wrmsr(msr: u32, val: u64) {
+    let low = val as u32;
+    let high = (val >> 32) as u32;
+    // SAFETY: caller guarantees ring 0 and valid MSR/value.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") low,
+            in("edx") high,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Disable maskable interrupts (`cli`).
+///
+/// # Safety
+/// Ring 0 only.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn cli() {
+    // SAFETY: caller guarantees ring 0.
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+}
+
+/// Halt the CPU until the next interrupt (`hlt`).
+///
+/// # Safety
+/// Ring 0 only.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn hlt() {
+    // SAFETY: caller guarantees ring 0.
+    unsafe {
+        core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Capture the current host control registers, descriptor tables, and segments.
+///
+/// # Safety
+/// Ring 0 on x86-64 in long mode.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+#[must_use]
+pub unsafe fn capture_host_state() -> HostState {
+    #[repr(C, packed)]
+    struct DescriptorTablePtr {
+        limit: u16,
+        base: u64,
+    }
+
+    let cr0: u64;
+    let cr3: u64;
+    let cr4: u64;
+    let cs: u16;
+    let ds: u16;
+    let es: u16;
+    let ss: u16;
+    let mut gdtr = DescriptorTablePtr { limit: 0, base: 0 };
+    let mut idtr = DescriptorTablePtr { limit: 0, base: 0 };
+
+    // SAFETY: caller guarantees ring 0 in 64-bit long mode.
+    let efer = unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {0:x}, ds", out(reg) ds, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {0:x}, es", out(reg) es, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {0:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("sgdt [{}]", in(reg) &mut gdtr, options(nostack, preserves_flags));
+        core::arch::asm!("sidt [{}]", in(reg) &mut idtr, options(nostack, preserves_flags));
+        rdmsr(msr::EFER)
+    };
+
+    HostState {
+        cr0,
+        cr3,
+        cr4,
+        efer,
+        gdtr_base: gdtr.base,
+        gdtr_limit: gdtr.limit,
+        idtr_base: idtr.base,
+        idtr_limit: idtr.limit,
+        cs,
+        ds,
+        es,
+        ss,
+    }
+}
+
+/// Enable AMD SVM by checking `CPUID` and `VM_CR.SVMDIS`, setting
+/// `EFER.SVME`, and programming `MSR_VM_HSAVE_PA`.
+///
+/// # Errors
+/// Returns [`SvmEnableError`] if SVM is unsupported, disabled in firmware, or
+/// `hsave_pa` is null/unaligned.
+///
+/// # Safety
+/// Ring 0 only; `hsave_pa` must point to a valid, dedicated, zeroed 4 KiB
+/// physical page that remains valid while SVM is active.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn enable_svm(hsave_pa: u64) -> Result<(), SvmEnableError> {
+    if !svm_supported().svm {
+        return Err(SvmEnableError::Unsupported);
+    }
+    if hsave_pa == 0 || !hsave_pa.is_multiple_of(4096) {
+        return Err(SvmEnableError::UnalignedHsave);
+    }
+    // SAFETY: caller guarantees ring 0 and valid dedicated HSAVE page.
+    unsafe {
+        if rdmsr(msr::VM_CR) & msr::VM_CR_SVMDIS != 0 {
+            return Err(SvmEnableError::DisabledInBios);
+        }
+        let efer = rdmsr(msr::EFER);
+        if efer & msr::EFER_SVME == 0 {
+            wrmsr(msr::EFER, efer | msr::EFER_SVME);
+        }
+        wrmsr(msr::VM_HSAVE_PA, hsave_pa);
+    }
+    Ok(())
+}
+
 /// VMMCALL from guest to hypervisor.
 ///
 /// # Safety
 /// Executes `vmmcall`; only valid while running as a guest under our own
 /// hypervisor. Never call from the host OS.
-#[cfg(feature = "amdsvm")]
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 pub unsafe fn vmmcall() {
     // SAFETY: guarded by the `amdsvm` feature; callers must be in guest
-    // mode with SVM active. `nomem` is intentionally omitted because the
-    // hypervisor may update shared guest memory before resuming.
+    // mode with SVM active.
     unsafe {
         core::arch::asm!("vmmcall", options(nostack));
-    }
-}
-
-/// VMRUN: enter guest mode with the VMCB at physical address `vmcb_pa`.
-///
-/// # Safety
-/// Ring 0 + SVM enabled + fully valid 4 KiB-aligned VMCB.
-///
-/// TODO(stage-2): wrap `vmrun` in a full assembly trampoline that saves and
-/// restores all host/guest GPRs (`rbx`..`r15`), `vmsave`/`vmload`, and clears
-/// GIF (`clgi`/`stgi`) before executing against a real guest.
-#[cfg(feature = "amdsvm")]
-pub unsafe fn vmrun(vmcb_pa: u64) {
-    // SAFETY: see above; `vmrun` reads the VMCB physical address from `rax`.
-    // `nomem` is omitted because the guest freely mutates memory.
-    unsafe {
-        core::arch::asm!("vmrun", in("rax") vmcb_pa, options(nostack));
     }
 }
 
@@ -209,7 +673,7 @@ pub unsafe fn vmrun(vmcb_pa: u64) {
 ///
 /// # Safety
 /// Ring 0 + SVM enabled + valid 4 KiB-aligned VMCB physical address.
-#[cfg(feature = "amdsvm")]
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 pub unsafe fn vmload(vmcb_pa: u64) {
     // SAFETY: `vmload` reads the VMCB physical address from `rax`.
     unsafe {
@@ -221,11 +685,87 @@ pub unsafe fn vmload(vmcb_pa: u64) {
 ///
 /// # Safety
 /// Ring 0 + SVM enabled + valid 4 KiB-aligned VMCB physical address.
-#[cfg(feature = "amdsvm")]
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 pub unsafe fn vmsave(vmcb_pa: u64) {
     // SAFETY: `vmsave` reads the VMCB physical address from `rax`.
     unsafe {
         core::arch::asm!("vmsave", in("rax") vmcb_pa, options(nostack));
+    }
+}
+
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global bareswap_vmrun_trampoline",
+    "bareswap_vmrun_trampoline:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rsi", // [rsp + 8] = *mut GuestRegs
+    "push rdi", // [rsp + 0] = vmcb_pa
+    "mov rax, rdi",
+    "mov rbx, [rsi + 0x00]",
+    "mov rcx, [rsi + 0x08]",
+    "mov rdx, [rsi + 0x10]",
+    "mov rdi, [rsi + 0x20]",
+    "mov rbp, [rsi + 0x28]",
+    "mov r8,  [rsi + 0x30]",
+    "mov r9,  [rsi + 0x38]",
+    "mov r10, [rsi + 0x40]",
+    "mov r11, [rsi + 0x48]",
+    "mov r12, [rsi + 0x50]",
+    "mov r13, [rsi + 0x58]",
+    "mov r14, [rsi + 0x60]",
+    "mov r15, [rsi + 0x68]",
+    "mov rsi, [rsi + 0x18]",
+    "clgi",
+    "vmrun",
+    "mov rax, [rsp + 8]",
+    "mov [rax + 0x00], rbx",
+    "mov [rax + 0x08], rcx",
+    "mov [rax + 0x10], rdx",
+    "mov [rax + 0x18], rsi",
+    "mov [rax + 0x20], rdi",
+    "mov [rax + 0x28], rbp",
+    "mov [rax + 0x30], r8",
+    "mov [rax + 0x38], r9",
+    "mov [rax + 0x40], r10",
+    "mov [rax + 0x48], r11",
+    "mov [rax + 0x50], r12",
+    "mov [rax + 0x58], r13",
+    "mov [rax + 0x60], r14",
+    "mov [rax + 0x68], r15",
+    "stgi",
+    "add rsp, 16",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+);
+
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+unsafe extern "sysv64" {
+    fn bareswap_vmrun_trampoline(vmcb_pa: u64, regs: *mut GuestRegs);
+}
+
+/// Enter guest mode via `vmrun`, saving and restoring host callee-saved
+/// registers and all guest GPRs in `regs`.
+///
+/// Guest `RAX` and `RSP` are transferred through the [`Vmcb`] state-save area.
+///
+/// # Safety
+/// Ring 0, interrupts disabled (`cli`), SVM enabled via [`enable_svm`], and
+/// `vmcb_pa` must point to a valid 4 KiB-aligned [`Vmcb`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn vmrun_with_regs(vmcb_pa: u64, regs: &mut GuestRegs) {
+    // SAFETY: caller guarantees ring 0, IF=0, SVM enabled, and valid VMCB.
+    unsafe {
+        bareswap_vmrun_trampoline(vmcb_pa, regs);
     }
 }
 
@@ -261,8 +801,13 @@ mod tests {
         assert_eq!(svm_cpuid_edx::SVML, 1 << 2);
         assert_eq!(svm_cpuid_edx::NRIPS, 1 << 3);
 
+        assert_eq!(msr::EFER, 0xC000_0080);
+        assert_eq!(msr::VM_CR, 0xC001_0114);
+        assert_eq!(msr::VM_HSAVE_PA, 0xC001_0117);
+
         assert_eq!(VMCB_EXITCODE_OFFSET, 0x0070);
         assert_eq!(VMCB_STATE_SAVE_OFFSET, 0x0400);
+        assert_eq!(vmcb_state::GDTR, 0x0060);
         assert_eq!(vmcb_state::IDTR, 0x0080);
         assert_eq!(vmcb_state::RIP, 0x0178);
         assert_eq!(vmcb_state::RSP, 0x01D8);
@@ -273,5 +818,49 @@ mod tests {
         assert_eq!(exit_codes::VMMCALL, 0x81);
         assert_eq!(exit_codes::NPF, 0x400);
         assert_eq!(exit_codes::INVALID, u64::MAX);
+    }
+
+    #[test]
+    fn init_vmcb_sets_required_long_mode_fields() {
+        let host = HostState {
+            cr0: 0x8005_0033,
+            cr3: 0x10_0000,
+            cr4: 0x0000_0020,
+            efer: 0x0000_0D00,
+            gdtr_base: 0x20_0000,
+            gdtr_limit: 0x3F,
+            idtr_base: 0x21_0000,
+            idtr_limit: 0xFF,
+            cs: 0x38,
+            ds: 0x30,
+            es: 0x30,
+            ss: 0x30,
+        };
+        let mut vmcb = Vmcb::zeroed();
+        init_long_mode_vmcb(&mut vmcb, &host, 0x40_0000, 0x40_1000);
+
+        assert_eq!(vmcb.rip(), 0x40_0000);
+        assert_eq!(
+            vmcb.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RSP) as usize),
+            0x40_1000
+        );
+        assert_eq!(
+            vmcb.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::EFER) as usize),
+            host.efer | msr::EFER_SVME
+        );
+        assert_eq!(
+            vmcb.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RFLAGS) as usize),
+            0x0002
+        );
+        assert_eq!(vmcb.bytes[vmcb_ctrl::GUEST_ASID], 1);
+    }
+
+    #[test]
+    fn vmcb_accessors_roundtrip() {
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.set_rip(0x1234_5678_9ABC_DEF0);
+        vmcb.set_rax(0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(vmcb.rip(), 0x1234_5678_9ABC_DEF0);
+        assert_eq!(vmcb.rax(), 0xDEAD_BEEF_CAFE_BABE);
     }
 }

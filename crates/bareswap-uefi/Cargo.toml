@@ -18,7 +18,7 @@ path = "src/main.rs"
 # UEFI target; on the host (tests, clippy) the crate compiles without them
 # so `bootvars` stays testable.
 [target.'cfg(target_os = "uefi")'.dependencies]
-bareswap-hv = { workspace = true }
+bareswap-hv = { workspace = true, features = ["amdsvm"] }
 uefi = { version = "0.42.0", features = ["panic_handler", "global_allocator"] }
 
 [lints.rust]
