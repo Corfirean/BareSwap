@@ -41,7 +41,10 @@ Goal: run one guest under SVM and prove the freeze/resume primitive.
       PM Timer (`RSDP -> XSDT -> FADT/DSDT/MCFG` discovery); verified
       live rollback drill in QEMU (`1503 ms` elapsed on `1500 ms` timeout).
 - [x] Shared-page mailbox hypercall dispatcher (`bareswap-hv::mailbox`)
-      and pure PCIe ECAM GPU filter (`bareswap-hv::pcie`) + tests.
+      and PCIe ECAM GPU filter (`bareswap-hv::pcie`) wired into the live
+      UEFI hypervisor (`0xFFFF_FFFF` vendor/device spoofing for hidden GPU
+      `01:00.0` at discovered `MCFG` base `0xE000_0000`, verified live in
+      QEMU + native WSL2 `/dev/kvm -cpu host` on Zen 4).
 - [ ] VMCB setup + `VMRUN` for real Linux guests in QEMU (replacing the
       minimal 64-bit demo payloads).
 

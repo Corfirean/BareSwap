@@ -35,15 +35,20 @@ use bareswap_hv::acpi::{
     pm1_cnt,
 };
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
+use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
-    GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, build_guest_identity_pt, create_root,
+    GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, build_guest_identity_pt_4gib, create_root,
     map_identity_range,
 };
-use bareswap_hv::protocol::abi::{HYPERCALL_HEARTBEAT, HYPERCALL_REQUEST_SWAP};
+use bareswap_hv::pcie::{Bdf, EcamAction, PcieFilter};
+use bareswap_hv::protocol::SLOT_NONE;
+use bareswap_hv::protocol::abi::{HYPERCALL_HEARTBEAT, HvRequest, HvResponse};
+use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
+use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, allocate_slots};
 use bareswap_hv::svm::{
-    self, GuestRegs, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_GUEST_CODE,
-    SLOT1_SENTINEL, SLOT2_GUEST_CODE, Vmcb, exit_codes, vmcb_ctrl,
+    self, GuestRegs, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP,
+    SLOT1_MAILBOX_CODE, SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes, vmcb_ctrl,
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
@@ -293,27 +298,33 @@ fn main() -> Status {
     }
 }
 
-/// Lay out one slot's private guest page tables, code page, and scratch page.
+/// Lay out one slot's private 4 GiB guest page tables, code page, scratch
+/// page, and 4 KiB [`SharedPage`] mailbox.
 ///
 /// Patches any `mov eax, 0x2400` (`B8 00 24 00 00`) sleep immediate to match
 /// the platform's discovered `s3_slp_typ`.
 ///
-/// Returns `(guest_cr3, guest_rip, guest_rsp, scratch_pa)`.
+/// Returns `(guest_cr3, guest_rip, guest_rsp, scratch_pa, shared_pa)`.
 ///
 /// # Safety
-/// Caller guarantees `[slot_base, slot_base + 0x7000)` is valid, owned RAM.
-unsafe fn setup_slot_memory(slot_base: u64, code: &[u8], s3_slp_typ: u8) -> (u64, u64, u64, u64) {
-    let pt_ptr = slot_base as *mut [PageTable; 3];
+/// Caller guarantees `[slot_base, slot_base + 0xA000)` is valid, owned RAM.
+unsafe fn setup_slot_memory(
+    slot_base: u64,
+    code: &[u8],
+    s3_slp_typ: u8,
+) -> (u64, u64, u64, u64, u64) {
+    let pt_ptr = slot_base as *mut [PageTable; 6];
     // SAFETY: slot_base is 4 KiB-aligned and exclusively owned by this slot.
     let pt_tables = unsafe { &mut *pt_ptr };
-    let guest_cr3 = build_guest_identity_pt(pt_tables, slot_base);
+    let guest_cr3 = build_guest_identity_pt_4gib(pt_tables, slot_base);
 
-    let code_pa = slot_base + 0x4000;
-    let scratch_pa = slot_base + 0x5000;
-    let stack_top_pa = slot_base + 0x7000;
+    let code_pa = slot_base + 0x6000;
+    let scratch_pa = slot_base + 0x7000;
+    let shared_pa = slot_base + 0x8000;
+    let stack_top_pa = slot_base + 0xA000;
     let sleep_val = pm1_cnt::encode_sleep(s3_slp_typ).to_le_bytes();
 
-    // SAFETY: code and scratch pages lie inside the slot's 64 MiB extent.
+    // SAFETY: code, scratch, and shared pages lie inside the slot's 64 MiB extent.
     unsafe {
         let code_slice = core::slice::from_raw_parts_mut(code_pa as *mut u8, PAGE_SIZE as usize);
         code_slice.fill(0);
@@ -326,9 +337,14 @@ unsafe fn setup_slot_memory(slot_base: u64, code: &[u8], s3_slp_typ: u8) -> (u64
             }
         }
         core::ptr::write_bytes(scratch_pa as *mut u8, 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(shared_pa as *mut u8, 0, PAGE_SIZE as usize);
+        let shared = &mut *(shared_pa as *mut SharedPage);
+        shared.header = SharedHeader::new();
+        shared.request = HvRequest::new();
+        shared.response = HvResponse::new();
     }
 
-    (guest_cr3, code_pa, stack_top_pa, scratch_pa)
+    (guest_cr3, code_pa, stack_top_pa, scratch_pa, shared_pa)
 }
 
 /// Read current monotonic ms from the hardware ACPI PM Timer if available.
@@ -425,10 +441,10 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let _ = writeln!(uart, "[HV] ERROR: expected two contiguous slot extents");
         return;
     };
-    if slot1.base + slot1.size > (1024 * 1024 * 1024)
-        || slot2.base + slot2.size > (1024 * 1024 * 1024)
+    if slot1.base + slot1.size > (4u64 * 1024 * 1024 * 1024)
+        || slot2.base + slot2.size > (4u64 * 1024 * 1024 * 1024)
     {
-        let _ = writeln!(uart, "[HV] ERROR: slot exceeds 1 GiB guest identity PT");
+        let _ = writeln!(uart, "[HV] ERROR: slot exceeds 4 GiB guest identity PT");
         return;
     }
     let slot1_base = slot1.base;
@@ -475,10 +491,20 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let _ = writeln!(uart, "[HV] SVM enabled (HSAVE=0x{:x})", pages.hsave_pa);
 
     // SAFETY: both slot extents are owned 64 MiB RAM regions.
-    let (cr3_1, rip_1, rsp_1, scratch_1) =
-        unsafe { setup_slot_memory(slot1_base, &SLOT1_GUEST_CODE, acpi_plat.s3_slp_typ) };
-    let (cr3_2, rip_2, rsp_2, _scratch_2) =
-        unsafe { setup_slot_memory(slot2_base, &SLOT2_GUEST_CODE, acpi_plat.s3_slp_typ) };
+    let (cr3_1, rip_1, rsp_1, scratch_1, shared_1_pa) =
+        unsafe { setup_slot_memory(slot1_base, &SLOT1_MAILBOX_CODE, acpi_plat.s3_slp_typ) };
+    let (cr3_2, rip_2, rsp_2, _scratch_2, shared_2_pa) =
+        unsafe { setup_slot_memory(slot2_base, &SLOT2_MAILBOX_CODE, acpi_plat.s3_slp_typ) };
+
+    // SAFETY: `shared_1_pa` and `shared_2_pa` own distinct 4 KiB-aligned SharedPages.
+    let shared1 = unsafe { &mut *(shared_1_pa as *mut SharedPage) };
+    let shared2 = unsafe { &mut *(shared_2_pa as *mut SharedPage) };
+
+    // Configure PCIe ECAM GPU filter for Slot 2: hide discrete GPU at 01:00.x.
+    let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
+    let mut slot2_pcie_filter = PcieFilter::new();
+    let _ = slot2_pcie_filter.hide_all_functions(0x01, 0x00);
+    let hidden_gpu_pa = ecam_base + Bdf::new(1, 0, 0).unwrap().ecam_offset(0);
 
     // SAFETY: ring 0 in 64-bit long mode.
     let host = unsafe { svm::capture_host_state() };
@@ -501,11 +527,14 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let mut regs1 = GuestRegs {
         rdx: u64::from(acpi_plat.pm1a_cnt_port),
         r8: scratch_1,
+        r10: shared_1_pa,
         ..GuestRegs::default()
     };
     let mut regs2 = GuestRegs {
         rdx: u64::from(acpi_plat.pm1a_cnt_port),
         r9: slot1_base, // forbidden foreign-slot address for NPT isolation proof
+        r10: shared_2_pa,
+        r11: hidden_gpu_pa, // hidden PCIe GPU 01:00.0 ECAM vendor/device register
         ..GuestRegs::default()
     };
 
@@ -516,16 +545,17 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let mut fallback_ms = 0u64;
 
     let mut npt_isolation_ok = false;
+    let mut pcie_gpu_hidden_ok = false;
     let mut swap_1_to_2_ok = false;
     let mut swap_2_to_1_ok = false;
     let mut slot1_ram_preserved_ok = false;
     let mut watchdog_rollback_ok = false;
 
     for step in 0..32u32 {
-        let (vmcb, vmcb_pa, regs) = if active_slot == 1 {
-            (&mut *vmcb1, pages.vmcb1_pa, &mut regs1)
+        let (vmcb, vmcb_pa, regs, shared_page) = if active_slot == 1 {
+            (&mut *vmcb1, pages.vmcb1_pa, &mut regs1, &mut *shared1)
         } else {
-            (&mut *vmcb2, pages.vmcb2_pa, &mut regs2)
+            (&mut *vmcb2, pages.vmcb2_pa, &mut regs2, &mut *shared2)
         };
 
         // SAFETY: ring 0, IF=0, SVM enabled, valid initialized VMCB.
@@ -540,39 +570,52 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             exit_codes::VMMCALL => {
                 let next_rip = if nrip != 0 { nrip } else { rip + 3 };
                 vmcb.set_rip(next_rip);
-                match rax as u32 {
-                    HYPERCALL_REQUEST_SWAP => {
-                        let target = regs.rbx as u32;
-                        pending_swap_target = Some(target);
+                fallback_ms += 100;
+                let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
+                let req_hc = shared_page.request.hypercall;
+                let req_seq = shared_page.request.seq;
+                let action =
+                    mailbox::dispatch_hypercall(shared_page, active_slot, now_ms, &mut watchdog);
+                let resp = shared_page.response;
+                if !resp.is_valid() || resp.seq != req_seq || resp.status != HvStatus::Ok as u32 {
+                    let _ = writeln!(
+                        uart,
+                        "[HV] ERROR: mailbox dispatch failed slot={active_slot} hc={req_hc} seq={req_seq} status={} resp_seq={}",
+                        resp.status, resp.seq
+                    );
+                    return;
+                }
+                match action {
+                    MailboxAction::SwapArmed { target_slot } => {
+                        pending_swap_target = Some(target_slot);
+                        if active_slot == 2 && regs.rdi == 0xFFFF_FFFF {
+                            pcie_gpu_hidden_ok = true;
+                        }
                         let _ = writeln!(
                             uart,
-                            "[HV] step={step} slot {active_slot} VMMCALL REQUEST_SWAP -> slot {target}"
+                            "[HV] step={step} slot {active_slot} MAILBOX REQUEST_SWAP seq={req_seq} -> slot {target_slot} (rdi=0x{:x})",
+                            regs.rdi
                         );
                     }
-                    HYPERCALL_HEARTBEAT => {
-                        let seq = regs.rbx as u32;
-                        fallback_ms += 100;
-                        let now_ms =
-                            sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
-                        let accepted = watchdog.heartbeat(active_slot, seq, now_ms);
+                    MailboxAction::None if req_hc == HYPERCALL_HEARTBEAT => {
                         if active_slot == 1 && regs.rcx as u32 == SLOT1_SENTINEL {
                             slot1_ram_preserved_ok = true;
                             let _ = writeln!(
                                 uart,
-                                "[HV] step={step} slot 1 HEARTBEAT seq={seq} t={now_ms}ms accepted={accepted} sentinel=0x{:x} (RAM preserved!)",
+                                "[HV] step={step} slot 1 MAILBOX HEARTBEAT seq={req_seq} t={now_ms}ms sentinel=0x{:x} (RAM preserved!)",
                                 regs.rcx as u32
                             );
                         } else {
                             let _ = writeln!(
                                 uart,
-                                "[HV] step={step} slot {active_slot} HEARTBEAT seq={seq} t={now_ms}ms accepted={accepted}"
+                                "[HV] step={step} slot {active_slot} MAILBOX HEARTBEAT seq={req_seq} t={now_ms}ms"
                             );
                         }
                     }
                     other => {
                         let _ = writeln!(
                             uart,
-                            "[HV] ERROR: unexpected hypercall {other} from slot {active_slot}"
+                            "[HV] ERROR: unexpected mailbox action {other:?} hc={req_hc} slot={active_slot}"
                         );
                         return;
                     }
@@ -585,6 +628,16 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     let _ = writeln!(
                         uart,
                         "[HV] step={step} NPT isolation OK: slot 2 blocked from slot 1 PA 0x{fault_pa:x}"
+                    );
+                    vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+                } else if active_slot == 2
+                    && let EcamAction::SpoofRead(val) =
+                        slot2_pcie_filter.decide_ecam_access(ecam_base, fault_pa, false)
+                {
+                    regs.rdi = u64::from(val);
+                    let _ = writeln!(
+                        uart,
+                        "[HV] step={step} PCIe ECAM filter OK: hid GPU 01:00.0 at PA 0x{fault_pa:x} -> spoofed 0x{val:08x}"
                     );
                     vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
                 } else {
@@ -616,6 +669,10 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         rip + 2
                     };
                     vmcb.set_rip(next_rip);
+                    // Clear outgoing slot's swap-requested latch so it can request another swap later.
+                    shared_page.header.flags &= !shared_flags::SWAP_REQUESTED;
+                    shared_page.header.target_slot = SLOT_NONE;
+
                     let prev = active_slot;
                     let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
                     watchdog.disarm();
@@ -685,6 +742,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         return;
                     }
                 } else if npt_isolation_ok
+                    && pcie_gpu_hidden_ok
                     && swap_1_to_2_ok
                     && swap_2_to_1_ok
                     && slot1_ram_preserved_ok
@@ -692,13 +750,13 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 {
                     let _ = writeln!(
                         uart,
-                        "[HV] Stage 2.3-2.5 FULL DEMO OK (ACPI + Real PM Timer + NPT + Fake-S3 + Rollback)!"
+                        "[HV] FULL DEMO OK (ACPI + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
                     );
                     return;
                 } else {
                     let _ = writeln!(
                         uart,
-                        "[HV] ERROR: incomplete milestones npt={npt_isolation_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
+                        "[HV] ERROR: incomplete milestones npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
                     );
                     return;
                 }
