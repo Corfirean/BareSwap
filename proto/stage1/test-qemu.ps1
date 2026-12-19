@@ -5,7 +5,8 @@
 
 [CmdletBinding()]
 param(
-    [int]$TimeoutSeconds = 15,
+    [switch]$Linux,
+    [int]$TimeoutSeconds = 30,
     [string]$QemuBin = "C:\Program Files\qemu\qemu-system-x86_64.exe"
 )
 
@@ -51,15 +52,24 @@ if (-not (Test-Path $MkEspExe)) {
 
 Write-Host "[2/4] Packing FAT16 ESP image..."
 Copy-Item $EfiSrc $EfiDst -Force
-& $MkEspExe $EspImg $EfiDst
+$VmlinuzPath = Join-Path $WorkDir "vmlinuz"
+if ($Linux) {
+    if (-not (Test-Path $VmlinuzPath)) {
+        throw "Linux bzImage not found at $VmlinuzPath (download Alpine vmlinuz-virt first)"
+    }
+    & $MkEspExe $EspImg $EfiDst $VmlinuzPath
+} else {
+    & $MkEspExe $EspImg $EfiDst
+}
 if ($LASTEXITCODE -ne 0) { throw "mkesp failed" }
 Copy-Item $OvmfVarsSrc $OvmfVars -Force
 Remove-Item $SerialLog -ErrorAction SilentlyContinue
 
-Write-Host "[3/4] Booting QEMU/OVMF (timeout ${TimeoutSeconds}s)..."
+$MemArg = if ($Linux) { "512M" } else { "256M" }
+Write-Host "[3/4] Booting QEMU/OVMF (ram=$MemArg, timeout ${TimeoutSeconds}s)..."
 $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
     "-machine", "q35",
-    "-m", "256M",
+    "-m", $MemArg,
     "-cpu", "EPYC",
     "-nographic",
     "-no-reboot",
@@ -71,7 +81,7 @@ $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
 ) -PassThru -NoNewWindow
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$doneMarker = "FULL DEMO OK"
+$doneMarker = if ($Linux) { "TWO-LINUX DEMO OK" } else { "FULL DEMO OK" }
 while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 300
     if ((Test-Path $SerialLog) -and ((Get-Content $SerialLog -Raw -ErrorAction SilentlyContinue) -match $doneMarker)) {
@@ -90,21 +100,33 @@ $logText = Get-Content $SerialLog -Raw
 Remove-Item $SerialLog -ErrorAction SilentlyContinue
 
 Write-Host "[4/4] Checking required milestones..."
-$required = @(
-    "\[COM1\] 16550 UART initialized",
-    "cpu svm=true npt=true",
-    "BootOrder \(\d+ entries\):",
-    "\[ESP\] found EFI\\BOOT\\BOOTX64\.EFI",
-    "\[HV\] ACPI: RSDP=0x[0-9a-f]+ PM1a=0x604 PM_TMR=0x608 \(24-bit\) S3_SLP_TYP=1 MCFG=0xe0000000",
-    "\[HV\] SVM enabled",
-    "CPUID leaf=0x40000000 -> eax=0x40000001 ebx=0x65726142 ecx=0x70617753 edx=0x5648",
-    "RDMSR 0xc0000080 -> 0xd00 \(SVME hidden\)",
-    "NPT isolation OK: slot 2 blocked from slot 1",
-    "PCIe ECAM filter OK: hid GPU 01:00\.0 at PA 0xe0100000 -> spoofed 0xffffffff",
-    "sentinel=0x11112222 \(RAM preserved!\)",
-    "WATCHDOG EXPIRED at real t=\d+ms \(slot 2 hung\) -> rolling back to slot 1!",
-    "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!"
-)
+$required = if ($Linux) {
+    @(
+        "\[ESP\] loaded Linux bzImage",
+        "\[HV\] TWO-LINUX MODE:",
+        "Linux version 6\.",
+        "bareswap_slot=1",
+        "bareswap_slot=2",
+        "Linux Slot 1 booted & yielded \(0xCF9\) -> switching to Linux Slot 2",
+        "TWO-LINUX DEMO OK \(Slot 1 \+ Slot 2 both booted & swapped under BareSwap AMD-V\)!"
+    )
+} else {
+    @(
+        "\[COM1\] 16550 UART initialized",
+        "cpu svm=true npt=true",
+        "BootOrder \(\d+ entries\):",
+        "\[ESP\] found EFI\\BOOT\\BOOTX64\.EFI",
+        "\[HV\] ACPI: RSDP=0x[0-9a-f]+ PM1a=0x604 PM_TMR=0x608 \(24-bit\) S3_SLP_TYP=1 MCFG=0xe0000000",
+        "\[HV\] SVM enabled",
+        "CPUID leaf=0x40000000 -> eax=0x40000001 ebx=0x65726142 ecx=0x70617753 edx=0x5648",
+        "RDMSR 0xc0000080 -> 0xd00 \(SVME hidden\)",
+        "NPT isolation OK: slot 2 blocked from slot 1",
+        "PCIe ECAM filter OK: hid GPU 01:00\.0 at PA 0xe0100000 -> spoofed 0xffffffff",
+        "sentinel=0x11112222 \(RAM preserved!\)",
+        "WATCHDOG EXPIRED at real t=\d+ms \(slot 2 hung\) -> rolling back to slot 1!",
+        "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!"
+    )
+}
 
 $missing = @()
 foreach ($pattern in $required) {

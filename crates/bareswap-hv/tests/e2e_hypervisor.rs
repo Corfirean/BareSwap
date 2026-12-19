@@ -236,7 +236,7 @@ fn full_two_slot_hypervisor_lifecycle_e2e() {
         &[s1],
     )
     .unwrap();
-    assert_eq!(bp.e820_entries(), 1);
+    assert_eq!(bp.e820_entries(), 3);
 
     let host = HostState {
         cr0: 0x8005_0033,

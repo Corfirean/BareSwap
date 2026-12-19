@@ -35,6 +35,7 @@ use bareswap_hv::acpi::{
     pm1_cnt,
 };
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
+use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, build_guest_identity_pt_4gib, create_root,
@@ -61,8 +62,18 @@ const EFI_GLOBAL: VariableVendor = VariableVendor::GLOBAL_VARIABLE;
 /// Stage-2 test quota per guest slot (64 MiB fits comfortably in QEMU's 256 MiB).
 const STAGE2_SLOT_QUOTA: u64 = 64 * 1024 * 1024;
 
-/// Number of 4 KiB pages reserved for both slots' NPT tables (128 KiB).
-const NPT_POOL_PAGES: usize = 32;
+/// Number of 4 KiB pages reserved for both slots' NPT tables (256 KiB).
+const NPT_POOL_PAGES: usize = 64;
+
+/// Maximum Linux `bzImage` size supported by the UEFI loader (16 MiB).
+const MAX_LINUX_KERNEL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Pre-loaded Linux `bzImage` buffer allocated before `ExitBootServices`.
+#[derive(Clone, Copy)]
+struct LoadedKernel {
+    pa: u64,
+    len: usize,
+}
 
 /// Short real-time watchdog timeout for the QEMU hang drill (1.5 seconds).
 const DEMO_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
@@ -77,6 +88,7 @@ struct BackingPages {
     iopm_pa: u64,
     msrpm_pa: u64,
     npt_pool_pa: u64,
+    linux_kernel: Option<LoadedKernel>,
 }
 
 /// Discovered platform ACPI parameters (with Q35 fallbacks if absent).
@@ -241,7 +253,7 @@ fn main() -> Status {
 
     // 5) Read-only ESP bootloader scan (stage 3 discovery; zero writes).
     scan_esp();
-    probe_esp_linux_kernel();
+    let linux_kernel = load_esp_linux_kernel();
 
     // 6) Stage 2 gate: leave the normal boot chain untouched if SVM+NPT absent.
     if !svm_caps.svm || !svm_caps.npt {
@@ -298,6 +310,7 @@ fn main() -> Status {
         iopm_pa: iopm_ptr.as_ptr() as u64,
         msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,
+        linux_kernel,
     };
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
@@ -431,6 +444,18 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         "[HV] memory map: {raw_count} EFI desc -> {usable_count} usable regions ({} MiB)",
         total_usable_bytes / (1024 * 1024)
     );
+
+    if let Some(kern) = pages.linux_kernel {
+        run_two_linux_demo(
+            uart,
+            &acpi_plat,
+            &usable[..usable_count],
+            total_usable_bytes,
+            pages,
+            kern,
+        );
+        return;
+    }
 
     // 2) Carve two 64 MiB guest RAM slots.
     let quotas = [
@@ -1022,44 +1047,445 @@ fn scan_esp() {
     scan_esp_dir(&mut efi_dir, "EFI", 4);
 }
 
-/// Check for an optional `\EFI\BARESWAP\vmlinuz` 64-bit Linux `bzImage` on the
-/// ESP (read-only header probe).
-fn probe_esp_linux_kernel() {
-    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+/// Prepare one Linux 64-bit guest slot (4 GiB identity PT, `BootParams`,
+/// cmdline, and relocated `bzImage` payload) inside `[slot_base, slot_base + slot_size)`.
+///
+/// # Safety
+/// Caller guarantees `[slot_base, slot_base + slot_size)` is owned RAM and
+/// `bzimage` is a validated 64-bit Linux `bzImage`.
+unsafe fn setup_linux_slot(
+    slot_ext: bareswap_hv::slot::SlotExtent,
+    bzimage: &[u8],
+    cmdline: &[u8],
+) -> Option<(u64, u64, u64, u64)> {
+    let info = parse_bzimage(bzimage).ok()?;
+    let slot_base = slot_ext.base;
+    let align = info.kernel_alignment.max(0x20_0000);
+    let kernel_load_pa = (slot_base + 0x20_0000 + align - 1) & !(align - 1);
+    let needed_end = kernel_load_pa.checked_add(info.init_size)?;
+    if needed_end > slot_base.checked_add(slot_ext.size)? {
+        return None;
+    }
+
+    // SAFETY: slot_base is 4 KiB-aligned owned RAM.
+    let pt_tables = unsafe { &mut *(slot_base as *mut [PageTable; 6]) };
+    let guest_cr3 = bareswap_hv::npt::build_guest_identity_pt_4gib(pt_tables, slot_base);
+
+    let boot_params_pa = slot_base + 0x8000;
+    let cmdline_pa = slot_base + 0x9000;
+    let stack_top_pa = slot_base + 0xA000;
+
+    // SAFETY: all destination addresses lie within the slot's owned RAM.
+    unsafe {
+        let bp = &mut *(boot_params_pa as *mut BootParams);
+        bp.build(bzimage, kernel_load_pa, cmdline_pa, None, &[slot_ext])
+            .ok()?;
+
+        let cmd_dst = core::slice::from_raw_parts_mut(cmdline_pa as *mut u8, PAGE_SIZE as usize);
+        cmd_dst.fill(0);
+        let n = cmdline.len().min(PAGE_SIZE as usize - 1);
+        cmd_dst[..n].copy_from_slice(&cmdline[..n]);
+
+        let payload = &bzimage[info.payload_offset..];
+        let kern_dst = core::slice::from_raw_parts_mut(kernel_load_pa as *mut u8, payload.len());
+        kern_dst.copy_from_slice(payload);
+    }
+
+    Some((guest_cr3, kernel_load_pa, boot_params_pa, stack_top_pa))
+}
+
+/// Boot two real 64-bit Linux kernels in isolated NPT slots under BareSwap
+/// AMD-V and switch between them on `HLT` yield.
+fn run_two_linux_demo(
+    uart: &mut bareswap_hv::com::Uart,
+    acpi_plat: &AcpiPlatform,
+    usable: &[Region],
+    total_usable_bytes: u64,
+    pages: &BackingPages,
+    kern: LoadedKernel,
+) {
+    let slot_quota = if total_usable_bytes >= 320 * 1024 * 1024 {
+        128 * 1024 * 1024
+    } else {
+        STAGE2_SLOT_QUOTA
+    };
+    let quotas = [
+        QuotaRequest {
+            id: 1,
+            size: slot_quota,
+        },
+        QuotaRequest {
+            id: 2,
+            size: slot_quota,
+        },
+    ];
+    let Ok(slots) = allocate_slots(usable, &quotas) else {
+        let _ = writeln!(uart, "[HV] ERROR: Linux slot allocation failed");
         return;
     };
-    let Ok(mut root) = fs.open_volume() else {
+    let (Some(&slot1), Some(&slot2)) = (slots.extents.get(0), slots.extents.get(1)) else {
+        let _ = writeln!(uart, "[HV] ERROR: expected two contiguous Linux slots");
         return;
+    };
+    let _ = writeln!(
+        uart,
+        "[HV] TWO-LINUX MODE: slot1=0x{:x} ({} MiB) slot2=0x{:x} ({} MiB)",
+        slot1.base,
+        slot1.size / (1024 * 1024),
+        slot2.base,
+        slot2.size / (1024 * 1024)
+    );
+
+    // Build isolated NPTs: low 1 MiB + each slot's own RAM (foreign slot unmapped).
+    // SAFETY: `npt_pool_pa` owns `NPT_POOL_PAGES` contiguous 4 KiB tables.
+    let npt_frames = unsafe {
+        core::slice::from_raw_parts_mut(pages.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
+    };
+    let mut pool = NptPool::new(npt_frames, pages.npt_pool_pa);
+    let (Ok(npt1), Ok(npt2)) = (create_root(&mut pool), create_root(&mut pool)) else {
+        let _ = writeln!(uart, "[HV] ERROR: failed to create Linux NPT roots");
+        return;
+    };
+    if map_identity_range(&mut pool, npt1, 0, 0x10_0000, GUEST_RAM_FLAGS).is_err()
+        || map_identity_range(&mut pool, npt2, 0, 0x10_0000, GUEST_RAM_FLAGS).is_err()
+        || map_identity_range(&mut pool, npt1, slot1.base, slot1.size, GUEST_RAM_FLAGS).is_err()
+        || map_identity_range(&mut pool, npt2, slot2.base, slot2.size, GUEST_RAM_FLAGS).is_err()
+    {
+        let _ = writeln!(uart, "[HV] ERROR: failed to map Linux slot NPTs");
+        return;
+    }
+
+    // Configure IOPM (PM1a + Q35 PCI reset 0xCF9; COM1 0x3F8..0x3FF passes directly through!).
+    // SAFETY: `iopm_pa` and `msrpm_pa` own valid zeroed backing pages.
+    let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
+    iopm.zero();
+    iopm.set_port(acpi_plat.pm1a_cnt_port);
+    iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
+    iopm.set_port(0x0CF9);
+
+    let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
+    msrpm.zero();
+    msrpm.set_intercept(msr::EFER, true, true);
+    msrpm.set_intercept(msr::VM_CR, true, true);
+    msrpm.set_intercept(msr::VM_HSAVE_PA, true, true);
+
+    // SAFETY: ring 0, IF=0, valid dedicated HSAVE page.
+    if let Err(err) = unsafe { svm::enable_svm(pages.hsave_pa) } {
+        let _ = writeln!(uart, "[HV] ERROR: enable_svm failed: {err:?}");
+        return;
+    }
+
+    // SAFETY: `kern.pa` holds `kern.len` bytes of validated bzImage in LOADER_DATA.
+    let bzimage = unsafe { core::slice::from_raw_parts(kern.pa as *const u8, kern.len) };
+    let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=1";
+    let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=2";
+
+    // SAFETY: both slots are owned RAM regions.
+    let Some((cr3_1, kload_1, bp_1, rsp_1)) = (unsafe { setup_linux_slot(slot1, bzimage, cmd1) })
+    else {
+        let _ = writeln!(uart, "[HV] ERROR: failed to set up Linux Slot 1");
+        return;
+    };
+    let Some((cr3_2, kload_2, bp_2, rsp_2)) = (unsafe { setup_linux_slot(slot2, bzimage, cmd2) })
+    else {
+        let _ = writeln!(uart, "[HV] ERROR: failed to set up Linux Slot 2");
+        return;
+    };
+
+    // SAFETY: ring 0 in 64-bit long mode.
+    let host = unsafe { svm::capture_host_state() };
+    let vmcb1 = unsafe { &mut *(pages.vmcb1_pa as *mut Vmcb) };
+    let vmcb2 = unsafe { &mut *(pages.vmcb2_pa as *mut Vmcb) };
+
+    let mut regs1 = init_linux_guest_vmcb(
+        vmcb1,
+        &host,
+        kload_1,
+        bp_1,
+        cr3_1,
+        rsp_1,
+        npt1.phys,
+        1,
+        pages.iopm_pa,
+        pages.msrpm_pa,
+    );
+    let mut regs2 = init_linux_guest_vmcb(
+        vmcb2,
+        &host,
+        kload_2,
+        bp_2,
+        cr3_2,
+        rsp_2,
+        npt2.phys,
+        2,
+        pages.iopm_pa,
+        pages.msrpm_pa,
+    );
+
+    let mut fpu1 = FpuState::zeroed();
+    let mut fpu2 = FpuState::zeroed();
+    // SAFETY: ring 0, SVM enabled, OSFXSR active.
+    unsafe {
+        svm::vmsave(pages.vmcb1_pa);
+        svm::vmsave(pages.vmcb2_pa);
+        svm::fxsave(&mut fpu1);
+        svm::fxsave(&mut fpu2);
+    }
+
+    let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
+    let mut slot2_pcie = PcieFilter::new();
+    let _ = slot2_pcie.hide_all_functions(0x01, 0x00);
+
+    let _ = writeln!(
+        uart,
+        "[HV] launching Linux Slot 1 at RIP=0x{:x} (boot_params=0x{:x})",
+        vmcb1.rip(),
+        bp_1
+    );
+
+    let mut active_slot = 1u32;
+    let mut slot1_booted = false;
+    let mut slot2_booted = false;
+
+    for _exit_num in 0..50_000u32 {
+        let (vmcb, vmcb_pa, regs, my_npt, other_slot, shared_pa) = if active_slot == 1 {
+            (
+                &mut *vmcb1,
+                pages.vmcb1_pa,
+                &mut regs1,
+                npt1,
+                slot2,
+                slot1.base + 0x7000,
+            )
+        } else {
+            (
+                &mut *vmcb2,
+                pages.vmcb2_pa,
+                &mut regs2,
+                npt2,
+                slot1,
+                slot2.base + 0x7000,
+            )
+        };
+
+        // SAFETY: ring 0, IF=0, SVM enabled, distinct valid guest/host VMCBs.
+        unsafe { svm::vmrun_full(vmcb_pa, pages.host_vmcb_pa, regs) };
+
+        let code = vmcb.exitcode();
+        let rip = vmcb.rip();
+        let nrip = vmcb.nrip();
+        let rax = vmcb.rax();
+
+        match code {
+            exit_codes::CPUID => {
+                let leaf = rax as u32;
+                let subleaf = regs.rcx as u32;
+                let host_cpuid = svm::cpuid_count(leaf, subleaf);
+                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, shared_pa);
+                vmcb.set_rax(u64::from(filtered.eax));
+                regs.rbx = u64::from(filtered.ebx);
+                regs.rcx = u64::from(filtered.ecx);
+                regs.rdx = u64::from(filtered.edx);
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::MSR => {
+                let is_write = vmcb.exitinfo1() != 0;
+                let msr_id = regs.rcx as u32;
+                let write_val = (regs.rdx << 32) | (rax & 0xFFFF_FFFF);
+                match svm::emulate_msr(msr_id, is_write, write_val, vmcb.efer()) {
+                    MsrAction::ReturnValue(val) => {
+                        vmcb.set_rax(val & 0xFFFF_FFFF);
+                        regs.rdx = val >> 32;
+                    }
+                    MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                }
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::NPF => {
+                let fault_pa = vmcb.exitinfo2();
+                // Enforce strict cross-slot RAM isolation.
+                if fault_pa >= other_slot.base && fault_pa < other_slot.base + other_slot.size {
+                    let _ = writeln!(
+                        uart,
+                        "[HV] BLOCKED: Linux slot {active_slot} tried to access foreign slot PA 0x{fault_pa:x}"
+                    );
+                    vmcb.inject_exception(13, Some(0)); // #GP(0)
+                } else if active_slot == 2
+                    && matches!(
+                        slot2_pcie.decide_ecam_access(ecam_base, fault_pa, false),
+                        EcamAction::SpoofRead(_)
+                    )
+                {
+                    vmcb.set_rax(0xFFFF_FFFF);
+                    vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+                } else {
+                    // Lazy identity-map legitimate platform MMIO/ACPI 2 MiB region.
+                    let page_2m = fault_pa & !0x1F_FFFF;
+                    let page_4k = fault_pa & !0xFFF;
+                    let overlaps_other = page_2m < other_slot.base + other_slot.size
+                        && page_2m + 0x20_0000 > other_slot.base;
+                    let res = if overlaps_other {
+                        map_identity_range(&mut pool, my_npt, page_4k, PAGE_SIZE, GUEST_RAM_FLAGS)
+                    } else {
+                        map_identity_range(&mut pool, my_npt, page_2m, 0x20_0000, GUEST_RAM_FLAGS)
+                    };
+                    if res.is_err() {
+                        let _ = writeln!(
+                            uart,
+                            "[HV] ERROR: NPT pool exhausted mapping MMIO PA 0x{fault_pa:x}"
+                        );
+                        return;
+                    }
+                }
+            }
+            exit_codes::IOIO => {
+                let io = IoioExitInfo::decode(vmcb.exitinfo1(), vmcb.exitinfo2());
+                let next_rip = if io.next_rip > rip {
+                    io.next_rip
+                } else {
+                    rip + 2
+                };
+                vmcb.set_rip(next_rip);
+                if !io.is_read && io.port == 0x0CF9 {
+                    if active_slot == 1 && !slot1_booted {
+                        slot1_booted = true;
+                        let _ = writeln!(
+                            uart,
+                            "\r\n[HV] === Linux Slot 1 booted & yielded (0xCF9) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                            vmcb2.rip()
+                        );
+                        // SAFETY: ring 0, OSFXSR active.
+                        unsafe {
+                            svm::fxsave(&mut fpu1);
+                            svm::fxrstor(&fpu2);
+                        }
+                        active_slot = 2;
+                        vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                    } else if active_slot == 2 && !slot2_booted {
+                        let _ = writeln!(
+                            uart,
+                            "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
+                        );
+                        return;
+                    }
+                }
+            }
+            exit_codes::HLT => {
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 1 });
+                if active_slot == 1 && !slot1_booted {
+                    slot1_booted = true;
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] === Linux Slot 1 booted & yielded (HLT) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                        vmcb2.rip()
+                    );
+                    // SAFETY: ring 0, OSFXSR active.
+                    unsafe {
+                        svm::fxsave(&mut fpu1);
+                        svm::fxrstor(&fpu2);
+                    }
+                    active_slot = 2;
+                    vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                } else if active_slot == 2 && !slot2_booted {
+                    slot2_booted = true;
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] === Linux Slot 2 booted & yielded (HLT) -> switching back to Linux Slot 1 ==="
+                    );
+                    // SAFETY: ring 0, OSFXSR active.
+                    unsafe {
+                        svm::fxsave(&mut fpu2);
+                        svm::fxrstor(&fpu1);
+                    }
+                    active_slot = 1;
+                    vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                } else if slot1_booted && slot2_booted {
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
+                    );
+                    return;
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    uart,
+                    "[HV] Linux slot {active_slot} exit code=0x{code:x} rip=0x{rip:x} info1=0x{:x} info2=0x{:x}",
+                    vmcb.exitinfo1(),
+                    vmcb.exitinfo2()
+                );
+                return;
+            }
+        }
+    }
+    let _ = writeln!(uart, "[HV] ERROR: Linux scheduler exit budget exceeded");
+}
+
+/// Load an optional `\EFI\BARESWAP\vmlinuz` 64-bit Linux `bzImage` from the
+/// ESP into a `LOADER_DATA` buffer before `ExitBootServices`.
+fn load_esp_linux_kernel() -> Option<LoadedKernel> {
+    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+        return None;
+    };
+    let Ok(mut root) = fs.open_volume() else {
+        return None;
     };
     let mut path_buf = [0u16; 48];
     let Ok(path) = CStr16::from_str_with_buf(r"EFI\BARESWAP\vmlinuz", &mut path_buf) else {
-        return;
+        return None;
     };
     let Ok(handle) = root.open(path, FileMode::Read, FileAttribute::empty()) else {
         log_line(r"[ESP] no \EFI\BARESWAP\vmlinuz -> running 2-slot HV self-test");
-        return;
+        return None;
     };
-    let Some(mut file) = handle.into_regular_file() else {
-        return;
+    let mut file = handle.into_regular_file()?;
+
+    let pages = MAX_LINUX_KERNEL_BYTES / (PAGE_SIZE as usize);
+    let Ok(buf_ptr) =
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+    else {
+        log_err("[ESP] failed to allocate 16 MiB buffer for vmlinuz");
+        return None;
     };
-    let mut hdr = [0u8; 4096];
-    let Ok(n) = file.read(&mut hdr) else {
-        log_err(r"[ESP] failed to read \EFI\BARESWAP\vmlinuz header");
-        return;
-    };
-    match bareswap_hv::linux_boot::parse_bzimage(&hdr[..n]) {
+    // SAFETY: `buf_ptr` owns `MAX_LINUX_KERNEL_BYTES` of freshly allocated LOADER_DATA.
+    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr.as_ptr(), MAX_LINUX_KERNEL_BYTES) };
+
+    let mut total = 0usize;
+    loop {
+        if total == buf.len() {
+            log_err("[ESP] vmlinuz exceeds 16 MiB limit");
+            return None;
+        }
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                log_err(r"[ESP] failed while reading \EFI\BARESWAP\vmlinuz");
+                return None;
+            }
+        }
+    }
+
+    match parse_bzimage(&buf[..total]) {
         Ok(info) => {
             log_line(&alloc::format!(
-                "[ESP] Linux bzImage ready: proto=0x{:x} align=0x{:x} init={} MiB",
+                "[ESP] loaded Linux bzImage ({} KiB, proto=0x{:x}, align=0x{:x}, init={} MiB)",
+                total / 1024,
                 info.version,
                 info.kernel_alignment,
                 info.init_size / (1024 * 1024)
             ));
+            Some(LoadedKernel {
+                pa: buf_ptr.as_ptr() as u64,
+                len: total,
+            })
         }
         Err(err) => {
             log_err(&alloc::format!(
                 "[ESP] invalid Linux bzImage header: {err:?}"
             ));
+            None
         }
     }
 }

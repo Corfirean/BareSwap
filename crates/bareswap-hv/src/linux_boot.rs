@@ -232,15 +232,30 @@ impl BootParams {
             write_u32(&mut self.bytes, offsets::RAMDISK_SIZE, rd_size);
         }
 
-        // Populate E820 table from the slot's owned RAM extents.
-        let count = slot_extents.len().min(MAX_BOOT_E820_ENTRIES);
-        self.bytes[offsets::E820_ENTRIES] = count as u8;
-        for (i, ext) in slot_extents.iter().take(count).enumerate() {
+        // Populate E820 table: Linux `e820__memory_setup_default()` ignores
+        // tables with `< 2` entries and falls back to BIOS-e801, so always
+        // include conventional low RAM + EBDA/BIOS reserved hole before the
+        // slot's owned RAM extents.
+        let mut idx = 0usize;
+        let write_e820 = |buf: &mut [u8], i: usize, addr: u64, size: u64, ty: u32| {
             let off = offsets::E820_TABLE + i * 20;
-            write_u64(&mut self.bytes, off, ext.base);
-            write_u64(&mut self.bytes, off + 8, ext.size);
-            write_u32(&mut self.bytes, off + 16, E820_RAM);
+            write_u64(buf, off, addr);
+            write_u64(buf, off + 8, size);
+            write_u32(buf, off + 16, ty);
+        };
+        write_e820(&mut self.bytes, idx, 0x0, 0x9_F000, E820_RAM);
+        idx += 1;
+        write_e820(&mut self.bytes, idx, 0x9_F000, 0x6_1000, E820_RESERVED);
+        idx += 1;
+
+        for ext in slot_extents {
+            if idx >= MAX_BOOT_E820_ENTRIES {
+                break;
+            }
+            write_e820(&mut self.bytes, idx, ext.base, ext.size, E820_RAM);
+            idx += 1;
         }
+        self.bytes[offsets::E820_ENTRIES] = idx as u8;
 
         Ok(info)
     }
@@ -339,10 +354,11 @@ mod tests {
         assert_eq!(read_u32(&bp.bytes, offsets::CMD_LINE_PTR), 0x0401_0000);
         assert_eq!(read_u32(&bp.bytes, offsets::RAMDISK_IMAGE), 0x0500_0000);
         assert_eq!(read_u32(&bp.bytes, offsets::RAMDISK_SIZE), 12345);
-        assert_eq!(bp.e820_entries(), 1);
+        assert_eq!(bp.e820_entries(), 3);
+        let slot_e820_off = offsets::E820_TABLE + 2 * 20;
         assert_eq!(
             u64::from_le_bytes(
-                bp.bytes[offsets::E820_TABLE..offsets::E820_TABLE + 8]
+                bp.bytes[slot_e820_off..slot_e820_off + 8]
                     .try_into()
                     .unwrap()
             ),
