@@ -26,7 +26,7 @@ use uefi::boot::{AllocateType, MemoryType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
-use uefi::proto::media::file::{File as _, FileAttribute, FileMode};
+use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode};
 use uefi::runtime::VariableVendor;
 use uefi::table::cfg::ConfigTableEntry;
 
@@ -781,7 +781,40 @@ fn dump_boot_option(id: u16) {
     log_line(&alloc::format!("Boot{id:04X}: {state} - \"{desc_str}\""));
 }
 
-/// Read-only scan of `\EFI\<dir>\*.efi` on the filesystem we booted from.
+/// Recursively scan an ESP directory up to `remaining_depth` levels (read-only).
+///
+/// Depth 4 catches 3-level paths like `EFI\Microsoft\Boot\bootmgfw.efi` as
+/// well as 2-level paths like `EFI\BOOT\BOOTX64.EFI` and `EFI\ubuntu\grubx64.efi`.
+fn scan_esp_dir(dir: &mut Directory, prefix: &str, remaining_depth: u8) {
+    if remaining_depth == 0 {
+        return;
+    }
+    let mut entry_buf = [0u8; 512];
+    while let Ok(Some(entry)) = dir.read_entry(&mut entry_buf) {
+        let name = entry.file_name();
+        let name_str = alloc::format!("{name}");
+        if name_str == "." || name_str == ".." {
+            continue;
+        }
+        let rel_path = alloc::format!("{prefix}\\{name_str}");
+        if entry.is_directory() {
+            if let Ok(handle) = dir.open(name, FileMode::Read, FileAttribute::empty())
+                && let Some(mut sub_dir) = handle.into_directory()
+            {
+                scan_esp_dir(&mut sub_dir, &rel_path, remaining_depth - 1);
+            }
+        } else {
+            let mut lower = name_str;
+            lower.make_ascii_lowercase();
+            if lower.ends_with(".efi") {
+                let kind = bootvars::classify_efi_path(&rel_path);
+                log_line(&alloc::format!("[ESP] found {rel_path} ({kind:?})"));
+            }
+        }
+    }
+}
+
+/// Read-only scan of `\EFI` (up to 4 levels deep) on the boot filesystem.
 fn scan_esp() {
     let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
         log_err("[ESP] image filesystem unavailable");
@@ -803,37 +836,7 @@ fn scan_esp() {
         return;
     };
 
-    let mut dir_buf = [0u8; 512];
-    let mut file_buf = [0u8; 512];
-    while let Ok(Some(entry)) = efi_dir.read_entry(&mut dir_buf) {
-        if !entry.is_directory() {
-            continue;
-        }
-        let dir_name = entry.file_name();
-        let dir_str = alloc::format!("{dir_name}");
-        if dir_str == "." || dir_str == ".." {
-            continue;
-        }
-        let Ok(sub_handle) = efi_dir.open(dir_name, FileMode::Read, FileAttribute::empty()) else {
-            continue;
-        };
-        let Some(mut sub_dir) = sub_handle.into_directory() else {
-            continue;
-        };
-        while let Ok(Some(file_entry)) = sub_dir.read_entry(&mut file_buf) {
-            if file_entry.is_directory() {
-                continue;
-            }
-            let file_str = alloc::format!("{}", file_entry.file_name());
-            let rel_path = alloc::format!("EFI\\{dir_str}\\{file_str}");
-            let mut lower = file_str.clone();
-            lower.make_ascii_lowercase();
-            if lower.ends_with(".efi") {
-                let kind = bootvars::classify_efi_path(&rel_path);
-                log_line(&alloc::format!("[ESP] found {rel_path} ({kind:?})"));
-            }
-        }
-    }
+    scan_esp_dir(&mut efi_dir, "EFI", 4);
 }
 
 /// Write `msg` followed by a newline to the UEFI console (`stdout`).

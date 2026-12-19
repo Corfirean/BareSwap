@@ -403,6 +403,37 @@ pub fn build_guest_identity_pt(tables: &mut [PageTable; 3], base_pa: u64) -> u64
     base_pa
 }
 
+/// Build a 6-page (24 KiB) guest-side x86-64 identity page table covering
+/// `0..4 GiB` (1 PML4 + 1 PDPT + 4 PD tables of 512 x 2 MiB huge pages).
+///
+/// Covers low RAM, high RAM below 4 GiB, and PCIe ECAM MMIO (e.g. `0xE000_0000`
+/// on QEMU Q35) while keeping all guest page tables inside the guest's slot.
+pub fn build_guest_identity_pt_4gib(tables: &mut [PageTable; 6], base_pa: u64) -> u64 {
+    for table in tables.iter_mut() {
+        table.zero();
+    }
+
+    let pdpt_pa = base_pa + PAGE_SIZE;
+    let flags = npt_pte::VALID | npt_pte::WRITABLE;
+
+    tables[0].entries[0] = (pdpt_pa & npt_pte::PA_MASK) | flags;
+    for gib in 0..4usize {
+        let pd_pa = base_pa + ((2 + gib) as u64) * PAGE_SIZE;
+        tables[1].entries[gib] = (pd_pa & npt_pte::PA_MASK) | flags;
+        let gib_base = (gib as u64) * (1024 * 1024 * 1024);
+        for (i, entry) in tables[2 + gib]
+            .entries
+            .iter_mut()
+            .enumerate()
+            .take(ENTRIES_PER_TABLE)
+        {
+            let pa = gib_base + (i as u64) * LARGE_PAGE_SIZE;
+            *entry = pa | flags | npt_pte::PAGE_SIZE_BIT;
+        }
+    }
+    base_pa
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +538,15 @@ mod tests {
         assert_eq!(tables[1].entries[0], 0x0400_2000 | 0x3);
         assert_eq!(tables[2].entries[0], 0x83);
         assert_eq!(tables[2].entries[511], (511 * LARGE_PAGE_SIZE) | 0x83);
+    }
+
+    #[test]
+    fn build_guest_identity_pt_4gib_covers_ecam_mmio() {
+        let mut tables = [PageTable::zeroed(); 6];
+        let cr3 = build_guest_identity_pt_4gib(&mut tables, 0x0400_0000);
+        assert_eq!(cr3, 0x0400_0000);
+        assert_eq!(tables[1].entries[3], 0x0400_5000 | 0x3);
+        // 0xE000_0000 = 3 GiB + 512 MiB => PD index 256 inside gib=3 (tables[5]).
+        assert_eq!(tables[5].entries[256], 0xE000_0000 | 0x83);
     }
 }

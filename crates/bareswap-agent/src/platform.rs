@@ -51,15 +51,61 @@ pub trait PlatformOps {
     fn sync_filesystems(&self) -> Result<(), PlatformError>;
 }
 
+/// Parse the stdout of `reg query ...\Power /v HiberbootEnabled`.
+///
+/// Looks for a `HiberbootEnabled REG_DWORD 0x0|0x1` line (case-insensitive).
+#[must_use]
+pub fn parse_hiberboot_reg_output(stdout: &str) -> Option<bool> {
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else { continue };
+        if !name.eq_ignore_ascii_case("HiberbootEnabled") {
+            continue;
+        }
+        let Some(_kind) = parts.next() else { continue };
+        let Some(raw_val) = parts.next() else {
+            continue;
+        };
+        let parsed = if let Some(hex) = raw_val
+            .strip_prefix("0x")
+            .or_else(|| raw_val.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            raw_val.parse::<u32>().ok()
+        };
+        return parsed.map(|v| v != 0);
+    }
+    None
+}
+
 /// Windows implementation (stage 3).
 #[derive(Debug, Default)]
 pub struct Windows;
 
 impl PlatformOps for Windows {
     fn fast_startup_enabled(&self) -> Option<bool> {
-        // TODO(stage-3): read registry
-        // HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\HiberbootEnabled
-        None
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("reg.exe")
+                .args([
+                    "query",
+                    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+                    "/v",
+                    "HiberbootEnabled",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_hiberboot_reg_output(&stdout)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
@@ -150,7 +196,17 @@ mod tests {
         assert_eq!(w.enter_sleep_s3(), Err(PlatformError::NotImplemented));
         assert_eq!(w.reboot_to_firmware(), Err(PlatformError::NotImplemented));
         assert_eq!(w.sync_filesystems(), Err(PlatformError::NotImplemented));
-        assert_eq!(w.fast_startup_enabled(), None);
+    }
+
+    #[test]
+    fn parse_hiberboot_reg_output_handles_hex_and_missing() {
+        let enabled = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\r\n    HiberbootEnabled    REG_DWORD    0x1\r\n";
+        assert_eq!(parse_hiberboot_reg_output(enabled), Some(true));
+
+        let disabled = "    HiberbootEnabled    REG_DWORD    0x0\n";
+        assert_eq!(parse_hiberboot_reg_output(disabled), Some(false));
+
+        assert_eq!(parse_hiberboot_reg_output("ERROR: not found"), None);
     }
 
     #[test]

@@ -31,10 +31,15 @@
       button:hover:not(:disabled) { background: #4338ca; }
       button:disabled { background: #374151; color: #9ca3af; cursor: not-allowed; }
       #hint { font-size: 11px; color: #6b7280; margin-top: 4px; }
+      #warn {
+        display: none; font-size: 11px; color: #fde68a; background: #78350f;
+        border-radius: 6px; padding: 6px 8px; margin-bottom: 8px;
+      }
     </style>
   </head>
   <body>
     <h1><span id="hv-dot" class="dot yellow"></span>BareSwap</h1>
+    <div id="warn"></div>
     <div id="cards"></div>
     <div id="hint">Loading…</div>
     <script>
@@ -79,6 +84,14 @@
             card.appendChild(left);
             card.appendChild(btn);
             cards.appendChild(card);
+          }
+          const warn = document.getElementById('warn');
+          if (status.fast_startup_enabled === true) {
+            warn.textContent =
+              'Warning: Windows Fast Startup is enabled (shared partition corruption risk).';
+            warn.style.display = 'block';
+          } else {
+            warn.style.display = 'none';
           }
           document.getElementById('hint').textContent = status.hv_ready
             ? ''

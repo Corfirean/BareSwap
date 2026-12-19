@@ -346,7 +346,10 @@ pub fn parse_dsdt_s3_slp_typ(dsdt: &[u8]) -> Option<u8> {
                         0x0A => u32::from(*aml.get(val_pos + 1)?),         // BytePrefix
                         0x0B => u32::from(read_u16_le(aml, val_pos + 1)?), // WordPrefix
                         0x0C => read_u32_le(aml, val_pos + 1)?,            // DWordPrefix
-                        _ => return None,
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
                     };
                     return Some((raw & 0x7) as u8);
                 }
@@ -603,6 +606,17 @@ mod tests {
             ],
         );
         assert_eq!(parse_dsdt_s3_slp_typ(&dsdt_word), Some(3));
+
+        // Earlier false-positive _S3_ with non-integer opcode is skipped cleanly.
+        let dsdt_skip = build_sdt(
+            b"DSDT",
+            2,
+            &[
+                0x08, b'_', b'S', b'3', b'_', 0x12, 0x04, 0x01, 0xFF, // invalid opcode
+                0x08, 0x5C, b'_', b'S', b'3', b'_', 0x12, 0x06, 0x04, 0x0A, 0x05,
+            ],
+        );
+        assert_eq!(parse_dsdt_s3_slp_typ(&dsdt_skip), Some(5));
     }
 
     #[test]

@@ -15,6 +15,9 @@ pub struct AgentStatus {
     /// `true` = hypervisor active (green dot), `false` = fallback mode
     /// (yellow dot, only BootNext reboot available).
     pub hv_ready: bool,
+    /// Windows Fast Startup (`HiberbootEnabled`) state, if applicable/known.
+    /// When `Some(true)`, the UI warns about shared-partition corruption risk.
+    pub fast_startup_enabled: Option<bool>,
 }
 
 /// One OS card in the popover (spec §4: name, status, RAM/GPU bar only).

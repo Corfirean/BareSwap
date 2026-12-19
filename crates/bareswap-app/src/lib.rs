@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use bareswap_agent::{
     client::{ClientError, FallbackClient, HvClient},
     dto::{AgentStatus, OsStatus},
+    platform::{CurrentPlatform, PlatformOps},
 };
 use tauri::{
     Manager, PhysicalPosition,
@@ -33,8 +34,8 @@ impl Default for AppState {
     }
 }
 
-/// Build an [`AgentStatus`] snapshot from any [`HvClient`] implementation.
-fn build_status(client: &mut dyn HvClient) -> AgentStatus {
+/// Build an [`AgentStatus`] snapshot from any [`HvClient`] and [`PlatformOps`].
+fn build_status(client: &mut dyn HvClient, platform: &dyn PlatformOps) -> AgentStatus {
     let hv_status = client.status();
     let hv_ready = hv_status.is_ok();
     let inactive_state = if hv_ready { "sleeping in RAM" } else { "cold" };
@@ -56,6 +57,7 @@ fn build_status(client: &mut dyn HvClient) -> AgentStatus {
             },
         ],
         hv_ready,
+        fast_startup_enabled: platform.fast_startup_enabled(),
     }
 }
 
@@ -63,7 +65,8 @@ fn build_status(client: &mut dyn HvClient) -> AgentStatus {
 #[tauri::command]
 fn get_status(state: tauri::State<AppState>) -> Result<AgentStatus, String> {
     let mut client = state.client.lock().map_err(|e| e.to_string())?;
-    Ok(build_status(client.as_mut()))
+    let platform = CurrentPlatform::default();
+    Ok(build_status(client.as_mut(), &platform))
 }
 
 /// Request a swap to `target_os` (stub until the stage-2 driver exists).
@@ -170,8 +173,10 @@ mod tests {
     #[test]
     fn fallback_status_marks_inactive_os_cold() {
         let mut client = FallbackClient;
-        let status = build_status(&mut client);
+        let platform = bareswap_agent::platform::UnsupportedPlatform;
+        let status = build_status(&mut client, &platform);
         assert!(!status.hv_ready);
+        assert_eq!(status.fast_startup_enabled, None);
         assert_eq!(status.oses.len(), 2);
         assert_eq!(status.oses[0].state, "active");
         assert_eq!(status.oses[1].state, "cold");
@@ -181,6 +186,7 @@ mod tests {
     fn default_app_state_uses_fallback_client() {
         let state = AppState::default();
         let mut client = state.client.lock().expect("mutex not poisoned");
-        assert!(!build_status(client.as_mut()).hv_ready);
+        let platform = bareswap_agent::platform::UnsupportedPlatform;
+        assert!(!build_status(client.as_mut(), &platform).hv_ready);
     }
 }
