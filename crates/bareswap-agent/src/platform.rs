@@ -27,6 +27,8 @@ impl core::fmt::Display for PlatformError {
     }
 }
 
+impl core::error::Error for PlatformError {}
+
 /// OS-specific operations the agent performs around a swap.
 pub trait PlatformOps {
     /// Windows Fast Startup (hiberboot) state.
@@ -104,6 +106,28 @@ impl PlatformOps for Linux {
     }
 }
 
+/// Explicit fallback platform for unsupported OSes.
+#[derive(Debug, Default)]
+pub struct UnsupportedPlatform;
+
+impl PlatformOps for UnsupportedPlatform {
+    fn fast_startup_enabled(&self) -> Option<bool> {
+        None
+    }
+
+    fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::NotImplemented)
+    }
+
+    fn reboot_to_firmware(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::NotImplemented)
+    }
+
+    fn sync_filesystems(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::NotImplemented)
+    }
+}
+
 /// The platform ops for the current OS (compile-time selection).
 #[cfg(windows)]
 pub type CurrentPlatform = Windows;
@@ -112,9 +136,9 @@ pub type CurrentPlatform = Windows;
 #[cfg(target_os = "linux")]
 pub type CurrentPlatform = Linux;
 
-/// Fallback for other OSes (dev/CI hosts): always stubs.
+/// Explicit unsupported-platform implementation for other OSes.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub type CurrentPlatform = Windows;
+pub type CurrentPlatform = UnsupportedPlatform;
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +158,16 @@ mod tests {
         let l = Linux;
         assert_eq!(l.enter_sleep_s3(), Err(PlatformError::NotImplemented));
         assert_eq!(l.reboot_to_firmware(), Err(PlatformError::NotImplemented));
+        assert_eq!(l.sync_filesystems(), Err(PlatformError::NotImplemented));
         assert_eq!(l.fast_startup_enabled(), None);
+    }
+
+    #[test]
+    fn unsupported_platform_reports_not_implemented() {
+        let u = UnsupportedPlatform;
+        assert_eq!(u.enter_sleep_s3(), Err(PlatformError::NotImplemented));
+        assert_eq!(u.reboot_to_firmware(), Err(PlatformError::NotImplemented));
+        assert_eq!(u.sync_filesystems(), Err(PlatformError::NotImplemented));
+        assert_eq!(u.fast_startup_enabled(), None);
     }
 }

@@ -18,9 +18,23 @@ pub struct OsProfile {
     /// PCIe address of the GPU assigned to this slot (e.g. `01:00.0`);
     /// `None` means "no GPU filtering for this slot".
     pub gpu_pcie: Option<String>,
-    /// Disk partitions this OS considers its own. Used to warn when both
-    /// OSes would mount the same partition for writing.
+    /// Disk partitions this OS considers its own.
+    ///
+    /// Use cross-OS **GPT Partition GUIDs (`PARTUUID`)** (e.g.
+    /// `12345678-1234-1234-1234-123456789abc`), NOT OS-specific paths like
+    /// `/dev/nvme0n1p3` or `C:`, so conflict detection works across Windows
+    /// and Linux.
     pub partitions: Vec<String>,
+}
+
+/// Normalize a partition identifier (trim whitespace and surrounding braces
+/// from Windows GUID strings, compare ASCII case-insensitively).
+fn canonical_partition_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(trimmed)
 }
 
 impl OsProfile {
@@ -48,13 +62,27 @@ impl OsProfile {
 
     /// Detect partition overlaps with another profile (spec §1 warning:
     /// "both OSes mounting the same partition for write").
+    ///
+    /// Comparison strips optional `{...}` braces and ignores ASCII case so
+    /// Windows and Linux representations of the same GPT `PARTUUID` match.
+    /// Duplicate entries in the result are removed.
     #[must_use]
     pub fn overlapping_partitions(&self, other: &OsProfile) -> Vec<&str> {
-        self.partitions
-            .iter()
-            .filter(|p| other.partitions.iter().any(|q| q == *p))
-            .map(String::as_str)
-            .collect()
+        let mut overlaps: Vec<&str> = Vec::new();
+        for p in &self.partitions {
+            let cp = canonical_partition_id(p);
+            let matches_other = other
+                .partitions
+                .iter()
+                .any(|q| canonical_partition_id(q).eq_ignore_ascii_case(cp));
+            let already_listed = overlaps
+                .iter()
+                .any(|existing| canonical_partition_id(existing).eq_ignore_ascii_case(cp));
+            if matches_other && !already_listed {
+                overlaps.push(p.as_str());
+            }
+        }
+        overlaps
     }
 }
 
@@ -83,6 +111,8 @@ impl core::fmt::Display for ProfileError {
     }
 }
 
+impl core::error::Error for ProfileError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,7 +124,7 @@ mod tests {
             efi_path: "EFI/Test/test.efi".into(),
             ram_quota: 16 * 1024 * 1024 * 1024,
             gpu_pcie: None,
-            partitions: vec!["/dev/nvme0n1p3".into()],
+            partitions: vec!["12345678-1234-1234-1234-123456789abc".into()],
         }
     }
 
@@ -133,18 +163,26 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_partitions_detected() {
-        let a = profile(1);
+    fn overlapping_partitions_detected_case_insensitive_and_deduped() {
+        let mut a = profile(1);
+        a.partitions
+            .push("{12345678-1234-1234-1234-123456789ABC}".into());
         let mut b = profile(2);
-        b.partitions = vec!["/dev/nvme0n1p3".into(), "/dev/nvme0n1p5".into()];
-        assert_eq!(a.overlapping_partitions(&b), vec!["/dev/nvme0n1p3"]);
+        b.partitions = vec![
+            "{12345678-1234-1234-1234-123456789ABC}".into(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+        ];
+        assert_eq!(
+            a.overlapping_partitions(&b),
+            vec!["12345678-1234-1234-1234-123456789abc"]
+        );
     }
 
     #[test]
     fn no_overlap_when_partitions_differ() {
         let a = profile(1);
         let mut b = profile(2);
-        b.partitions = vec!["/dev/sda1".into()];
+        b.partitions = vec!["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into()];
         assert!(a.overlapping_partitions(&b).is_empty());
     }
 }

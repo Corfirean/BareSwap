@@ -15,8 +15,8 @@ Goal: prove the boot path and observability.
       pure decision logic + tests.
 - [x] UEFI app: console + COM1 banner, `BootOrder`/`Boot####` dump.
 - [x] QEMU smoke-test script (OVMF + serial output).
-- [ ] Agent crate: client trait, profiles, platform hook stubs.
-- [ ] Tauri tray skeleton (fallback mode only).
+- [x] Agent crate: client trait, profiles, DTOs, platform hook stubs.
+- [x] Tauri tray skeleton (fallback mode only).
 
 Exit criterion: `bareswap-uefi.efi` boots in QEMU/OVMF, prints the
 banner to the serial console and dumps the firmware boot order.

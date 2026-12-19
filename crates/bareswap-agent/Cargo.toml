@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 bareswap-protocol = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 
 [lints.rust]
 missing_docs = "warn"

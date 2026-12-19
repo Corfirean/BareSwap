@@ -22,10 +22,11 @@ pub trait HvClient {
     fn heartbeat(&mut self) -> Result<(), ClientError>;
 
     /// Build the request frame for `hypercall` (shared by transports).
-    fn build_request(&mut self, hypercall: u32, target_slot: u32) -> HvRequest {
+    fn build_request(&self, hypercall: u32, target_slot: u32, seq: u32) -> HvRequest {
         let mut req = HvRequest::new();
         req.hypercall = hypercall;
         req.target_os = target_slot;
+        req.seq = seq;
         req
     }
 }
@@ -48,6 +49,8 @@ impl core::fmt::Display for ClientError {
         }
     }
 }
+
+impl core::error::Error for ClientError {}
 
 /// Fallback client used when no hypervisor is installed.
 ///
@@ -86,10 +89,11 @@ mod tests {
 
     #[test]
     fn build_request_fills_fields() {
-        let mut c = FallbackClient;
-        let req = c.build_request(HYPERCALL_REQUEST_SWAP, 2);
+        let c = FallbackClient;
+        let req = c.build_request(HYPERCALL_REQUEST_SWAP, 2, 7);
         assert!(req.is_valid());
         assert_eq!(req.hypercall, HYPERCALL_REQUEST_SWAP);
         assert_eq!(req.target_os, 2);
+        assert_eq!(req.seq, 7);
     }
 }

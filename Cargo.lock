@@ -90,6 +90,7 @@ name = "bareswap-agent"
 version = "0.1.0"
 dependencies = [
  "bareswap-protocol",
+ "serde",
 ]
 
 [[package]]

@@ -42,16 +42,20 @@ Boot flow:
 
 The wire ABI between OS-side agents and the hypervisor:
 
-- `HvRequest` / `HvResponse`: 64-byte (`repr(C)`) frames — one cache
-  line, no padding surprises across compilers.
-- Shared page header (`SharedHeader`): magic, protocol version, flags,
-  request/response slots, heartbeat counters.
-- Hypercall IDs: `NOP`, `GET_STATUS`, `REQUEST_SWAP`, `HEARTBEAT`,
-  `ARM_WATCHDOG`, `LOG`, `SET_PROFILE` (see `abi.rs`).
+- `HvRequest` / `HvResponse`: 64-byte (`#[repr(C, align(64))]`) frames —
+  one aligned cache line, with a `seq` field echoed from request to
+  response so callers can distinguish fresh replies from stale mailbox
+  contents.
+- Shared page header (`SharedHeader`): 64-byte aligned, magic, protocol
+  version, flags, heartbeat sequence number, slot ids, 64-bit monotonic
+  `last_heartbeat_ms`.
+- Hypercall IDs: `NOP`, `HEARTBEAT`, `REQUEST_SWAP`, `QUERY_STATUS`,
+  `FREEZE`, `THAW`, `ROLLBACK`, `LOG` (see `abi.rs`).
 - `HvStatus`: machine-readable status codes shared by all components.
+- `SLOT_NONE` (`0`): reserved slot id meaning "none" / "not applicable".
 
 Rule: the protocol crate never grows dependencies; serde DTOs for the
-agent/app live in `bareswap-agent`.
+agent/app live in `bareswap-agent::dto`.
 
 ### bareswap-hv (`no_std`)
 
@@ -91,8 +95,10 @@ OS-side half:
 
 - `client::HvClient` trait + `FallbackClient` (no hypervisor installed:
   status = `NotSupported`, swap requests fail with `NoHypervisor`).
+- `dto`: serde DTOs (`AgentStatus`, `OsStatus`) shared with `bareswap-app`.
 - `profile::OsProfile`: slot id, name, EFI loader path, RAM quota, GPU
-  PCIe address, owned partitions; validation + overlap detection.
+  PCIe address, owned partitions (GPT `PARTUUID`s); validation +
+  case-insensitive, deduplicated overlap detection.
 - `platform::PlatformOps`: per-OS hooks (Fast Startup check, S3 entry,
   reboot-to-firmware, fs sync). Windows/Linux stubs return
   `NotImplemented` until stages 3/4.

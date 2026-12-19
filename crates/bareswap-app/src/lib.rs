@@ -10,50 +10,35 @@
 
 use std::sync::Mutex;
 
-use bareswap_agent::client::{ClientError, FallbackClient, HvClient};
+use bareswap_agent::{
+    client::{ClientError, FallbackClient, HvClient},
+    dto::{AgentStatus, OsStatus},
+};
 use tauri::{
-    Manager,
+    Manager, PhysicalPosition,
     menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
 /// Shared application state.
-#[derive(Default)]
 pub struct AppState {
-    client: Mutex<FallbackClient>,
+    client: Mutex<Box<dyn HvClient + Send>>,
 }
 
-/// Status snapshot for the UI.
-#[derive(serde::Serialize)]
-pub struct AgentStatus {
-    /// Per-OS cards.
-    pub oses: Vec<OsStatus>,
-    /// `true` = hypervisor active (green dot), `false` = fallback mode
-    /// (yellow dot, only BootNext reboot available).
-    pub hv_ready: bool,
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            client: Mutex::new(Box::new(FallbackClient)),
+        }
+    }
 }
 
-/// One OS card in the popover (spec §4: name, status, RAM/GPU bar only).
-#[derive(serde::Serialize)]
-pub struct OsStatus {
-    /// Slot id.
-    pub id: u32,
-    /// Display name.
-    pub name: String,
-    /// `"active"` | `"sleeping in RAM"` | `"cold"`.
-    pub state: String,
-    /// Allocated RAM in GiB.
-    pub ram_gib: u64,
-    /// Bound GPU PCIe address, if any.
-    pub gpu: Option<String>,
-}
-
-/// Return the current status (called by the popover UI).
-#[tauri::command]
-fn get_status(state: tauri::State<AppState>) -> Result<AgentStatus, String> {
-    let mut client = state.client.lock().map_err(|e| e.to_string())?;
+/// Build an [`AgentStatus`] snapshot from any [`HvClient`] implementation.
+fn build_status(client: &mut dyn HvClient) -> AgentStatus {
     let hv_status = client.status();
-    Ok(AgentStatus {
+    let hv_ready = hv_status.is_ok();
+    let inactive_state = if hv_ready { "sleeping in RAM" } else { "cold" };
+    AgentStatus {
         oses: vec![
             OsStatus {
                 id: 1,
@@ -65,13 +50,20 @@ fn get_status(state: tauri::State<AppState>) -> Result<AgentStatus, String> {
             OsStatus {
                 id: 2,
                 name: "Linux".into(),
-                state: "sleeping in RAM".into(),
+                state: inactive_state.into(),
                 ram_gib: 16,
                 gpu: None,
             },
         ],
-        hv_ready: hv_status.is_ok(),
-    })
+        hv_ready,
+    }
+}
+
+/// Return the current status (called by the popover UI).
+#[tauri::command]
+fn get_status(state: tauri::State<AppState>) -> Result<AgentStatus, String> {
+    let mut client = state.client.lock().map_err(|e| e.to_string())?;
+    Ok(build_status(client.as_mut()))
 }
 
 /// Request a swap to `target_os` (stub until the stage-2 driver exists).
@@ -82,6 +74,18 @@ fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String,
         .request_swap(target_os)
         .map(|status| status.to_string())
         .map_err(|err: ClientError| err.to_string())
+}
+
+/// Position the popover window near the tray click position (clamped above
+/// negative coordinates).
+fn position_popover(win: &tauri::WebviewWindow, click: PhysicalPosition<f64>) {
+    if let Ok(size) = win.outer_size() {
+        let w = i32::try_from(size.width).unwrap_or(340);
+        let h = i32::try_from(size.height).unwrap_or(250);
+        let x = (click.x as i32 - w / 2).max(0);
+        let y = (click.y as i32 - h - 8).max(0);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
 }
 
 /// Run the tray application (blocking).
@@ -131,17 +135,24 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    // Left click toggles the popover (spec §4).
+                    // Toggle the popover on left mouse button release.
                     if let (
                         Some(win),
                         TrayIconEvent::Click {
-                            button: tauri::tray::MouseButton::Left,
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            position,
                             ..
                         },
                     ) = (tray.app_handle().get_webview_window("popover"), event)
                     {
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        if win.is_visible().unwrap_or(false) {
+                            let _ = win.hide();
+                        } else {
+                            position_popover(&win, position);
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
                     }
                 })
                 .build(app)?;
@@ -150,4 +161,26 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running BareSwap tray app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_status_marks_inactive_os_cold() {
+        let mut client = FallbackClient;
+        let status = build_status(&mut client);
+        assert!(!status.hv_ready);
+        assert_eq!(status.oses.len(), 2);
+        assert_eq!(status.oses[0].state, "active");
+        assert_eq!(status.oses[1].state, "cold");
+    }
+
+    #[test]
+    fn default_app_state_uses_fallback_client() {
+        let state = AppState::default();
+        let mut client = state.client.lock().expect("mutex not poisoned");
+        assert!(!build_status(client.as_mut()).hv_ready);
+    }
 }
