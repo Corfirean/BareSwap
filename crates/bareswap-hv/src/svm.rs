@@ -237,6 +237,8 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_MISC2: usize = 0x0010;
     /// Physical address of the 12 KiB I/O Permission Map (`u64`).
     pub const IOPM_BASE_PA: usize = 0x0040;
+    /// Physical address of the 8 KiB MSR Permission Map (`u64`).
+    pub const MSRPM_BASE_PA: usize = 0x0048;
     /// Guest ASID (`u32`, must be non-zero).
     pub const GUEST_ASID: usize = 0x0058;
     /// TLB control (`u32`).
@@ -260,6 +262,8 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_HLT: u32 = 1 << 24;
     /// `INTERCEPT_MISC1` bit 27: intercept port I/O via `IOPM`.
     pub const INTERCEPT_IOIO: u32 = 1 << 27;
+    /// `INTERCEPT_MISC1` bit 28: intercept `rdmsr`/`wrmsr` via `MSRPM`.
+    pub const INTERCEPT_MSR: u32 = 1 << 28;
     /// `INTERCEPT_MISC2` bit 0: intercept `vmrun` (required by AMD SVM).
     pub const INTERCEPT_VMRUN: u32 = 1 << 0;
     /// `INTERCEPT_MISC2` bit 1: intercept `vmmcall`.
@@ -431,6 +435,17 @@ impl Vmcb {
         self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RIP) as usize, rip);
     }
 
+    /// Read guest `EFER`.
+    #[must_use]
+    pub fn efer(&self) -> u64 {
+        self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::EFER) as usize)
+    }
+
+    /// Write guest `EFER`.
+    pub fn set_efer(&mut self, efer: u64) {
+        self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::EFER) as usize, efer);
+    }
+
     /// Read guest `RAX`.
     #[must_use]
     pub fn rax(&self) -> u64 {
@@ -467,6 +482,17 @@ impl Vmcb {
         let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_IOIO;
         self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
         self.write_u64(vmcb_ctrl::IOPM_BASE_PA, iopm_pa);
+    }
+
+    /// Enable MSR interception using the 8 KiB [`Msrpm`] at `msrpm_pa`.
+    pub fn enable_msrpm(&mut self, msrpm_pa: u64) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(
+            &self.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4],
+        );
+        let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_MSR;
+        self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
+        self.write_u64(vmcb_ctrl::MSRPM_BASE_PA, msrpm_pa);
     }
 
     /// Write guest `CR3`.
@@ -569,6 +595,104 @@ impl IoioExitInfo {
             access_bytes,
             next_rip: exitinfo2,
         }
+    }
+}
+
+/// 8 KiB AMD SVM MSR Permission Map (`MSRPM`, AMD APM Vol. 2 §15.11).
+///
+/// Covers three 2 KiB ranges (2 bits per MSR: bit 0 = `RDMSR`, bit 1 = `WRMSR`):
+/// - `0x0000_0000..=0x0000_1FFF` -> bytes `0x0000..0x0800`
+/// - `0xC000_0000..=0xC000_1FFF` -> bytes `0x0800..0x1000`
+/// - `0xC001_0000..=0xC001_1FFF` -> bytes `0x1000..0x1800`
+/// - `0x1800..0x2000` reserved.
+#[repr(C, align(4096))]
+pub struct Msrpm {
+    /// Raw 8 KiB bitmap.
+    pub bytes: [u8; 2 * 4096],
+}
+
+const _: () = assert!(core::mem::size_of::<Msrpm>() == 2 * 4096);
+const _: () = assert!(core::mem::align_of::<Msrpm>() == 4096);
+
+impl Msrpm {
+    /// Create a zeroed MSRPM (no MSRs intercepted).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            bytes: [0; 2 * 4096],
+        }
+    }
+
+    /// Zero all bytes in place.
+    pub fn zero(&mut self) {
+        self.bytes.fill(0);
+    }
+
+    /// Map an MSR address to `(byte_offset, bit_shift)` inside `bytes`.
+    const fn bit_location(msr_id: u32) -> Option<(usize, u8)> {
+        let (base_byte, idx) = match msr_id {
+            0x0000_0000..=0x0000_1FFF => (0x0000usize, msr_id as usize),
+            0xC000_0000..=0xC000_1FFF => (0x0800usize, (msr_id - 0xC000_0000) as usize),
+            0xC001_0000..=0xC001_1FFF => (0x1000usize, (msr_id - 0xC001_0000) as usize),
+            _ => return None,
+        };
+        let bit_idx = idx * 2;
+        Some((base_byte + (bit_idx / 8), (bit_idx % 8) as u8))
+    }
+
+    /// Configure `RDMSR`/`WRMSR` intercept bits for `msr_id`.
+    ///
+    /// Returns `false` if `msr_id` lies outside the three AMD MSRPM ranges.
+    pub fn set_intercept(&mut self, msr_id: u32, read: bool, write: bool) -> bool {
+        let Some((byte, shift)) = Self::bit_location(msr_id) else {
+            return false;
+        };
+        self.bytes[byte] &= !(0b11 << shift);
+        let bits = u8::from(read) | (u8::from(write) << 1);
+        self.bytes[byte] |= bits << shift;
+        true
+    }
+
+    /// Query `(read_intercepted, write_intercepted)` for `msr_id`.
+    #[must_use]
+    pub const fn is_intercepted(&self, msr_id: u32) -> (bool, bool) {
+        let Some((byte, shift)) = Self::bit_location(msr_id) else {
+            return (true, true);
+        };
+        let bits = (self.bytes[byte] >> shift) & 0b11;
+        ((bits & 1) != 0, (bits & 2) != 0)
+    }
+}
+
+/// Pure hypervisor decision for an intercepted `RDMSR`/`WRMSR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsrAction {
+    /// Return `u64` in `EDX:EAX` for a `RDMSR`.
+    ReturnValue(u64),
+    /// Update VMCB `EFER` to the given value (with `EFER.SVME` preserved).
+    UpdateEfer(u64),
+    /// Silently ignore a `WRMSR` to a host-owned SVM MSR.
+    IgnoreWrite,
+    /// Not a virtualized SVM MSR; caller may pass through or inject `#GP`.
+    Passthrough,
+}
+
+/// Virtualize `EFER`, `VM_CR`, and `VM_HSAVE_PA` so guests never observe
+/// `EFER.SVME = 1` and cannot clear `SVME` or clobber the host HSAVE page.
+#[must_use]
+pub const fn emulate_msr(
+    msr_id: u32,
+    is_write: bool,
+    write_val: u64,
+    guest_efer: u64,
+) -> MsrAction {
+    match (msr_id, is_write) {
+        (msr::EFER, false) => MsrAction::ReturnValue(guest_efer & !msr::EFER_SVME),
+        (msr::EFER, true) => MsrAction::UpdateEfer(write_val | msr::EFER_SVME),
+        (msr::VM_CR, false) => MsrAction::ReturnValue(msr::VM_CR_SVMDIS),
+        (msr::VM_HSAVE_PA, false) => MsrAction::ReturnValue(0),
+        (msr::VM_CR | msr::VM_HSAVE_PA, true) => MsrAction::IgnoreWrite,
+        _ => MsrAction::Passthrough,
     }
 }
 
@@ -743,16 +867,20 @@ pub const SLOT2_GUEST_CODE: [u8; 39] = [
     0xEB, 0xFD, // jmp -3 (back to hlt)
 ];
 
-/// Slot 1 guest payload using `CPUID 0x4000_0000` discovery and the real
-/// 4 KiB `SharedPage` mailbox (110 bytes).
+/// Slot 1 guest payload using `CPUID 0x4000_0000` discovery, `RDMSR EFER`
+/// SVME-hiding probe, and the real 4 KiB `SharedPage` mailbox (120 bytes).
 ///
 /// Expects `RDX = PM1a_CNT_BLK`, `R8 = slot1_scratch`, `R10 = slot1_shared_page`.
-/// Leaves `R12D = EBX` from `CPUID 0x4000_0000` (`"Bare"`).
-pub const SLOT1_MAILBOX_CODE: [u8; 110] = [
-    0x52, // push rdx (preserve PM1a_CNT_BLK across CPUID)
+/// Leaves `R12D = EBX` from `CPUID 0x4000_0000` (`"Bare"`) and
+/// `R13D = EAX` from `RDMSR(EFER)` (must have `LME|LMA` set and `SVME` clear).
+pub const SLOT1_MAILBOX_CODE: [u8; 120] = [
+    0x52, // push rdx (preserve PM1a_CNT_BLK across CPUID/RDMSR)
     0xB8, 0x00, 0x00, 0x00, 0x40, // mov eax, 0x40000000
     0x0F, 0xA2, // cpuid (intercepted -> "BareSwapHV\0\0")
     0x41, 0x89, 0xDC, // mov r12d, ebx
+    0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080 (MSR_EFER)
+    0x0F, 0x32, // rdmsr (intercepted -> EFER with SVME hidden)
+    0x41, 0x89, 0xC5, // mov r13d, eax
     0x5A, // pop rdx
     0x41, 0xC7, 0x00, 0x22, 0x22, 0x11, 0x11, // mov dword ptr [r8], 0x11112222
     0x41, 0xC7, 0x42, 0x48, 0x02, 0x00, 0x00, 0x00, // req.hypercall = REQUEST_SWAP
@@ -1423,5 +1551,37 @@ mod tests {
         let ext = filter_cpuid(CPUID_LEAF_EXT_FEATURES, 0, host_ext, 1, 0);
         assert_eq!(ext.ecx & ext_cpuid_ecx::SVM, 0);
         assert_eq!(ext.ecx & 0x20, 0x20);
+    }
+
+    #[test]
+    fn msrpm_sets_bits_and_emulates_efer_svme_hiding() {
+        let mut msrpm = Msrpm::zeroed();
+        assert_eq!(msrpm.is_intercepted(msr::EFER), (false, false));
+        assert!(msrpm.set_intercept(msr::EFER, true, true));
+        assert!(msrpm.set_intercept(msr::VM_CR, true, true));
+        assert!(msrpm.set_intercept(msr::VM_HSAVE_PA, false, true));
+        assert!(!msrpm.set_intercept(0xDEAD_BEEF, true, true));
+
+        assert_eq!(msrpm.is_intercepted(msr::EFER), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::VM_CR), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::VM_HSAVE_PA), (false, true));
+
+        let host_efer = 0x0D01 | msr::EFER_SVME;
+        assert_eq!(
+            emulate_msr(msr::EFER, false, 0, host_efer),
+            MsrAction::ReturnValue(0x0D01)
+        );
+        assert_eq!(
+            emulate_msr(msr::EFER, true, 0x0D01, host_efer),
+            MsrAction::UpdateEfer(0x0D01 | msr::EFER_SVME)
+        );
+        assert_eq!(
+            emulate_msr(msr::VM_CR, false, 0, host_efer),
+            MsrAction::ReturnValue(msr::VM_CR_SVMDIS)
+        );
+        assert_eq!(
+            emulate_msr(msr::VM_HSAVE_PA, true, 0x1234_0000, host_efer),
+            MsrAction::IgnoreWrite
+        );
     }
 }

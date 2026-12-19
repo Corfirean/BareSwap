@@ -47,9 +47,9 @@ use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
 use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, allocate_slots};
 use bareswap_hv::svm::{
-    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT,
-    QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE, SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes,
-    vmcb_ctrl,
+    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MsrAction, Msrpm,
+    QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE, SLOT1_SENTINEL,
+    SLOT2_MAILBOX_CODE, Vmcb, exit_codes, msr, vmcb_ctrl,
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
@@ -75,6 +75,7 @@ struct BackingPages {
     vmcb1_pa: u64,
     vmcb2_pa: u64,
     iopm_pa: u64,
+    msrpm_pa: u64,
     npt_pool_pa: u64,
 }
 
@@ -250,19 +251,29 @@ fn main() -> Status {
     let rsdp_pa = find_rsdp_pa();
 
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
-    let (Ok(hsave_ptr), Ok(host_vmcb_ptr), Ok(vmcb1_ptr), Ok(vmcb2_ptr), Ok(iopm_ptr), Ok(npt_ptr)) = (
+    let (
+        Ok(hsave_ptr),
+        Ok(host_vmcb_ptr),
+        Ok(vmcb1_ptr),
+        Ok(vmcb2_ptr),
+        Ok(iopm_ptr),
+        Ok(msrpm_ptr),
+        Ok(npt_ptr),
+    ) = (
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 3),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 2),
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
             MemoryType::LOADER_DATA,
             NPT_POOL_PAGES,
         ),
-    ) else {
-        log_err("[HV] failed to allocate SVM/NPT/IOPM backing pages");
+    )
+    else {
+        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM backing pages");
         return Status::OUT_OF_RESOURCES;
     };
 
@@ -273,6 +284,7 @@ fn main() -> Status {
         core::ptr::write_bytes(vmcb1_ptr.as_ptr(), 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(vmcb2_ptr.as_ptr(), 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(iopm_ptr.as_ptr(), 0, 3 * PAGE_SIZE as usize);
+        core::ptr::write_bytes(msrpm_ptr.as_ptr(), 0, 2 * PAGE_SIZE as usize);
         core::ptr::write_bytes(npt_ptr.as_ptr(), 0, NPT_POOL_PAGES * PAGE_SIZE as usize);
     }
 
@@ -283,6 +295,7 @@ fn main() -> Status {
         vmcb1_pa: vmcb1_ptr.as_ptr() as u64,
         vmcb2_pa: vmcb2_ptr.as_ptr() as u64,
         iopm_pa: iopm_ptr.as_ptr() as u64,
+        msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,
     };
 
@@ -480,12 +493,19 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         NPT_POOL_PAGES
     );
 
-    // 4) Configure shared IOPM intercepting discovered PM1a_CNT_BLK.
+    // 4) Configure shared IOPM (PM1a_CNT_BLK) and MSRPM (EFER/VM_CR/VM_HSAVE_PA).
     // SAFETY: `iopm_pa` owns 3 contiguous zeroed 4 KiB pages.
     let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
     iopm.zero();
     iopm.set_port(acpi_plat.pm1a_cnt_port);
     iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
+
+    // SAFETY: `msrpm_pa` owns 2 contiguous zeroed 4 KiB pages.
+    let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
+    msrpm.zero();
+    msrpm.set_intercept(msr::EFER, true, true);
+    msrpm.set_intercept(msr::VM_CR, true, true);
+    msrpm.set_intercept(msr::VM_HSAVE_PA, true, true);
 
     // 5) Enable SVM and set up private guest memory + VMCBs.
     // SAFETY: `hsave_pa` is a dedicated zeroed 4 KiB page; ring 0, IF=0.
@@ -522,12 +542,14 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb1.set_cr3(cr3_1);
     vmcb1.enable_npt(npt1.phys);
     vmcb1.enable_iopm(pages.iopm_pa);
+    vmcb1.enable_msrpm(pages.msrpm_pa);
 
     svm::init_long_mode_vmcb(vmcb2, &host, rip_2, rsp_2);
     vmcb2.set_guest_asid(2);
     vmcb2.set_cr3(cr3_2);
     vmcb2.enable_npt(npt2.phys);
     vmcb2.enable_iopm(pages.iopm_pa);
+    vmcb2.enable_msrpm(pages.msrpm_pa);
 
     // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) and
     // per-slot x87/SSE/XMM FPU state so slots are fully isolated.
@@ -562,6 +584,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let mut fallback_ms = 0u64;
 
     let mut cpuid_hv_leaf_ok = false;
+    let mut msr_efer_hidden_ok = false;
     let mut npt_isolation_ok = false;
     let mut pcie_gpu_hidden_ok = false;
     let mut swap_1_to_2_ok = false;
@@ -613,6 +636,34 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     filtered.eax, filtered.ebx, filtered.ecx, filtered.edx
                 );
             }
+            exit_codes::MSR => {
+                let is_write = vmcb.exitinfo1() != 0;
+                let msr_id = regs.rcx as u32;
+                let write_val = (regs.rdx << 32) | (rax & 0xFFFF_FFFF);
+                let action = svm::emulate_msr(msr_id, is_write, write_val, vmcb.efer());
+                match action {
+                    MsrAction::ReturnValue(val) => {
+                        vmcb.set_rax(val & 0xFFFF_FFFF);
+                        regs.rdx = val >> 32;
+                        let _ = writeln!(
+                            uart,
+                            "[HV] step={step} slot {active_slot} RDMSR 0x{msr_id:x} -> 0x{val:x} (SVME hidden)"
+                        );
+                    }
+                    MsrAction::UpdateEfer(new_efer) => {
+                        vmcb.set_efer(new_efer);
+                    }
+                    MsrAction::IgnoreWrite => {}
+                    MsrAction::Passthrough => {
+                        let _ = writeln!(
+                            uart,
+                            "[HV] ERROR: unexpected MSR exit slot={active_slot} msr=0x{msr_id:x} write={is_write}"
+                        );
+                        return;
+                    }
+                }
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
             exit_codes::VMMCALL => {
                 let next_rip = if nrip != 0 { nrip } else { rip + 3 };
                 vmcb.set_rip(next_rip);
@@ -637,13 +688,19 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         if active_slot == 1 && regs.r12 == u64::from(HV_VENDOR_EBX) {
                             cpuid_hv_leaf_ok = true;
                         }
+                        if active_slot == 1
+                            && (regs.r13 & msr::EFER_SVME) == 0
+                            && (regs.r13 & 0x500) == 0x500
+                        {
+                            msr_efer_hidden_ok = true;
+                        }
                         if active_slot == 2 && regs.rdi == 0xFFFF_FFFF {
                             pcie_gpu_hidden_ok = true;
                         }
                         let _ = writeln!(
                             uart,
-                            "[HV] step={step} slot {active_slot} MAILBOX REQUEST_SWAP seq={req_seq} -> slot {target_slot} (rdi=0x{:x} r12=0x{:x})",
-                            regs.rdi, regs.r12
+                            "[HV] step={step} slot {active_slot} MAILBOX REQUEST_SWAP seq={req_seq} -> slot {target_slot} (rdi=0x{:x} r12=0x{:x} r13=0x{:x})",
+                            regs.rdi, regs.r12, regs.r13
                         );
                     }
                     MailboxAction::None if req_hc == HYPERCALL_HEARTBEAT => {
@@ -807,6 +864,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         return;
                     }
                 } else if cpuid_hv_leaf_ok
+                    && msr_efer_hidden_ok
                     && npt_isolation_ok
                     && pcie_gpu_hidden_ok
                     && swap_1_to_2_ok
@@ -816,13 +874,13 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 {
                     let _ = writeln!(
                         uart,
-                        "[HV] FULL DEMO OK (ACPI + CPUID + FPU + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
+                        "[HV] FULL DEMO OK (ACPI + CPUID + MSRPM/EFER + FPU + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
                     );
                     return;
                 } else {
                     let _ = writeln!(
                         uart,
-                        "[HV] ERROR: incomplete milestones cpuid={cpuid_hv_leaf_ok} npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
+                        "[HV] ERROR: incomplete milestones cpuid={cpuid_hv_leaf_ok} msr={msr_efer_hidden_ok} npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
                     );
                     return;
                 }
