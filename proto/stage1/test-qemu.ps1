@@ -108,7 +108,7 @@ $required = if ($Linux) {
         "Linux version 6\.",
         "bareswap_slot=1",
         "bareswap_slot=2",
-        "Linux Slot 1 booted & yielded \(0xCF9\) -> switching to Linux Slot 2",
+        "Linux Slot 1 booted & yielded \((0xCF9|SHUTDOWN|HLT)\) -> switching to Linux Slot 2",
         "TWO-LINUX DEMO OK \(Slot 1 \+ Slot 2 both booted & swapped under BareSwap AMD-V\)!"
     )
 } else {

@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod bootvars;
+pub mod fb_console;
 
 #[cfg(target_os = "uefi")]
 mod uefi_app;

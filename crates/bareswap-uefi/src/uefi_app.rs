@@ -57,6 +57,7 @@ use bareswap_hv::svm::{
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
 use crate::bootvars;
+use crate::fb_console::{FbConsole, GopFb};
 
 /// Firmware variable namespace for `BootOrder` / `Boot####`.
 const EFI_GLOBAL: VariableVendor = VariableVendor::GLOBAL_VARIABLE;
@@ -79,17 +80,6 @@ struct LoadedKernel {
 
 /// Short real-time watchdog timeout for the QEMU hang drill (1.5 seconds).
 const DEMO_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
-
-/// Captured UEFI GOP linear framebuffer info for post-`ExitBootServices`
-/// visual status feedback on bare metal without a COM1 cable.
-#[derive(Clone, Copy)]
-struct GopFb {
-    base: u64,
-    width: usize,
-    height: usize,
-    stride: usize,
-    is_bgr: bool,
-}
 
 /// Capture GOP framebuffer parameters before `ExitBootServices` (returns `None`
 /// on headless / `-nographic` systems).
@@ -1263,6 +1253,10 @@ fn run_two_linux_demo(
     pages: &BackingPages,
     kern: LoadedKernel,
 ) {
+    let mut fb_con = FbConsole::new(pages.gop_fb, 32);
+    fb_con.clear();
+    fb_con.set_fg(0x0038_BDF8); // Cyan for HV banner
+
     let slot_quota = if total_usable_bytes >= 320 * 1024 * 1024 {
         128 * 1024 * 1024
     } else {
@@ -1280,14 +1274,28 @@ fn run_two_linux_demo(
     ];
     let Ok(slots) = allocate_slots(usable, &quotas) else {
         let _ = writeln!(uart, "[HV] ERROR: Linux slot allocation failed");
+        fb_con.set_fg(0x00F8_7171);
+        let _ = writeln!(fb_con, "[HV] ERROR: Linux slot allocation failed");
+        draw_status_bar(pages.gop_fb, 0x00EF_4444, 1);
         return;
     };
     let (Some(&slot1), Some(&slot2)) = (slots.extents.get(0), slots.extents.get(1)) else {
         let _ = writeln!(uart, "[HV] ERROR: expected two contiguous Linux slots");
+        fb_con.set_fg(0x00F8_7171);
+        let _ = writeln!(fb_con, "[HV] ERROR: expected two contiguous Linux slots");
+        draw_status_bar(pages.gop_fb, 0x00EF_4444, 1);
         return;
     };
     let _ = writeln!(
         uart,
+        "[HV] TWO-LINUX MODE: slot1=0x{:x} ({} MiB) slot2=0x{:x} ({} MiB)",
+        slot1.base,
+        slot1.size / (1024 * 1024),
+        slot2.base,
+        slot2.size / (1024 * 1024)
+    );
+    let _ = writeln!(
+        fb_con,
         "[HV] TWO-LINUX MODE: slot1=0x{:x} ({} MiB) slot2=0x{:x} ({} MiB)",
         slot1.base,
         slot1.size / (1024 * 1024),
@@ -1348,8 +1356,8 @@ fn run_two_linux_demo(
         // SAFETY: `rd.pa` holds `rd.len` bytes of initrd in LOADER_DATA.
         unsafe { core::slice::from_raw_parts(rd.pa as *const u8, rd.len) }
     });
-    let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=1";
-    let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=2";
+    let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple bareswap_slot=1";
+    let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple bareswap_slot=2";
 
     // SAFETY: both slots are owned RAM regions.
     let Some((cr3_1, kload_1, bp_1, rsp_1)) =
@@ -1415,6 +1423,13 @@ fn run_two_linux_demo(
         vmcb1.rip(),
         bp_1
     );
+    let _ = writeln!(
+        fb_con,
+        "[HV] launching Linux Slot 1 at RIP=0x{:x} (boot_params=0x{:x})",
+        vmcb1.rip(),
+        bp_1
+    );
+    fb_con.set_fg(0x00E2_E8F0); // Light gray for guest Linux serial output
     draw_status_bar(pages.gop_fb, 0x003B_82F6, 2); // Blue (2): Linux Slot 1 booting
 
     let mut active_slot = 1u32;
@@ -1478,8 +1493,13 @@ fn run_two_linux_demo(
             }
             exit_codes::NPF => {
                 let fault_pa = vmcb.exitinfo2();
-                // Enforce strict cross-slot RAM isolation.
-                if fault_pa >= other_slot.base && fault_pa < other_slot.base + other_slot.size {
+                // Enforce strict cross-slot RAM isolation and block raw AMD FCH
+                // reset/PM MMIO (`0xFED8_0000..0xFED8_2000`) or >48-bit GPAs.
+                if fault_pa >= (1u64 << 48) || (0xFED8_0000..0xFED8_2000).contains(&fault_pa) {
+                    vmcb.inject_exception(13, Some(0)); // #GP(0)
+                } else if fault_pa >= other_slot.base
+                    && fault_pa < other_slot.base + other_slot.size
+                {
                     let _ = writeln!(
                         uart,
                         "[HV] BLOCKED: Linux slot {active_slot} tried to access foreign slot PA 0x{fault_pa:x}"
@@ -1499,7 +1519,8 @@ fn run_two_linux_demo(
                     let page_4k = fault_pa & !0xFFF;
                     let overlaps_other = page_2m < other_slot.base + other_slot.size
                         && page_2m + 0x20_0000 > other_slot.base;
-                    let res = if overlaps_other {
+                    let overlaps_fch = page_2m <= 0xFED8_0000 && page_2m + 0x20_0000 > 0xFED8_0000;
+                    let res = if overlaps_other || overlaps_fch {
                         map_identity_range(&mut pool, my_npt, page_4k, PAGE_SIZE, GUEST_RAM_FLAGS)
                     } else {
                         map_identity_range(&mut pool, my_npt, page_2m, 0x20_0000, GUEST_RAM_FLAGS)
@@ -1508,6 +1529,11 @@ fn run_two_linux_demo(
                         let _ = writeln!(
                             uart,
                             "[HV] ERROR: NPT pool exhausted mapping MMIO PA 0x{fault_pa:x}"
+                        );
+                        fb_con.set_fg(0x00F8_7171);
+                        let _ = writeln!(
+                            fb_con,
+                            "\n[HV] ERROR: NPT pool exhausted mapping MMIO PA 0x{fault_pa:x}"
                         );
                         draw_status_bar(pages.gop_fb, 0x00EF_4444, 5); // Red (5): NPT pool exhausted
                         return;
@@ -1535,6 +1561,7 @@ fn run_two_linux_demo(
                         if uart.is_transmitter_idle() {
                             uart.write_byte(ch);
                         }
+                        fb_con.write_byte(ch);
                     }
                 } else if !io.is_read
                     && (io.port == 0x0CF9
@@ -1549,6 +1576,13 @@ fn run_two_linux_demo(
                             io.port,
                             vmcb2.rip()
                         );
+                        fb_con.set_fg(0x00FA_CC15);
+                        let _ = writeln!(
+                            fb_con,
+                            "\n[HV] === Linux Slot 1 OK (0x{:X}) -> switching to Linux Slot 2 ===",
+                            io.port
+                        );
+                        fb_con.set_fg(0x00E2_E8F0);
                         draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 OK -> Slot 2 booting
                         // SAFETY: ring 0, OSFXSR active.
                         unsafe {
@@ -1561,6 +1595,11 @@ fn run_two_linux_demo(
                         let _ = writeln!(
                             uart,
                             "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
+                        );
+                        fb_con.set_fg(0x004A_DE80);
+                        let _ = writeln!(
+                            fb_con,
+                            "\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped)!"
                         );
                         draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green (6): TWO-LINUX DEMO OK!
                         return;
@@ -1577,6 +1616,12 @@ fn run_two_linux_demo(
                         "\r\n[HV] === Linux Slot 1 booted & yielded (SHUTDOWN) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
                         vmcb2.rip()
                     );
+                    fb_con.set_fg(0x00FA_CC15);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] === Linux Slot 1 OK (SHUTDOWN) -> switching to Linux Slot 2 ==="
+                    );
+                    fb_con.set_fg(0x00E2_E8F0);
                     draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
@@ -1589,6 +1634,11 @@ fn run_two_linux_demo(
                     let _ = writeln!(
                         uart,
                         "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
+                    );
+                    fb_con.set_fg(0x004A_DE80);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped)!"
                     );
                     draw_status_bar(pages.gop_fb, 0x0022_C55E, 6);
                     return;
@@ -1603,6 +1653,13 @@ fn run_two_linux_demo(
                         "\r\n[HV] === Linux Slot 1 booted & yielded (HLT) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
                         vmcb2.rip()
                     );
+                    fb_con.set_fg(0x00FA_CC15);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] === Linux Slot 1 OK (HLT) -> switching to Linux Slot 2 ==="
+                    );
+                    fb_con.set_fg(0x00E2_E8F0);
+                    draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
                         svm::fxsave(&mut fpu1);
@@ -1616,6 +1673,12 @@ fn run_two_linux_demo(
                         uart,
                         "\r\n[HV] === Linux Slot 2 booted & yielded (HLT) -> switching back to Linux Slot 1 ==="
                     );
+                    fb_con.set_fg(0x004A_DE80);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] === Linux Slot 2 OK (HLT) -> switching back to Slot 1 ==="
+                    );
+                    fb_con.set_fg(0x00E2_E8F0);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
                         svm::fxsave(&mut fpu2);
@@ -1628,6 +1691,12 @@ fn run_two_linux_demo(
                         uart,
                         "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
                     );
+                    fb_con.set_fg(0x004A_DE80);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped)!"
+                    );
+                    draw_status_bar(pages.gop_fb, 0x0022_C55E, 6);
                     return;
                 }
             }
@@ -1638,12 +1707,21 @@ fn run_two_linux_demo(
                     vmcb.exitinfo1(),
                     vmcb.exitinfo2()
                 );
+                fb_con.set_fg(0x00F8_7171);
+                let _ = writeln!(
+                    fb_con,
+                    "\n[HV] EXIT slot={active_slot} code=0x{code:x} rip=0x{rip:x} info1=0x{:x} info2=0x{:x}",
+                    vmcb.exitinfo1(),
+                    vmcb.exitinfo2()
+                );
                 draw_status_bar(pages.gop_fb, 0x00EF_4444, 7); // Red (7): unexpected VMEXIT
                 return;
             }
         }
     }
     let _ = writeln!(uart, "[HV] ERROR: Linux scheduler exit budget exceeded");
+    fb_con.set_fg(0x00F8_7171);
+    let _ = writeln!(fb_con, "\n[HV] ERROR: Linux scheduler exit budget exceeded");
     draw_status_bar(pages.gop_fb, 0x00EF_4444, 8); // Red (8): exit budget exceeded
 }
 
