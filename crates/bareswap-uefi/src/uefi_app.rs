@@ -64,8 +64,8 @@ const EFI_GLOBAL: VariableVendor = VariableVendor::GLOBAL_VARIABLE;
 /// Stage-2 test quota per guest slot (64 MiB fits comfortably in QEMU's 256 MiB).
 const STAGE2_SLOT_QUOTA: u64 = 64 * 1024 * 1024;
 
-/// Number of 4 KiB pages reserved for both slots' NPT tables (256 KiB).
-const NPT_POOL_PAGES: usize = 64;
+/// Number of 4 KiB pages reserved for both slots' NPT tables (512 KiB).
+const NPT_POOL_PAGES: usize = 128;
 
 /// Maximum Linux `bzImage` size supported by the UEFI loader (16 MiB).
 const MAX_LINUX_KERNEL_BYTES: usize = 16 * 1024 * 1024;
@@ -1314,13 +1314,18 @@ fn run_two_linux_demo(
         return;
     }
 
-    // Configure IOPM (PM1a + Q35 PCI reset 0xCF9; COM1 0x3F8..0x3FF passes directly through!).
+    // Configure IOPM: PM1a + Q35/FCH PCI reset 0xCF9 + COM1 0x3F8..0x3FF
+    // (virtualized so bare-metal AM5 boards without a physical UART never hang
+    // waiting for LSR.THRE while QEMU still gets full serial output).
     // SAFETY: `iopm_pa` and `msrpm_pa` own valid zeroed backing pages.
     let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
     iopm.zero();
     iopm.set_port(acpi_plat.pm1a_cnt_port);
     iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
     iopm.set_port(0x0CF9);
+    for port in 0x03F8u16..=0x03FFu16 {
+        iopm.set_port(port);
+    }
 
     let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
     msrpm.zero();
@@ -1413,7 +1418,7 @@ fn run_two_linux_demo(
     let mut slot1_booted = false;
     let mut slot2_booted = false;
 
-    for _exit_num in 0..50_000u32 {
+    for _exit_num in 0..500_000u32 {
         let (vmcb, vmcb_pa, regs, my_npt, other_slot, shared_pa) = if active_slot == 1 {
             (
                 &mut *vmcb1,
@@ -1501,6 +1506,7 @@ fn run_two_linux_demo(
                             uart,
                             "[HV] ERROR: NPT pool exhausted mapping MMIO PA 0x{fault_pa:x}"
                         );
+                        draw_status_bar(pages.gop_fb, 0x00EF_4444, 5); // Red (5): NPT pool exhausted
                         return;
                     }
                 }
@@ -1513,7 +1519,21 @@ fn run_two_linux_demo(
                     rip + 2
                 };
                 vmcb.set_rip(next_rip);
-                if !io.is_read && io.port == 0x0CF9 {
+                if (0x03F8..=0x03FF).contains(&io.port) {
+                    if io.is_read {
+                        let val: u8 = match io.port {
+                            0x03FD => 0x60, // LSR: THRE | TEMT always ready
+                            0x03FE => 0xB0, // MSR: DCD | DSR | CTS
+                            _ => 0x00,
+                        };
+                        vmcb.set_rax((rax & !0xFF) | u64::from(val));
+                    } else if io.port == 0x03F8 {
+                        let ch = (rax & 0xFF) as u8;
+                        if uart.is_transmitter_idle() {
+                            uart.write_byte(ch);
+                        }
+                    }
+                } else if !io.is_read && io.port == 0x0CF9 {
                     if active_slot == 1 && !slot1_booted {
                         slot1_booted = true;
                         let _ = writeln!(
@@ -1583,11 +1603,13 @@ fn run_two_linux_demo(
                     vmcb.exitinfo1(),
                     vmcb.exitinfo2()
                 );
+                draw_status_bar(pages.gop_fb, 0x00EF_4444, 7); // Red (7): unexpected VMEXIT
                 return;
             }
         }
     }
     let _ = writeln!(uart, "[HV] ERROR: Linux scheduler exit budget exceeded");
+    draw_status_bar(pages.gop_fb, 0x00EF_4444, 8); // Red (8): exit budget exceeded
 }
 
 /// Read an optional binary file from the ESP into a `LOADER_DATA` buffer.
