@@ -26,6 +26,7 @@ use uefi::boot::{AllocateType, MemoryType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
+use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode};
 use uefi::proto::pi::mp::MpServices;
 use uefi::runtime::VariableVendor;
@@ -79,9 +80,84 @@ struct LoadedKernel {
 /// Short real-time watchdog timeout for the QEMU hang drill (1.5 seconds).
 const DEMO_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
 
+/// Captured UEFI GOP linear framebuffer info for post-`ExitBootServices`
+/// visual status feedback on bare metal without a COM1 cable.
+#[derive(Clone, Copy)]
+struct GopFb {
+    base: u64,
+    width: usize,
+    height: usize,
+    stride: usize,
+    is_bgr: bool,
+}
+
+/// Capture GOP framebuffer parameters before `ExitBootServices` (returns `None`
+/// on headless / `-nographic` systems).
+fn capture_gop_fb() -> Option<GopFb> {
+    let handle = uefi::boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
+    let mut gop = uefi::boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
+    let info = gop.current_mode_info();
+    let is_bgr = match info.pixel_format() {
+        PixelFormat::Bgr => true,
+        PixelFormat::Rgb => false,
+        _ => return None,
+    };
+    let (width, height) = info.resolution();
+    let stride = info.stride();
+    let base = gop.frame_buffer().as_mut_ptr() as u64;
+    if base == 0 || width < 64 || height < 32 || stride < width {
+        return None;
+    }
+    Some(GopFb {
+        base,
+        width,
+        height,
+        stride,
+        is_bgr,
+    })
+}
+
+/// Draw a 28 px status banner along the top edge of the GOP framebuffer with
+/// `blocks` white 16x16 progress squares on the right.
+fn draw_status_bar(fb: Option<GopFb>, rgb: u32, blocks: u32) {
+    let Some(fb) = fb else { return };
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    let pixel = if fb.is_bgr {
+        (r << 16) | (g << 8) | b
+    } else {
+        (b << 16) | (g << 8) | r
+    };
+    let white = 0x00FF_FFFFu32;
+    let bar_h = 28usize.min(fb.height);
+    let ptr = fb.base as *mut u32;
+
+    for y in 0..bar_h {
+        let row = y * fb.stride;
+        for x in 0..fb.width {
+            // SAFETY: `fb` was validated from UEFI GOP and remains identity-mapped.
+            unsafe { core::ptr::write_volatile(ptr.add(row + x), pixel) };
+        }
+    }
+
+    let count = (blocks as usize).min(10);
+    for idx in 0..count {
+        let x0 = fb.width.saturating_sub((idx + 1) * 24 + 8);
+        for y in 6..22 {
+            let row = y * fb.stride;
+            for x in x0..(x0 + 16).min(fb.width) {
+                // SAFETY: bounds checked within `(width, bar_h)`.
+                unsafe { core::ptr::write_volatile(ptr.add(row + x), white) };
+            }
+        }
+    }
+}
+
 /// Backing pages and firmware pointers captured before `ExitBootServices`.
 struct BackingPages {
     rsdp_pa: Option<u64>,
+    gop_fb: Option<GopFb>,
     hsave_pa: u64,
     host_vmcb_pa: u64,
     vmcb1_pa: u64,
@@ -271,6 +347,7 @@ fn main() -> Status {
     }
 
     let rsdp_pa = find_rsdp_pa();
+    let gop_fb = capture_gop_fb();
 
     // Query UEFI MP Services for SMP CPU count (Stage 4 per-CPU SVM pages).
     let smp_cpus = match uefi::boot::get_handle_for_protocol::<MpServices>()
@@ -331,6 +408,7 @@ fn main() -> Status {
 
     let pages = BackingPages {
         rsdp_pa,
+        gop_fb,
         hsave_pa: bsp.hsave_pa,
         host_vmcb_pa: bsp.host_vmcb_pa,
         vmcb1_pa: bsp.vmcb1_pa,
@@ -426,6 +504,7 @@ fn sample_clock(
 /// Post-`ExitBootServices` entry (zero heap allocations, COM1 logging only).
 fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: &BackingPages) {
     let _ = writeln!(uart, "[HV] post-ExitBootServices active on COM1");
+    draw_status_bar(pages.gop_fb, 0x003B_82F6, 1); // Blue: post-ExitBootServices
 
     // 0) Real ACPI table discovery (RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG).
     // SAFETY: called post-ExitBootServices with identity-mapped ACPI tables.
@@ -486,7 +565,29 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         return;
     }
 
-    // 2) Carve two 64 MiB guest RAM slots.
+    // 2) Carve two 64 MiB guest RAM slots below 4 GiB so the 4 GiB guest
+    //    identity page tables work on bare-metal systems with >= 16 GiB RAM.
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    let mut usable_low4g = [Region {
+        start: 0,
+        end: 0,
+        kind: RegionType::Reserved,
+    }; MAX_NORMALIZED_REGIONS];
+    let mut low4g_count = 0usize;
+    for r in &usable[..usable_count] {
+        if r.start < FOUR_GIB {
+            let end = r.end.min(FOUR_GIB);
+            if end > r.start {
+                usable_low4g[low4g_count] = Region {
+                    start: r.start,
+                    end,
+                    kind: r.kind,
+                };
+                low4g_count += 1;
+            }
+        }
+    }
+
     let quotas = [
         QuotaRequest {
             id: 1,
@@ -497,8 +598,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             size: STAGE2_SLOT_QUOTA,
         },
     ];
-    let Ok(slots) = allocate_slots(&usable[..usable_count], &quotas) else {
+    let Ok(slots) = allocate_slots(&usable_low4g[..low4g_count], &quotas) else {
         let _ = writeln!(uart, "[HV] ERROR: slot allocation failed");
+        draw_status_bar(pages.gop_fb, 0x00EF_4444, 2); // Red: slot alloc error
         return;
     };
     for ext in slots.extents.iter() {
@@ -566,9 +668,11 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     // SAFETY: `hsave_pa` is a dedicated zeroed 4 KiB page; ring 0, IF=0.
     if let Err(err) = unsafe { svm::enable_svm(pages.hsave_pa) } {
         let _ = writeln!(uart, "[HV] ERROR: enable_svm failed: {err:?}");
+        draw_status_bar(pages.gop_fb, 0x00EF_4444, 4); // Red: enable_svm error
         return;
     }
     let _ = writeln!(uart, "[HV] SVM enabled (HSAVE=0x{:x})", pages.hsave_pa);
+    draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow: SVM enabled, starting VMRUN
 
     // SAFETY: both slot extents are owned 64 MiB RAM regions.
     let (cr3_1, rip_1, rsp_1, scratch_1, shared_1_pa) =
@@ -931,12 +1035,14 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         uart,
                         "[HV] FULL DEMO OK (ACPI + CPUID + MSRPM/EFER + FPU + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
                     );
+                    draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green: FULL DEMO OK!
                     return;
                 } else {
                     let _ = writeln!(
                         uart,
                         "[HV] ERROR: incomplete milestones cpuid={cpuid_hv_leaf_ok} msr={msr_efer_hidden_ok} npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
                     );
+                    draw_status_bar(pages.gop_fb, 0x00EF_4444, 5); // Red: incomplete milestones
                     return;
                 }
             }
