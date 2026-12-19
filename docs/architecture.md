@@ -71,18 +71,29 @@ machines from hardware access:
   heartbeats extend the deadline; expiry yields a rollback event.
 - `com`: 16550 UART driver (stage-1 observability and stage-2
   post-`ExitBootServices` console via QEMU serial).
-- `svm`: CPUID feature decode, 4 KiB `Vmcb` layout builder, 12 KiB
-  `Iopm` bitmap, `IoioExitInfo` decoder, `GuestRegs`, `HostState`,
-  `enable_svm`, and the register-preserving `vmrun_with_regs` assembly
-  trampoline behind the `amdsvm` feature (verified end-to-end in QEMU).
+- `svm`: CPUID feature decode + hypervisor discovery leaf filter
+  (`0x4000_0000` `"BareSwapHV\0\0"`, `0x4000_0001` slot/SharedPage PA),
+  4 KiB `Vmcb` layout builder + `EVENTINJ`, 12 KiB `Iopm` bitmap, 8 KiB
+  `Msrpm` (`EFER.SVME` hiding + `VM_CR`/`HSAVE` protection), `FpuState`
+  (`FXSAVE64`/`FXRSTOR64`), SMP `PerCpuPages` / `detect_logical_cpus`,
+  `IoioExitInfo` decoder, `GuestRegs`, `HostState`, `enable_svm`, and
+  `vmrun_full` (`VMSAVE`/`VMLOAD` + `VMRUN`) assembly trampoline behind
+  the `amdsvm` feature (verified end-to-end in 4-CPU QEMU).
 - `npt`: pure 4-level AMD NPT builder/walker over `NptPool` supporting
-  4 KiB and 2 MiB huge pages, `build_guest_identity_pt`, and software
-  translation checking `VALID` + `USER` at every level (verified live
-  with `VMEXIT_NPF` isolation in QEMU).
+  4 KiB and 2 MiB huge pages, `build_guest_identity_pt_4gib` (covering
+  ECAM MMIO), and software translation checking `VALID` + `USER` at
+  every level (verified live with `VMEXIT_NPF` isolation in QEMU).
+- `linux_boot`: pure `no_std` 64-bit Linux `bzImage` parser, `BootParams`
+  ("zero page") builder with slot E820 + cmdline + optional `initrd`, and
+  `init_linux_guest_vmcb` (`startup_64`, verified live with two Alpine
+  Linux 6.12 kernels in QEMU).
+- `ringlog`: fixed-size `no_std` circular log buffer (`RingLog<4096>`)
+  for serial-less hardware diagnostics.
 - `mailbox`: pure `no_std` 4 KiB `SharedPage` hypercall dispatcher
   implementing the `bareswap-protocol` mailbox ABI with `seq` echoing.
 - `pcie`: pure PCIe `Bdf` parser, ECAM offset decoder, and per-slot
-  `PcieFilter` (hides inactive GPU and companion functions).
+  `PcieFilter` (hides inactive GPU and companion functions returning
+  `0xFFFF_FFFF`).
 - `acpi`: checksum-validated `RSDP`/`XSDT`/`RSDT`/`FADT`/`MCFG`/DSDT
   `\_S3` parsers, wrap-safe `PmTimerClock`, PM1 control block bit layout,
   and the pure `decide_pm_action` intercept decision (verified live in
@@ -92,12 +103,13 @@ machines from hardware access:
 
 The UEFI application binary:
 
-- `bootvars` (host-tested): parse `BootOrder` (array of `u16` ids) and
-  `Boot####` (`EFI_LOAD_OPTION`: attributes, UTF-16 description, device
-  path) payloads.
-- `uefi_app` (UEFI target only): console banner, COM1 banner, BootOrder
-  dump. Stage 3 adds ESP scanning (SimpleFileSystem handles) and
-  hypervisor installation with rollback.
+- `bootvars` (host-tested): parse/encode `BootOrder`, `Boot####`
+  (`EFI_LOAD_OPTION`), `BootloaderKind` classification, and safe
+  prepend/remove/free-id helpers.
+- `uefi_app` (UEFI target only): console + COM1 banner, CPUID/SMP probe,
+  `EFI_MP_SERVICES_PROTOCOL` per-CPU SVM page allocation, `BootOrder`
+  dump, read-only ESP scan, optional `\EFI\BARESWAP\vmlinuz` (+ `initrd`)
+  dual-Linux AMD-V launcher, and full 2-slot self-test suite.
 
 The `uefi` crate dependency is target-gated so host `cargo test`/
 `clippy` work without a panic-handler clash.
@@ -106,22 +118,35 @@ The `uefi` crate dependency is target-gated so host `cargo test`/
 
 OS-side half:
 
-- `client::HvClient` trait + `FallbackClient` (no hypervisor installed:
-  status = `NotSupported`, swap requests fail with `NoHypervisor`).
-- `dto`: serde DTOs (`AgentStatus`, `OsStatus`) shared with `bareswap-app`.
+- `client`: `HvClient` trait, `MailboxTransport`, `MailboxClient<T>`,
+  `WindowsDeviceTransport` (`\\.\BareSwap`), `LinuxDeviceTransport`
+  (`/dev/bareswap`), `auto_client()`, and `FallbackClient`.
+- `dto`: serde DTOs (`AgentStatus`, `OsStatus`, `ConfigSnapshot`,
+  `DiagnosticsBundle`) shared with `bareswap-app`.
+- `store` & `installer`: atomic `ProfileConfig` persistence,
+  `ConflictReport`, `BootBackup`, and side-effect-free
+  `InstallPlan`/`UninstallPlan` dry-run planners.
 - `profile::OsProfile`: slot id, name, EFI loader path, RAM quota, GPU
   PCIe address, owned partitions (GPT `PARTUUID`s); validation +
   case-insensitive, deduplicated overlap detection.
-- `platform::PlatformOps`: per-OS hooks (Fast Startup check, S3 entry,
-  reboot-to-firmware, fs sync). Windows/Linux stubs return
-  `NotImplemented` until stages 3/4.
+- `platform::PlatformOps`: per-OS hooks including live read-only Windows
+  Fast Startup (`HiberbootEnabled`) detection and `efivarfs` `BootNext`
+  encoding helpers.
 
 ### bareswap-app (std, Tauri 2)
 
-Tray application: system tray icon, left-click popover (OS cards with
-state + Swap button), right-click menu (Settings / Real Sleep / Reboot
-to UEFI / Quit). Popover hides on focus loss. All hypervisor access
-goes through `bareswap-agent::client`, currently in fallback mode.
+Tray application: system tray icon, left-click popover with `Swap` and
+`Settings` tabs (OS cards, RAM sliders, GPU BDF binding, Fast Startup +
+conflict warnings, `Install Plan` dry-run preview, JSON diagnostics
+export), right-click menu (Settings / Real Sleep / Reboot to UEFI /
+Quit). Popover hides on focus loss. Connects via `auto_client()`.
+
+### Kernel mailbox drivers (`drivers/`)
+
+- `drivers/linux/`: `/dev/bareswap` Linux kernel module (`bareswap_drv.c`,
+  `bareswap_uapi.h`, `Makefile`, `test_uapi.c` C11 ABI test).
+- `drivers/windows/`: `\\.\BareSwap` Windows WDM driver
+  (`bareswap_drv.c`, `bareswap_win_uapi.h`, `bareswap_vmmcall.asm`).
 
 ## Swap sequence (target design)
 

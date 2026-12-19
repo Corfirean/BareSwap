@@ -48,23 +48,25 @@ const FIRST_DATA_SECTOR: u32 = FIRST_ROOT_SECTOR + ROOT_DIR_SECTORS;
 /// Total data clusters in the partition (8179: strictly FAT16, 4085..65524).
 const DATA_CLUSTERS: u32 = (PART_SECTORS - FIRST_DATA_SECTOR) / SECTORS_PER_CLUSTER;
 
-/// Build the complete MBR + FAT16 ESP disk image bytes for `efi` and optional `vmlinuz`.
-fn build_esp_image(efi: &[u8], vmlinuz: Option<&[u8]>) -> Result<Vec<u8>, String> {
+/// Build the complete MBR + FAT16 ESP disk image bytes for `efi`, optional
+/// `vmlinuz`, and optional `initrd`.
+fn build_esp_image(
+    efi: &[u8],
+    vmlinuz: Option<&[u8]>,
+    initrd: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     const _: () = assert!(DATA_CLUSTERS >= 4085 && DATA_CLUSTERS <= 65524);
 
-    // Cluster layout:
-    //   cluster 2: EFI/
-    //   cluster 3: EFI/BOOT/
-    //   cluster 4: EFI/BARESWAP/ (if vmlinuz.is_some())
-    //   next..   : BOOTX64.EFI clusters
-    //   next..   : VMLINUZ clusters (if vmlinuz.is_some())
-    let has_kernel = vmlinuz.is_some();
-    let efi_first_cluster: u32 = if has_kernel { 5 } else { 4 };
+    let has_bareswap_dir = vmlinuz.is_some() || initrd.is_some();
+    let efi_first_cluster: u32 = if has_bareswap_dir { 5 } else { 4 };
     let efi_clusters = efi.len().div_ceil(CLUSTER_SIZE) as u32;
     let kernel_first_cluster = efi_first_cluster + efi_clusters;
     let kernel_clusters = vmlinuz.map_or(0, |k| k.len().div_ceil(CLUSTER_SIZE) as u32);
+    let initrd_first_cluster = kernel_first_cluster + kernel_clusters;
+    let initrd_clusters = initrd.map_or(0, |r| r.len().div_ceil(CLUSTER_SIZE) as u32);
 
-    let used_clusters = (efi_first_cluster - 2) + efi_clusters + kernel_clusters;
+    let used_clusters =
+        (efi_first_cluster - 2) + efi_clusters + kernel_clusters + initrd_clusters;
     if used_clusters > DATA_CLUSTERS {
         return Err(format!(
             "inputs too large: {used_clusters} clusters needed, {DATA_CLUSTERS} available"
@@ -75,6 +77,10 @@ fn build_esp_image(efi: &[u8], vmlinuz: Option<&[u8]>) -> Result<Vec<u8>, String
         Some(k) => Some(u32::try_from(k.len()).map_err(|_| "vmlinuz exceeds 4 GiB".to_string())?),
         None => None,
     };
+    let initrd_len = match initrd {
+        Some(r) => Some(u32::try_from(r.len()).map_err(|_| "initrd exceeds 4 GiB".to_string())?),
+        None => None,
+    };
 
     let mut img = vec![0u8; (TOTAL_IMAGE_SECTORS as usize) * SECTOR_SIZE];
     write_mbr(&mut img[..SECTOR_SIZE]);
@@ -83,20 +89,31 @@ fn build_esp_image(efi: &[u8], vmlinuz: Option<&[u8]>) -> Result<Vec<u8>, String
     write_boot_sector(part);
     write_fats(
         part,
-        has_kernel,
+        has_bareswap_dir,
         efi_first_cluster,
         efi_clusters,
         kernel_first_cluster,
         kernel_clusters,
+        initrd_first_cluster,
+        initrd_clusters,
     );
     write_root_dir(part);
-    write_efi_dir(part, has_kernel);
+    write_efi_dir(part, has_bareswap_dir);
     write_boot_dir(part, efi_first_cluster as u16, efi_len);
     write_cluster_data(part, efi_first_cluster, efi);
 
-    if let (Some(kdata), Some(klen)) = (vmlinuz, kernel_len) {
-        write_bareswap_dir(part, kernel_first_cluster as u16, klen);
-        write_cluster_data(part, kernel_first_cluster, kdata);
+    if has_bareswap_dir {
+        write_bareswap_dir(
+            part,
+            kernel_len.map(|len| (kernel_first_cluster as u16, len)),
+            initrd_len.map(|len| (initrd_first_cluster as u16, len)),
+        );
+        if let Some(kdata) = vmlinuz {
+            write_cluster_data(part, kernel_first_cluster, kdata);
+        }
+        if let Some(rdata) = initrd {
+            write_cluster_data(part, initrd_first_cluster, rdata);
+        }
     }
 
     Ok(img)
@@ -104,8 +121,8 @@ fn build_esp_image(efi: &[u8], vmlinuz: Option<&[u8]>) -> Result<Vec<u8>, String
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 3 && args.len() != 4 {
-        eprintln!("usage: mkesp.exe <output.img> <input.efi> [vmlinuz]");
+    if args.len() < 3 || args.len() > 5 {
+        eprintln!("usage: mkesp.exe <output.img> <input.efi> [vmlinuz] [initrd]");
         process::exit(2);
     }
     let out_path = &args[1];
@@ -115,7 +132,7 @@ fn main() {
         Ok(data) => data,
         Err(e) => fail(&format!("cannot read {in_path}: {e}")),
     };
-    let kernel = if args.len() == 4 {
+    let kernel = if args.len() >= 4 {
         match fs::read(&args[3]) {
             Ok(data) => Some(data),
             Err(e) => fail(&format!("cannot read {}: {e}", args[3])),
@@ -123,8 +140,16 @@ fn main() {
     } else {
         None
     };
+    let initrd = if args.len() == 5 {
+        match fs::read(&args[4]) {
+            Ok(data) => Some(data),
+            Err(e) => fail(&format!("cannot read {}: {e}", args[4])),
+        }
+    } else {
+        None
+    };
 
-    let img = match build_esp_image(&efi, kernel.as_deref()) {
+    let img = match build_esp_image(&efi, kernel.as_deref(), initrd.as_deref()) {
         Ok(data) => data,
         Err(e) => fail(&e),
     };
@@ -133,11 +158,12 @@ fn main() {
         fail(&format!("cannot write {out_path}: {e}"));
     }
     println!(
-        "wrote {} ({} bytes, efi={} bytes, vmlinuz={} bytes)",
+        "wrote {} ({} bytes, efi={} bytes, vmlinuz={} bytes, initrd={} bytes)",
         out_path,
         img.len(),
         efi.len(),
-        kernel.as_ref().map_or(0, Vec::len)
+        kernel.as_ref().map_or(0, Vec::len),
+        initrd.as_ref().map_or(0, Vec::len)
     );
 }
 
@@ -215,13 +241,16 @@ fn write_chain(fat: &mut [u8], first: u32, count: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_fats(
     part: &mut [u8],
-    has_kernel: bool,
+    has_bareswap_dir: bool,
     efi_first: u32,
     efi_clusters: u32,
     kernel_first: u32,
     kernel_clusters: u32,
+    initrd_first: u32,
+    initrd_clusters: u32,
 ) {
     let fat_bytes = (FAT_SECTORS as usize) * SECTOR_SIZE;
     let mut fat = vec![0u8; fat_bytes];
@@ -230,11 +259,12 @@ fn write_fats(
     fat16_put(&mut fat, 1, 0xFFFF);
     fat16_put(&mut fat, 2, 0xFFFF); // EFI/
     fat16_put(&mut fat, 3, 0xFFFF); // EFI/BOOT/
-    if has_kernel {
+    if has_bareswap_dir {
         fat16_put(&mut fat, 4, 0xFFFF); // EFI/BARESWAP/
     }
     write_chain(&mut fat, efi_first, efi_clusters);
     write_chain(&mut fat, kernel_first, kernel_clusters);
+    write_chain(&mut fat, initrd_first, initrd_clusters);
 
     for f in 0..NUM_FATS {
         let start = (1 + f * FAT_SECTORS) as usize * SECTOR_SIZE;
@@ -284,13 +314,25 @@ fn write_boot_dir(part: &mut [u8], first_cluster: u16, file_size: u32) {
     s[64..96].copy_from_slice(&dir_entry(&name83(b"BOOTX64", b"EFI"), 0x20, clus, file_size));
 }
 
-fn write_bareswap_dir(part: &mut [u8], first_cluster: u16, file_size: u32) {
+fn write_bareswap_dir(
+    part: &mut [u8],
+    kernel: Option<(u16, u32)>,
+    initrd: Option<(u16, u32)>,
+) {
     let off = cluster_offset(4);
     let s = &mut part[off..off + CLUSTER_SIZE];
     s[..32].copy_from_slice(&dir_entry(&name83(b".", b""), 0x10, 4, 0));
     s[32..64].copy_from_slice(&dir_entry(&name83(b"..", b""), 0x10, 2, 0));
-    let clus = if file_size > 0 { first_cluster } else { 0 };
-    s[64..96].copy_from_slice(&dir_entry(&name83(b"VMLINUZ", b""), 0x20, clus, file_size));
+    let mut pos = 64usize;
+    if let Some((first_cluster, file_size)) = kernel {
+        let clus = if file_size > 0 { first_cluster } else { 0 };
+        s[pos..pos + 32].copy_from_slice(&dir_entry(&name83(b"VMLINUZ", b""), 0x20, clus, file_size));
+        pos += 32;
+    }
+    if let Some((first_cluster, file_size)) = initrd {
+        let clus = if file_size > 0 { first_cluster } else { 0 };
+        s[pos..pos + 32].copy_from_slice(&dir_entry(&name83(b"INITRD", b""), 0x20, clus, file_size));
+    }
 }
 
 fn write_cluster_data(part: &mut [u8], first_cluster: u32, data: &[u8]) {
@@ -318,10 +360,11 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_32mib_fat16_with_optional_vmlinuz() {
+    fn builds_valid_32mib_fat16_with_optional_vmlinuz_and_initrd() {
         let efi = vec![0x4Du8; 5000];
         let kern = vec![0x5Au8; 9000];
-        let img = build_esp_image(&efi, Some(&kern)).unwrap();
+        let initrd = vec![0xA5u8; 4096];
+        let img = build_esp_image(&efi, Some(&kern), Some(&initrd)).unwrap();
         assert_eq!(img.len(), (TOTAL_IMAGE_SECTORS as usize) * SECTOR_SIZE);
         assert_eq!(img[446 + 4], 0xEF);
         assert_eq!(img[510], 0x55);
@@ -338,5 +381,6 @@ mod tests {
         assert_eq!(fat_entry(part, 7), 8);
         assert_eq!(fat_entry(part, 8), 9);
         assert_eq!(fat_entry(part, 9), 0xFFFF);
+        assert_eq!(fat_entry(part, 10), 0xFFFF);
     }
 }

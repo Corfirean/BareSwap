@@ -90,6 +90,7 @@ struct BackingPages {
     msrpm_pa: u64,
     npt_pool_pa: u64,
     linux_kernel: Option<LoadedKernel>,
+    linux_initrd: Option<LoadedKernel>,
 }
 
 /// Discovered platform ACPI parameters (with Q35 fallbacks if absent).
@@ -257,6 +258,11 @@ fn main() -> Status {
     // 5) Read-only ESP bootloader scan (stage 3 discovery; zero writes).
     scan_esp();
     let linux_kernel = load_esp_linux_kernel();
+    let linux_initrd = if linux_kernel.is_some() {
+        load_esp_optional_blob(r"EFI\BARESWAP\INITRD", MAX_LINUX_KERNEL_BYTES)
+    } else {
+        None
+    };
 
     // 6) Stage 2 gate: leave the normal boot chain untouched if SVM+NPT absent.
     if !svm_caps.svm || !svm_caps.npt {
@@ -333,6 +339,7 @@ fn main() -> Status {
         msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,
         linux_kernel,
+        linux_initrd,
     };
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
@@ -1078,16 +1085,27 @@ fn scan_esp() {
 unsafe fn setup_linux_slot(
     slot_ext: bareswap_hv::slot::SlotExtent,
     bzimage: &[u8],
+    initrd: Option<&[u8]>,
     cmdline: &[u8],
 ) -> Option<(u64, u64, u64, u64)> {
     let info = parse_bzimage(bzimage).ok()?;
     let slot_base = slot_ext.base;
     let align = info.kernel_alignment.max(0x20_0000);
     let kernel_load_pa = (slot_base + 0x20_0000 + align - 1) & !(align - 1);
-    let needed_end = kernel_load_pa.checked_add(info.init_size)?;
-    if needed_end > slot_base.checked_add(slot_ext.size)? {
-        return None;
-    }
+    let after_kernel = kernel_load_pa.checked_add(info.init_size)?;
+    let initrd_info = if let Some(rd) = initrd {
+        let rd_pa = (after_kernel + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let rd_end = rd_pa.checked_add(rd.len() as u64)?;
+        if rd_end > slot_base.checked_add(slot_ext.size)? {
+            return None;
+        }
+        Some((rd_pa, rd.len() as u32))
+    } else {
+        if after_kernel > slot_base.checked_add(slot_ext.size)? {
+            return None;
+        }
+        None
+    };
 
     // SAFETY: slot_base is 4 KiB-aligned owned RAM.
     let pt_tables = unsafe { &mut *(slot_base as *mut [PageTable; 6]) };
@@ -1100,8 +1118,14 @@ unsafe fn setup_linux_slot(
     // SAFETY: all destination addresses lie within the slot's owned RAM.
     unsafe {
         let bp = &mut *(boot_params_pa as *mut BootParams);
-        bp.build(bzimage, kernel_load_pa, cmdline_pa, None, &[slot_ext])
-            .ok()?;
+        bp.build(
+            bzimage,
+            kernel_load_pa,
+            cmdline_pa,
+            initrd_info,
+            &[slot_ext],
+        )
+        .ok()?;
 
         let cmd_dst = core::slice::from_raw_parts_mut(cmdline_pa as *mut u8, PAGE_SIZE as usize);
         cmd_dst.fill(0);
@@ -1111,6 +1135,11 @@ unsafe fn setup_linux_slot(
         let payload = &bzimage[info.payload_offset..];
         let kern_dst = core::slice::from_raw_parts_mut(kernel_load_pa as *mut u8, payload.len());
         kern_dst.copy_from_slice(payload);
+
+        if let (Some(rd), Some((rd_pa, _))) = (initrd, initrd_info) {
+            let rd_dst = core::slice::from_raw_parts_mut(rd_pa as *mut u8, rd.len());
+            rd_dst.copy_from_slice(rd);
+        }
     }
 
     Some((guest_cr3, kernel_load_pa, boot_params_pa, stack_top_pa))
@@ -1199,16 +1228,22 @@ fn run_two_linux_demo(
 
     // SAFETY: `kern.pa` holds `kern.len` bytes of validated bzImage in LOADER_DATA.
     let bzimage = unsafe { core::slice::from_raw_parts(kern.pa as *const u8, kern.len) };
+    let initrd_slice = pages.linux_initrd.map(|rd| {
+        // SAFETY: `rd.pa` holds `rd.len` bytes of initrd in LOADER_DATA.
+        unsafe { core::slice::from_raw_parts(rd.pa as *const u8, rd.len) }
+    });
     let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=1";
     let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr lpj=1000000 panic=1 reboot=pci bareswap_slot=2";
 
     // SAFETY: both slots are owned RAM regions.
-    let Some((cr3_1, kload_1, bp_1, rsp_1)) = (unsafe { setup_linux_slot(slot1, bzimage, cmd1) })
+    let Some((cr3_1, kload_1, bp_1, rsp_1)) =
+        (unsafe { setup_linux_slot(slot1, bzimage, initrd_slice, cmd1) })
     else {
         let _ = writeln!(uart, "[HV] ERROR: failed to set up Linux Slot 1");
         return;
     };
-    let Some((cr3_2, kload_2, bp_2, rsp_2)) = (unsafe { setup_linux_slot(slot2, bzimage, cmd2) })
+    let Some((cr3_2, kload_2, bp_2, rsp_2)) =
+        (unsafe { setup_linux_slot(slot2, bzimage, initrd_slice, cmd2) })
     else {
         let _ = writeln!(uart, "[HV] ERROR: failed to set up Linux Slot 2");
         return;
@@ -1442,6 +1477,42 @@ fn run_two_linux_demo(
         }
     }
     let _ = writeln!(uart, "[HV] ERROR: Linux scheduler exit budget exceeded");
+}
+
+/// Read an optional binary file from the ESP into a `LOADER_DATA` buffer.
+fn load_esp_optional_blob(rel_path: &str, max_bytes: usize) -> Option<LoadedKernel> {
+    let mut fs = uefi::boot::get_image_file_system(uefi::boot::image_handle()).ok()?;
+    let mut root = fs.open_volume().ok()?;
+    let mut path_buf = [0u16; 64];
+    let path = CStr16::from_str_with_buf(rel_path, &mut path_buf).ok()?;
+    let handle = root
+        .open(path, FileMode::Read, FileAttribute::empty())
+        .ok()?;
+    let mut file = handle.into_regular_file()?;
+    let pages = max_bytes / (PAGE_SIZE as usize);
+    let buf_ptr =
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).ok()?;
+    // SAFETY: `buf_ptr` owns `max_bytes` of freshly allocated LOADER_DATA.
+    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr.as_ptr(), max_bytes) };
+    let mut total = 0usize;
+    loop {
+        if total == buf.len() {
+            return None;
+        }
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return None,
+        }
+    }
+    log_line(&alloc::format!(
+        "[ESP] loaded {rel_path} ({} KiB)",
+        total / 1024
+    ));
+    Some(LoadedKernel {
+        pa: buf_ptr.as_ptr() as u64,
+        len: total,
+    })
 }
 
 /// Load an optional `\EFI\BARESWAP\vmlinuz` 64-bit Linux `bzImage` from the
