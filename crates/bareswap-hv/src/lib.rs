@@ -27,7 +27,9 @@
 pub mod acpi;
 pub mod com;
 pub mod e820;
+pub mod mailbox;
 pub mod npt;
+pub mod pcie;
 pub mod slot;
 pub mod svm;
 pub mod watchdog;

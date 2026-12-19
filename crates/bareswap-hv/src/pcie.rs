@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure PCIe ECAM filtering logic for exclusive per-slot GPU assignment.
+//!
+//! When a guest slot reads PCIe configuration space via ECAM MMIO (base
+//! address discovered from ACPI `MCFG`), accesses to hidden devices belonging
+//! to the other OS return `0xFFFF_FFFF` (standard "no device present") and
+//! writes are dropped.
+
+/// Maximum number of hidden PCIe functions tracked per slot filter.
+pub const MAX_HIDDEN_DEVICES: usize = 16;
+
+/// PCIe Bus/Device/Function address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bdf {
+    /// PCI bus number (`0..=255`).
+    pub bus: u8,
+    /// PCI device number (`0..=31`).
+    pub device: u8,
+    /// PCI function number (`0..=7`).
+    pub function: u8,
+}
+
+impl Bdf {
+    /// Construct a validated `Bdf`, returning `None` if `device >= 32` or
+    /// `function >= 8`.
+    #[must_use]
+    pub const fn new(bus: u8, device: u8, function: u8) -> Option<Self> {
+        if device < 32 && function < 8 {
+            Some(Self {
+                bus,
+                device,
+                function,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Parse `"BB:DD.F"` or `"DDDD:BB:DD.F"` (hexadecimal fields).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        let (bus_str, dev_fn) = match trimmed.split_once(':') {
+            Some((first, rest)) => {
+                // Handle optional 4-digit domain prefix "0000:BB:DD.F".
+                if let Some((bus, df)) = rest.split_once(':') {
+                    let _domain = u16::from_str_radix(first, 16).ok()?;
+                    (bus, df)
+                } else {
+                    (first, rest)
+                }
+            }
+            None => return None,
+        };
+        let (dev_str, fn_str) = dev_fn.split_once('.')?;
+        let bus = u8::from_str_radix(bus_str, 16).ok()?;
+        let device = u8::from_str_radix(dev_str, 16).ok()?;
+        let function = u8::from_str_radix(fn_str, 16).ok()?;
+        Self::new(bus, device, function)
+    }
+
+    /// Compute the byte offset within an ECAM region for config register `reg`.
+    #[must_use]
+    pub const fn ecam_offset(self, reg: u16) -> u64 {
+        ((self.bus as u64) << 20)
+            | ((self.device as u64) << 15)
+            | ((self.function as u64) << 12)
+            | ((reg as u64) & 0x0FFF)
+    }
+
+    /// Decode an ECAM byte offset into `(Bdf, config_reg)`.
+    #[must_use]
+    pub const fn from_ecam_offset(offset: u64) -> (Self, u16) {
+        let bus = ((offset >> 20) & 0xFF) as u8;
+        let device = ((offset >> 15) & 0x1F) as u8;
+        let function = ((offset >> 12) & 0x07) as u8;
+        let reg = (offset & 0x0FFF) as u16;
+        (
+            Self {
+                bus,
+                device,
+                function,
+            },
+            reg,
+        )
+    }
+}
+
+/// Decision for a trapped guest ECAM MMIO access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcamAction {
+    /// Forward the access to real hardware config space.
+    Passthrough,
+    /// Return a spoofed value (typically `0xFFFF_FFFF` for absent device).
+    SpoofRead(u32),
+    /// Silently drop writes to a hidden device.
+    DropWrite,
+}
+
+/// Per-slot PCIe device filter listing functions hidden from the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcieFilter {
+    hidden: [Option<Bdf>; MAX_HIDDEN_DEVICES],
+    len: usize,
+}
+
+impl Default for PcieFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcieFilter {
+    /// Standard PCI value returned when reading a non-existent device.
+    pub const HIDDEN_READ_VALUE: u32 = 0xFFFF_FFFF;
+
+    /// Create an empty filter (all devices visible).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            hidden: [None; MAX_HIDDEN_DEVICES],
+            len: 0,
+        }
+    }
+
+    /// Hide a single PCIe function. Returns `false` if the filter is full.
+    pub fn hide_device(&mut self, bdf: Bdf) -> bool {
+        if self.is_hidden(bdf) {
+            return true;
+        }
+        if self.len >= MAX_HIDDEN_DEVICES {
+            return false;
+        }
+        self.hidden[self.len] = Some(bdf);
+        self.len += 1;
+        true
+    }
+
+    /// Hide all 8 functions of `bus:device` (e.g. discrete GPU `.0` + HDMI audio `.1`).
+    pub fn hide_all_functions(&mut self, bus: u8, device: u8) -> bool {
+        if device >= 32 {
+            return false;
+        }
+        for func in 0..8u8 {
+            if let Some(bdf) = Bdf::new(bus, device, func)
+                && !self.hide_device(bdf)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `true` if `bdf` is hidden from the guest.
+    #[must_use]
+    pub fn is_hidden(&self, bdf: Bdf) -> bool {
+        self.hidden[..self.len].contains(&Some(bdf))
+    }
+
+    /// Decide how to handle a guest ECAM access at `fault_pa`.
+    #[must_use]
+    pub fn decide_ecam_access(&self, ecam_base: u64, fault_pa: u64, is_write: bool) -> EcamAction {
+        if fault_pa < ecam_base {
+            return EcamAction::Passthrough;
+        }
+        let offset = fault_pa - ecam_base;
+        // Standard single-segment ECAM covers 256 buses = 256 MiB.
+        if offset >= (256 * 1024 * 1024) {
+            return EcamAction::Passthrough;
+        }
+        let (bdf, _reg) = Bdf::from_ecam_offset(offset);
+        if self.is_hidden(bdf) {
+            if is_write {
+                EcamAction::DropWrite
+            } else {
+                EcamAction::SpoofRead(Self::HIDDEN_READ_VALUE)
+            }
+        } else {
+            EcamAction::Passthrough
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bdf_short_and_domain_forms() {
+        assert_eq!(Bdf::parse("01:00.0"), Bdf::new(0x01, 0x00, 0));
+        assert_eq!(Bdf::parse("0000:0a:1f.7"), Bdf::new(0x0A, 0x1F, 7));
+        assert_eq!(Bdf::parse("01:20.0"), None); // device 32 out of range
+        assert_eq!(Bdf::parse("01:00.8"), None); // function 8 out of range
+        assert_eq!(Bdf::parse("invalid"), None);
+    }
+
+    #[test]
+    fn ecam_offset_roundtrips() {
+        let bdf = Bdf::new(0x03, 0x00, 0x01).unwrap();
+        let off = bdf.ecam_offset(0x003C);
+        assert_eq!(Bdf::from_ecam_offset(off), (bdf, 0x003C));
+    }
+
+    #[test]
+    fn filter_hides_gpu_and_companion_functions() {
+        let ecam = 0xE000_0000;
+        let mut filter = PcieFilter::new();
+        assert!(filter.hide_all_functions(0x01, 0x00));
+
+        let gpu = Bdf::new(0x01, 0x00, 0).unwrap();
+        let audio = Bdf::new(0x01, 0x00, 1).unwrap();
+        let nvme = Bdf::new(0x02, 0x00, 0).unwrap();
+
+        assert_eq!(
+            filter.decide_ecam_access(ecam, ecam + gpu.ecam_offset(0), false),
+            EcamAction::SpoofRead(0xFFFF_FFFF)
+        );
+        assert_eq!(
+            filter.decide_ecam_access(ecam, ecam + audio.ecam_offset(4), true),
+            EcamAction::DropWrite
+        );
+        assert_eq!(
+            filter.decide_ecam_access(ecam, ecam + nvme.ecam_offset(0), false),
+            EcamAction::Passthrough
+        );
+        assert_eq!(
+            filter.decide_ecam_access(ecam, ecam + (300 * 1024 * 1024), false),
+            EcamAction::Passthrough
+        );
+    }
+}
