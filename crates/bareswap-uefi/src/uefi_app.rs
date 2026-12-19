@@ -27,6 +27,7 @@ use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
 use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode};
+use uefi::proto::pi::mp::MpServices;
 use uefi::runtime::VariableVendor;
 use uefi::table::cfg::ConfigTableEntry;
 
@@ -48,9 +49,9 @@ use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
 use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, allocate_slots};
 use bareswap_hv::svm::{
-    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MsrAction, Msrpm,
-    QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE, SLOT1_SENTINEL,
-    SLOT2_MAILBOX_CODE, Vmcb, exit_codes, msr, vmcb_ctrl,
+    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MAX_SMP_CPUS, MsrAction, Msrpm,
+    PAGES_PER_CPU, PerCpuPages, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE,
+    SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes, msr, vmcb_ctrl,
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
@@ -265,20 +266,32 @@ fn main() -> Status {
 
     let rsdp_pa = find_rsdp_pa();
 
+    // Query UEFI MP Services for SMP CPU count (Stage 4 per-CPU SVM pages).
+    let smp_cpus = match uefi::boot::get_handle_for_protocol::<MpServices>()
+        .and_then(uefi::boot::open_protocol_exclusive::<MpServices>)
+        .and_then(|mp| mp.get_number_of_processors())
+    {
+        Ok(counts) => {
+            let enabled = counts.enabled.clamp(1, MAX_SMP_CPUS);
+            log_line(&alloc::format!(
+                "[HV] MP Services: {}/{} CPUs enabled -> allocating {} per-CPU SVM pages",
+                counts.enabled,
+                counts.total,
+                enabled * PAGES_PER_CPU
+            ));
+            enabled
+        }
+        Err(_) => (logical_cpus as usize).clamp(1, MAX_SMP_CPUS),
+    };
+
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
-    let (
-        Ok(hsave_ptr),
-        Ok(host_vmcb_ptr),
-        Ok(vmcb1_ptr),
-        Ok(vmcb2_ptr),
-        Ok(iopm_ptr),
-        Ok(msrpm_ptr),
-        Ok(npt_ptr),
-    ) = (
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
+    let svm_pages_total = smp_cpus * PAGES_PER_CPU;
+    let (Ok(per_cpu_ptr), Ok(iopm_ptr), Ok(msrpm_ptr), Ok(npt_ptr)) = (
+        uefi::boot::allocate_pages(
+            AllocateType::AnyPages,
+            MemoryType::LOADER_DATA,
+            svm_pages_total,
+        ),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 3),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 2),
         uefi::boot::allocate_pages(
@@ -286,29 +299,36 @@ fn main() -> Status {
             MemoryType::LOADER_DATA,
             NPT_POOL_PAGES,
         ),
-    )
-    else {
+    ) else {
         log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM backing pages");
         return Status::OUT_OF_RESOURCES;
     };
 
     // SAFETY: each pointer owns its freshly allocated contiguous 4 KiB pages.
     unsafe {
-        core::ptr::write_bytes(hsave_ptr.as_ptr(), 0, PAGE_SIZE as usize);
-        core::ptr::write_bytes(host_vmcb_ptr.as_ptr(), 0, PAGE_SIZE as usize);
-        core::ptr::write_bytes(vmcb1_ptr.as_ptr(), 0, PAGE_SIZE as usize);
-        core::ptr::write_bytes(vmcb2_ptr.as_ptr(), 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(
+            per_cpu_ptr.as_ptr(),
+            0,
+            svm_pages_total * (PAGE_SIZE as usize),
+        );
         core::ptr::write_bytes(iopm_ptr.as_ptr(), 0, 3 * PAGE_SIZE as usize);
         core::ptr::write_bytes(msrpm_ptr.as_ptr(), 0, 2 * PAGE_SIZE as usize);
         core::ptr::write_bytes(npt_ptr.as_ptr(), 0, NPT_POOL_PAGES * PAGE_SIZE as usize);
     }
 
+    let mut per_cpu = [PerCpuPages::default(); MAX_SMP_CPUS];
+    if svm::partition_per_cpu_pages(per_cpu_ptr.as_ptr() as u64, smp_cpus, &mut per_cpu).is_none() {
+        log_err("[HV] failed to partition per-CPU SVM pages");
+        return Status::OUT_OF_RESOURCES;
+    }
+    let bsp = per_cpu[0];
+
     let pages = BackingPages {
         rsdp_pa,
-        hsave_pa: hsave_ptr.as_ptr() as u64,
-        host_vmcb_pa: host_vmcb_ptr.as_ptr() as u64,
-        vmcb1_pa: vmcb1_ptr.as_ptr() as u64,
-        vmcb2_pa: vmcb2_ptr.as_ptr() as u64,
+        hsave_pa: bsp.hsave_pa,
+        host_vmcb_pa: bsp.host_vmcb_pa,
+        vmcb1_pa: bsp.vmcb1_pa,
+        vmcb2_pa: bsp.vmcb2_pa,
         iopm_pa: iopm_ptr.as_ptr() as u64,
         msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,

@@ -51,6 +51,32 @@ pub trait PlatformOps {
     fn sync_filesystems(&self) -> Result<(), PlatformError>;
 }
 
+/// Linux `efivarfs` path for the UEFI `BootNext` variable (EFI_GLOBAL_VARIABLE).
+pub const EFIVARFS_BOOT_NEXT_PATH: &str =
+    "/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+/// Standard UEFI variable attributes for `BootNext`:
+/// `NON_VOLATILE (0x1) | BOOTSERVICE_ACCESS (0x2) | RUNTIME_ACCESS (0x4)`.
+pub const EFI_VAR_ATTR_NV_BS_RT: u32 = 0x0000_0007;
+
+/// Encode a 6-byte Linux `efivarfs` payload for `BootNext = boot_id`
+/// (`4-byte LE attributes || 2-byte LE boot_id`).
+#[must_use]
+pub const fn encode_efivarfs_boot_next(boot_id: u16) -> [u8; 6] {
+    let a = EFI_VAR_ATTR_NV_BS_RT.to_le_bytes();
+    let b = boot_id.to_le_bytes();
+    [a[0], a[1], a[2], a[3], b[0], b[1]]
+}
+
+/// Decode a 6-byte Linux `efivarfs` `BootNext` payload, returning `boot_id`.
+#[must_use]
+pub const fn decode_efivarfs_boot_next(raw: &[u8]) -> Option<u16> {
+    if raw.len() != 6 {
+        return None;
+    }
+    Some(u16::from_le_bytes([raw[4], raw[5]]))
+}
+
 /// Parse the stdout of `reg query ...\Power /v HiberbootEnabled`.
 ///
 /// Looks for a `HiberbootEnabled REG_DWORD 0x0|0x1` line (case-insensitive).
@@ -225,5 +251,13 @@ mod tests {
         assert_eq!(u.reboot_to_firmware(), Err(PlatformError::NotImplemented));
         assert_eq!(u.sync_filesystems(), Err(PlatformError::NotImplemented));
         assert_eq!(u.fast_startup_enabled(), None);
+    }
+
+    #[test]
+    fn efivarfs_boot_next_roundtrips() {
+        let encoded = encode_efivarfs_boot_next(0x0003);
+        assert_eq!(encoded, [0x07, 0x00, 0x00, 0x00, 0x03, 0x00]);
+        assert_eq!(decode_efivarfs_boot_next(&encoded), Some(0x0003));
+        assert_eq!(decode_efivarfs_boot_next(&[0u8; 4]), None);
     }
 }

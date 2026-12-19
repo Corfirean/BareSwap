@@ -302,6 +302,78 @@ impl MailboxTransport for WindowsDeviceTransport {
     }
 }
 
+/// Linux `/dev/bareswap` kernel module transport.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct LinuxDeviceTransport {
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_ffi {
+    use core::ffi::{c_int, c_ulong, c_void};
+
+    unsafe extern "C" {
+        pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDeviceTransport {
+    /// Open `/dev/bareswap`. Returns [`ClientError::NoHypervisor`] when the
+    /// `bareswap_drv` kernel module is not loaded.
+    pub fn open() -> Result<Self, ClientError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/bareswap")
+            .map_err(|_| ClientError::NoHypervisor)?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl MailboxTransport for LinuxDeviceTransport {
+    fn call(&mut self, req: &HvRequest) -> Result<HvResponse, ClientError> {
+        use std::os::fd::AsRawFd as _;
+
+        let mut buf = IocCallBuffer {
+            req: *req,
+            resp: HvResponse::new(),
+        };
+        // SAFETY: `buf` is 128 bytes `#[repr(C)]` matching `struct bareswap_ioc_call`.
+        let rc = unsafe {
+            linux_ffi::ioctl(
+                self.file.as_raw_fd(),
+                IOCTL_LINUX_CALL as core::ffi::c_ulong,
+                core::ptr::from_mut(&mut buf).cast::<core::ffi::c_void>(),
+            )
+        };
+        if rc < 0 {
+            return Err(ClientError::Transport);
+        }
+        Ok(buf.resp)
+    }
+
+    fn read_header(&mut self) -> Result<SharedHeader, ClientError> {
+        use std::os::fd::AsRawFd as _;
+
+        let mut hdr = SharedHeader::new();
+        // SAFETY: `hdr` is 64 bytes `#[repr(C)]` matching `struct bareswap_shared_header`.
+        let rc = unsafe {
+            linux_ffi::ioctl(
+                self.file.as_raw_fd(),
+                IOCTL_LINUX_STATUS as core::ffi::c_ulong,
+                core::ptr::from_mut(&mut hdr).cast::<core::ffi::c_void>(),
+            )
+        };
+        if rc < 0 {
+            return Err(ClientError::Transport);
+        }
+        Ok(hdr)
+    }
+}
+
 /// Probe the native mailbox driver (`\\.\BareSwap` on Windows, `/dev/bareswap`
 /// on Linux) and return a live [`MailboxClient`], or [`FallbackClient`] when
 /// no hypervisor driver is installed.
@@ -309,6 +381,10 @@ impl MailboxTransport for WindowsDeviceTransport {
 pub fn auto_client() -> Box<dyn HvClient + Send> {
     #[cfg(target_os = "windows")]
     if let Ok(transport) = WindowsDeviceTransport::open() {
+        return Box::new(MailboxClient::new(transport));
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(transport) = LinuxDeviceTransport::open() {
         return Box::new(MailboxClient::new(transport));
     }
     Box::new(FallbackClient)

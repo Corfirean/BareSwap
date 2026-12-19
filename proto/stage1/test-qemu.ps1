@@ -117,6 +117,7 @@ $required = if ($Linux) {
         "cpu svm=true npt=true nrips=(true|false) logical_cpus=4",
         "BootOrder \(\d+ entries\):",
         "\[ESP\] found EFI\\BOOT\\BOOTX64\.EFI",
+        "\[HV\] MP Services: 4/4 CPUs enabled -> allocating 16 per-CPU SVM pages",
         "\[HV\] ACPI: RSDP=0x[0-9a-f]+ PM1a=0x604 PM_TMR=0x608 \(24-bit\) S3_SLP_TYP=1 MCFG=0xe0000000",
         "\[HV\] SVM enabled",
         "CPUID leaf=0x40000000 -> eax=0x40000001 ebx=0x65726142 ecx=0x70617753 edx=0x5648",
