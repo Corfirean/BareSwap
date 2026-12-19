@@ -348,6 +348,8 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_IOIO: u32 = 1 << 27;
     /// `INTERCEPT_MISC1` bit 28: intercept `rdmsr`/`wrmsr` via `MSRPM`.
     pub const INTERCEPT_MSR: u32 = 1 << 28;
+    /// `INTERCEPT_MISC1` bit 31: intercept guest triple-fault `SHUTDOWN`.
+    pub const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
     /// `INTERCEPT_MISC2` bit 0: intercept `vmrun` (required by AMD SVM).
     pub const INTERCEPT_VMRUN: u32 = 1 << 0;
     /// `INTERCEPT_MISC2` bit 1: intercept `vmmcall`.
@@ -425,6 +427,8 @@ pub mod exit_codes {
     pub const IOIO: u64 = 0x7B;
     /// Guest executed `rdmsr`/`wrmsr`.
     pub const MSR: u64 = 0x7C;
+    /// Guest triple fault / shutdown.
+    pub const SHUTDOWN: u64 = 0x7F;
     /// Guest executed `vmmcall`.
     pub const VMMCALL: u64 = 0x81;
     /// Nested page fault.
@@ -1049,7 +1053,7 @@ pub fn init_long_mode_vmcb(vmcb: &mut Vmcb, host: &HostState, guest_rip: u64, gu
     // Control area.
     vmcb.write_u32(
         vmcb_ctrl::INTERCEPT_MISC1,
-        vmcb_ctrl::INTERCEPT_CPUID | vmcb_ctrl::INTERCEPT_HLT,
+        vmcb_ctrl::INTERCEPT_CPUID | vmcb_ctrl::INTERCEPT_HLT | vmcb_ctrl::INTERCEPT_SHUTDOWN,
     );
     vmcb.write_u32(
         vmcb_ctrl::INTERCEPT_MISC2,

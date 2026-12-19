@@ -1314,15 +1314,18 @@ fn run_two_linux_demo(
         return;
     }
 
-    // Configure IOPM: PM1a + Q35/FCH PCI reset 0xCF9 + COM1 0x3F8..0x3FF
-    // (virtualized so bare-metal AM5 boards without a physical UART never hang
-    // waiting for LSR.THRE while QEMU still gets full serial output).
+    // Configure IOPM: PM1a + all x86 reset ports (0xCF9, 0x64, 0x92) +
+    // COM1 0x3F8..0x3FF (virtualized so bare-metal AM5 boards without a
+    // physical UART never hang waiting for LSR.THRE while QEMU still gets
+    // full serial output).
     // SAFETY: `iopm_pa` and `msrpm_pa` own valid zeroed backing pages.
     let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
     iopm.zero();
     iopm.set_port(acpi_plat.pm1a_cnt_port);
     iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
     iopm.set_port(0x0CF9);
+    iopm.set_port(0x0064);
+    iopm.set_port(0x0092);
     for port in 0x03F8u16..=0x03FFu16 {
         iopm.set_port(port);
     }
@@ -1533,12 +1536,17 @@ fn run_two_linux_demo(
                             uart.write_byte(ch);
                         }
                     }
-                } else if !io.is_read && io.port == 0x0CF9 {
+                } else if !io.is_read
+                    && (io.port == 0x0CF9
+                        || (io.port == 0x0064 && (rax & 0xFF) == 0xFE)
+                        || (io.port == 0x0092 && (rax & 0x01) != 0))
+                {
                     if active_slot == 1 && !slot1_booted {
                         slot1_booted = true;
                         let _ = writeln!(
                             uart,
-                            "\r\n[HV] === Linux Slot 1 booted & yielded (0xCF9) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                            "\r\n[HV] === Linux Slot 1 booted & yielded (0x{:X}) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                            io.port,
                             vmcb2.rip()
                         );
                         draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 OK -> Slot 2 booting
@@ -1557,6 +1565,33 @@ fn run_two_linux_demo(
                         draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green (6): TWO-LINUX DEMO OK!
                         return;
                     }
+                } else if io.is_read && (io.port == 0x0064 || io.port == 0x0092) {
+                    vmcb.set_rax(rax & !0xFF);
+                }
+            }
+            exit_codes::SHUTDOWN => {
+                if active_slot == 1 && !slot1_booted {
+                    slot1_booted = true;
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] === Linux Slot 1 booted & yielded (SHUTDOWN) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                        vmcb2.rip()
+                    );
+                    draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
+                    // SAFETY: ring 0, OSFXSR active.
+                    unsafe {
+                        svm::fxsave(&mut fpu1);
+                        svm::fxrstor(&fpu2);
+                    }
+                    active_slot = 2;
+                    vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                } else if active_slot == 2 && !slot2_booted {
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
+                    );
+                    draw_status_bar(pages.gop_fb, 0x0022_C55E, 6);
+                    return;
                 }
             }
             exit_codes::HLT => {
