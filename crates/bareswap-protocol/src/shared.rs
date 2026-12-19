@@ -36,8 +36,8 @@ pub mod shared_flags {
 
 /// Header at offset 0 of the shared page.
 ///
-/// Layout: 16 x `u32` = 64 bytes (one cache line).
-#[repr(C)]
+/// Layout: 64 bytes (one cache line, 64-byte aligned, no implicit padding).
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedHeader {
     /// [`MAGIC`].
@@ -49,14 +49,14 @@ pub struct SharedHeader {
     /// Monotonic sequence number; the agent increments it on every
     /// heartbeat so the hypervisor watchdog can detect a dead agent.
     pub heartbeat_seq: u32,
-    /// Slot id of the currently active OS.
+    /// Slot id of the currently active OS (`SLOT_NONE` if uninitialized).
     pub active_slot: u32,
-    /// Slot id of the requested swap target (0 = none).
+    /// Slot id of the requested swap target (`SLOT_NONE` = none).
     pub target_slot: u32,
-    /// Milliseconds since boot of the last heartbeat (wraparound ok).
-    pub last_heartbeat_ms: u32,
+    /// Monotonic milliseconds since boot of the last heartbeat.
+    pub last_heartbeat_ms: u64,
     /// Zeroed padding; reserved for future use.
-    pub reserved: [u32; 9],
+    pub reserved: [u32; 8],
 }
 
 impl SharedHeader {
@@ -68,10 +68,10 @@ impl SharedHeader {
             version: crate::PROTOCOL_VERSION,
             flags: shared_flags::HV_PRESENT,
             heartbeat_seq: 0,
-            active_slot: 0,
-            target_slot: 0,
+            active_slot: crate::SLOT_NONE,
+            target_slot: crate::SLOT_NONE,
             last_heartbeat_ms: 0,
-            reserved: [0; 9],
+            reserved: [0; 8],
         }
     }
 
@@ -89,6 +89,7 @@ impl Default for SharedHeader {
 }
 
 const _: () = assert!(core::mem::size_of::<SharedHeader>() == crate::FRAME_SIZE);
+const _: () = assert!(core::mem::align_of::<SharedHeader>() == crate::FRAME_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -108,5 +109,17 @@ mod tests {
         assert_ne!(header.flags & shared_flags::SWAP_REQUESTED, 0);
         assert_ne!(header.flags & shared_flags::FROZEN, 0);
         assert_eq!(header.flags & shared_flags::WATCHDOG_ARMED, 0);
+    }
+
+    #[test]
+    fn header_field_offsets_are_stable() {
+        assert_eq!(core::mem::offset_of!(SharedHeader, magic), 0);
+        assert_eq!(core::mem::offset_of!(SharedHeader, version), 4);
+        assert_eq!(core::mem::offset_of!(SharedHeader, flags), 8);
+        assert_eq!(core::mem::offset_of!(SharedHeader, heartbeat_seq), 12);
+        assert_eq!(core::mem::offset_of!(SharedHeader, active_slot), 16);
+        assert_eq!(core::mem::offset_of!(SharedHeader, target_slot), 20);
+        assert_eq!(core::mem::offset_of!(SharedHeader, last_heartbeat_ms), 24);
+        assert_eq!(core::mem::offset_of!(SharedHeader, reserved), 32);
     }
 }

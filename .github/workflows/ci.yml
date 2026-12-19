@@ -36,6 +36,9 @@ jobs:
       - name: Tests (host crates)
         run: cargo test --workspace
 
+      - name: Build hypervisor with amdsvm feature
+        run: cargo build -p bareswap-hv --features amdsvm
+
       - name: Build UEFI application
         run: cargo build -p bareswap-uefi --target x86_64-unknown-uefi
 

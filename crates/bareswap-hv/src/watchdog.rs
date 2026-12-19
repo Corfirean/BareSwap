@@ -2,20 +2,32 @@
 
 //! Wake watchdog state machine.
 //!
-//! After a swap handoff, the target OS agent must send heartbeats. If no
-//! heartbeat arrives within `timeout_ms`, the hypervisor must roll back to
-//! the previous OS (or reboot into the plain UEFI menu as a last resort).
+//! After a swap handoff, the target OS agent must send heartbeats with a
+//! strictly advancing sequence number. If no fresh heartbeat arrives within
+//! `timeout_ms`, the hypervisor must roll back to the previous OS (or reboot
+//! into the plain UEFI menu as a last resort).
 //!
 //! Pure logic with an injected clock so it is fully testable on the host.
 //! The hypervisor glue (reading TSC/ACPI timer) calls `tick` with real
 //! milliseconds.
+
+/// Errors returned when arming the watchdog with invalid parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogError {
+    /// Either the target slot or the rollback slot was `0` (reserved).
+    InvalidSlot,
+    /// Target slot and rollback slot were identical.
+    SameRollbackSlot,
+    /// Configured timeout was `0` ms.
+    ZeroTimeout,
+}
 
 /// What the watchdog decided on a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogEvent {
     /// Nothing to report.
     None,
-    /// The armed deadline passed: roll back to `previous_slot`.
+    /// The armed deadline passed: roll back to `rollback_to`.
     Expired {
         /// Slot that failed to come back.
         failed_slot: u32,
@@ -38,7 +50,7 @@ pub enum WatchdogState {
         /// Slot to return to if the deadline hits.
         rollback_to: u32,
     },
-    /// Target OS is up; watching for heartbeats.
+    /// Target OS is up; watching for advancing heartbeats.
     Watching {
         /// Slot being watched.
         slot: u32,
@@ -72,12 +84,26 @@ impl Watchdog {
     }
 
     /// Arm the watchdog for a swap handoff.
-    pub fn arm(&mut self, slot: u32, rollback_to: u32, now_ms: u64) {
+    ///
+    /// # Errors
+    /// Returns [`WatchdogError`] if `slot` or `rollback_to` is `0`, if they
+    /// are equal, or if `timeout_ms` is `0`.
+    pub fn arm(&mut self, slot: u32, rollback_to: u32, now_ms: u64) -> Result<(), WatchdogError> {
+        if slot == 0 || rollback_to == 0 {
+            return Err(WatchdogError::InvalidSlot);
+        }
+        if slot == rollback_to {
+            return Err(WatchdogError::SameRollbackSlot);
+        }
+        if self.timeout_ms == 0 {
+            return Err(WatchdogError::ZeroTimeout);
+        }
         self.state = WatchdogState::AwaitingBoot {
             slot,
             deadline_ms: now_ms.saturating_add(self.timeout_ms),
             rollback_to,
         };
+        Ok(())
     }
 
     /// Disarm (swap completed normally, or rollback in progress).
@@ -91,16 +117,20 @@ impl Watchdog {
         &self.state
     }
 
-    /// Report a heartbeat from `slot`. Returns `false` if the heartbeat was
-    /// from an unexpected slot or the watchdog is disarmed.
+    /// Report a heartbeat from `slot`.
+    ///
+    /// Returns `false` (without extending the deadline) if the watchdog is
+    /// disarmed, the slot does not match, the deadline has already passed, or
+    /// `seq` did not advance monotonically past `last_seq` (handling `u32`
+    /// wraparound).
     pub fn heartbeat(&mut self, slot: u32, seq: u32, now_ms: u64) -> bool {
         match self.state {
             WatchdogState::AwaitingBoot {
                 slot: s,
+                deadline_ms,
                 rollback_to,
-                ..
             } => {
-                if slot != s {
+                if slot != s || now_ms >= deadline_ms {
                     return false;
                 }
                 self.state = WatchdogState::Watching {
@@ -113,10 +143,15 @@ impl Watchdog {
             }
             WatchdogState::Watching {
                 slot: s,
+                last_seq,
+                deadline_ms,
                 rollback_to,
-                ..
             } => {
-                if slot != s {
+                if slot != s || now_ms >= deadline_ms {
+                    return false;
+                }
+                let delta = seq.wrapping_sub(last_seq);
+                if delta == 0 || delta >= 0x8000_0000 {
                     return false;
                 }
                 self.state = WatchdogState::Watching {
@@ -170,9 +205,20 @@ mod tests {
     }
 
     #[test]
+    fn arm_validates_arguments() {
+        let mut wd = Watchdog::new(100);
+        assert_eq!(wd.arm(0, 1, 0), Err(WatchdogError::InvalidSlot));
+        assert_eq!(wd.arm(1, 0, 0), Err(WatchdogError::InvalidSlot));
+        assert_eq!(wd.arm(1, 1, 0), Err(WatchdogError::SameRollbackSlot));
+
+        let mut zero_wd = Watchdog::new(0);
+        assert_eq!(zero_wd.arm(2, 1, 0), Err(WatchdogError::ZeroTimeout));
+    }
+
+    #[test]
     fn armed_watchdog_expires_without_heartbeat() {
         let mut wd = Watchdog::new(100);
-        wd.arm(2, 1, 1000);
+        wd.arm(2, 1, 1000).unwrap();
         assert_eq!(wd.tick(1099), WatchdogEvent::None);
         assert_eq!(
             wd.tick(1100),
@@ -188,7 +234,7 @@ mod tests {
     #[test]
     fn first_heartbeat_moves_to_watching() {
         let mut wd = Watchdog::new(100);
-        wd.arm(2, 1, 0);
+        wd.arm(2, 1, 0).unwrap();
         assert!(wd.heartbeat(2, 1, 10));
         assert!(matches!(
             wd.state(),
@@ -203,7 +249,7 @@ mod tests {
     #[test]
     fn heartbeats_keep_watchdog_alive() {
         let mut wd = Watchdog::new(100);
-        wd.arm(2, 1, 0);
+        wd.arm(2, 1, 0).unwrap();
         assert!(wd.heartbeat(2, 1, 10));
         for t in (20..=90).step_by(10) {
             assert!(wd.heartbeat(2, t as u32, t as u64));
@@ -221,9 +267,56 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_replayed_seq_is_rejected() {
+        let mut wd = Watchdog::new(100);
+        wd.arm(2, 1, 0).unwrap();
+        assert!(wd.heartbeat(2, 5, 10)); // deadline -> 110
+        // Frozen seq from hung agent must NOT extend the deadline.
+        assert!(!wd.heartbeat(2, 5, 50));
+        assert!(!wd.heartbeat(2, 4, 60));
+        assert_eq!(
+            wd.tick(110),
+            WatchdogEvent::Expired {
+                failed_slot: 2,
+                rollback_to: 1
+            }
+        );
+    }
+
+    #[test]
+    fn seq_wraparound_is_accepted() {
+        let mut wd = Watchdog::new(100);
+        wd.arm(2, 1, 0).unwrap();
+        assert!(wd.heartbeat(2, u32::MAX, 10));
+        assert!(wd.heartbeat(2, 0, 20));
+        assert_eq!(wd.tick(119), WatchdogEvent::None);
+        assert_eq!(
+            wd.tick(120),
+            WatchdogEvent::Expired {
+                failed_slot: 2,
+                rollback_to: 1
+            }
+        );
+    }
+
+    #[test]
+    fn late_heartbeat_at_deadline_is_rejected() {
+        let mut wd = Watchdog::new(100);
+        wd.arm(2, 1, 0).unwrap();
+        assert!(!wd.heartbeat(2, 1, 100));
+        assert_eq!(
+            wd.tick(100),
+            WatchdogEvent::Expired {
+                failed_slot: 2,
+                rollback_to: 1
+            }
+        );
+    }
+
+    #[test]
     fn heartbeat_from_wrong_slot_is_ignored() {
         let mut wd = Watchdog::new(100);
-        wd.arm(2, 1, 0);
+        wd.arm(2, 1, 0).unwrap();
         assert!(!wd.heartbeat(3, 1, 10));
         assert_eq!(
             wd.tick(100),
@@ -237,7 +330,7 @@ mod tests {
     #[test]
     fn disarm_cancels_watchdog() {
         let mut wd = Watchdog::new(100);
-        wd.arm(2, 1, 0);
+        wd.arm(2, 1, 0).unwrap();
         wd.disarm();
         assert_eq!(wd.tick(999_999), WatchdogEvent::None);
         assert!(matches!(wd.state(), WatchdogState::Disarmed));

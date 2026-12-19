@@ -12,12 +12,14 @@
 //!
 //! * Slots are carved from allocatable regions only, top-down within each
 //!   region so low memory (firmware, ACPI, the hypervisor itself) stays put.
+//! * All quotas and resulting extents are 4 KiB page-aligned.
 //! * A slot extent never spans a hole between regions; a slot that does not
 //!   fit into one region is split into multiple extents (same `id`).
 //! * If quotas exceed available RAM, the shortfall is reported, not silently
 //!   truncated.
 
 use crate::e820::Region;
+use crate::npt::PAGE_SIZE;
 
 /// One extent of an OS memory slot.
 ///
@@ -27,16 +29,16 @@ use crate::e820::Region;
 pub struct SlotExtent {
     /// Slot id (index into the profile list; 0 is reserved for "none").
     pub id: u32,
-    /// Physical address where this extent starts.
+    /// Physical address where this extent starts (4 KiB-aligned).
     pub base: u64,
-    /// Size of the extent in bytes.
+    /// Size of the extent in bytes (4 KiB-aligned).
     pub size: u64,
 }
 
 /// Result of quota allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotMap {
-    /// Allocated extents, grouped by slot id (ascending).
+    /// Allocated extents, in the order quotas were processed.
     pub extents: SlotList,
     /// Bytes that could not be allocated (sum of quota shortfalls).
     pub shortfall: u64,
@@ -45,25 +47,36 @@ pub struct SlotMap {
 /// Maximum number of OS slots supported per boot.
 pub const MAX_SLOTS: usize = 8;
 
-/// Maximum number of extents per slot.
-pub const MAX_EXTENTS: usize = 16;
+/// Maximum number of allocatable memory regions tracked during allocation.
+pub const MAX_REGIONS: usize = 64;
+
+/// Maximum number of extents across all slots combined.
+pub const MAX_EXTENTS: usize = 64;
 
 /// Quota request for one OS slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaRequest {
-    /// Slot id requested by the caller.
+    /// Slot id requested by the caller (must be non-zero and unique).
     pub id: u32,
-    /// Desired size in bytes.
+    /// Desired size in bytes (must be non-zero and a multiple of [`PAGE_SIZE`]).
     pub size: u64,
 }
 
 /// Allocation failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocationError {
-    /// No allocatable memory in the map.
+    /// No allocatable page-aligned memory in the map.
     NoMap,
     /// Too many quotas for [`MAX_SLOTS`].
     TooManySlots,
+    /// A quota used the reserved slot id `0`.
+    InvalidSlotId,
+    /// Two quotas requested the same slot id.
+    DuplicateSlotId,
+    /// A quota size was zero or not a multiple of [`PAGE_SIZE`].
+    UnalignedQuota,
+    /// Allocation produced more extents than [`MAX_EXTENTS`].
+    TooManyExtents,
 }
 
 /// Tiny fixed-capacity list of [`SlotExtent`], `no_std`-friendly (no heap).
@@ -136,32 +149,86 @@ impl Default for SlotList {
     }
 }
 
-/// Free space cursor: `[start, end)` of an allocatable region.
+/// Free space cursor: `[start, end)` of a page-aligned allocatable region.
 type Cursor = (u64, u64);
+
+/// Align a region inward to [`PAGE_SIZE`], returning `None` if empty.
+const fn align_region_inward(r: &Region) -> Option<Cursor> {
+    let rem = r.start % PAGE_SIZE;
+    let start = if rem == 0 {
+        r.start
+    } else {
+        match r.start.checked_add(PAGE_SIZE - rem) {
+            Some(s) => s,
+            None => return None,
+        }
+    };
+    let end = r.end & !(PAGE_SIZE - 1);
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
 
 /// Allocate slots from a normalized memory map.
 ///
 /// `map` should be sorted and non-overlapping (see
-/// [`normalize_e820`](crate::e820::normalize_e820)); overlapping cursors are
-/// tolerated but may waste space.
+/// [`normalize_e820`](crate::e820::normalize_e820)). When more than
+/// [`MAX_REGIONS`] usable regions are present, the largest [`MAX_REGIONS`]
+/// regions are retained so high RAM is never silently dropped.
 ///
 /// # Errors
-/// Returns [`AllocationError::NoMap`] when the map has no allocatable
-/// regions, or [`AllocationError::TooManySlots`] when there are more quotas
-/// than [`MAX_SLOTS`]. Quota shortfalls are NOT an error; they are reported
-/// in [`SlotMap::shortfall`].
+/// Returns an [`AllocationError`] when validation fails, the map has no
+/// allocatable page-aligned regions, or [`MAX_EXTENTS`] would be exceeded.
+/// Quota shortfalls are NOT an error; they are reported in
+/// [`SlotMap::shortfall`].
 pub fn allocate_slots(map: &[Region], quotas: &[QuotaRequest]) -> Result<SlotMap, AllocationError> {
     if quotas.len() > MAX_SLOTS {
         return Err(AllocationError::TooManySlots);
     }
 
-    // Collect free-space cursors from allocatable regions.
-    let mut cursors: [Cursor; MAX_SLOTS] = [(0, 0); MAX_SLOTS];
+    // Validate quotas before touching any state.
+    for (i, q) in quotas.iter().enumerate() {
+        if q.id == 0 {
+            return Err(AllocationError::InvalidSlotId);
+        }
+        if q.size == 0 || !q.size.is_multiple_of(PAGE_SIZE) {
+            return Err(AllocationError::UnalignedQuota);
+        }
+        if quotas[..i].iter().any(|prev| prev.id == q.id) {
+            return Err(AllocationError::DuplicateSlotId);
+        }
+    }
+
+    // Collect free-space cursors, keeping the largest MAX_REGIONS regions.
+    let mut cursors: [Cursor; MAX_REGIONS] = [(0, 0); MAX_REGIONS];
     let mut cursor_count = 0usize;
     for r in map {
-        if r.kind.is_allocatable() && r.size() > 0 && cursor_count < MAX_SLOTS {
-            cursors[cursor_count] = (r.start, r.end);
+        if !r.kind.is_allocatable() {
+            continue;
+        }
+        let Some((s, e)) = align_region_inward(r) else {
+            continue;
+        };
+        let size = e - s;
+        if cursor_count < MAX_REGIONS {
+            cursors[cursor_count] = (s, e);
             cursor_count += 1;
+        } else {
+            // Replace the smallest retained cursor if the new region is larger.
+            let mut min_idx = 0usize;
+            let mut min_size = cursors[0].1 - cursors[0].0;
+            for (idx, &(cs, ce)) in cursors.iter().enumerate().skip(1) {
+                let csize = ce - cs;
+                if csize < min_size {
+                    min_size = csize;
+                    min_idx = idx;
+                }
+            }
+            if size > min_size {
+                cursors[min_idx] = (s, e);
+            }
         }
     }
     if cursor_count == 0 {
@@ -184,18 +251,20 @@ pub fn allocate_slots(map: &[Region], quotas: &[QuotaRequest]) -> Result<SlotMap
             }
             let Some((i, _free)) = best else {
                 // Nothing left anywhere.
-                shortfall += need;
+                shortfall = shortfall.saturating_add(need);
                 break;
             };
 
             let (s, e) = cursors[i];
             let take = need.min(e - s);
             let base = e - take; // carve top-down
-            let _ = extents.push(SlotExtent {
-                id: q.id,
-                base,
-                size: take,
-            });
+            extents
+                .push(SlotExtent {
+                    id: q.id,
+                    base,
+                    size: take,
+                })
+                .map_err(|_| AllocationError::TooManyExtents)?;
             need -= take;
 
             // Shrink (or exhaust) the cursor.
@@ -282,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn retains_high_ram_when_more_than_max_slots_regions_exist() {
+        // 10 low tiny regions followed by one large high-RAM region.
+        let mut map = Vec::new();
+        for i in 0..10u64 {
+            map.push(usable(i * 0x10_0000, i * 0x10_0000 + PAGE_SIZE));
+        }
+        map.push(usable(4 * GIB, 8 * GIB));
+        let quotas = [QuotaRequest {
+            id: 1,
+            size: 4 * GIB,
+        }];
+        let result = allocate_slots(&map, &quotas).unwrap();
+        assert_eq!(result.shortfall, 0);
+        assert_eq!(result.extents.len(), 1);
+        assert_eq!(result.extents.get(0).unwrap().base, 4 * GIB);
+    }
+
+    #[test]
     fn reserved_regions_are_skipped() {
         let map = [reserved(0, GIB), usable(GIB, 2 * GIB)];
         let quotas = [QuotaRequest { id: 1, size: GIB }];
@@ -304,26 +391,97 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_quotas() {
+        let map = [usable(0, GIB)];
+        assert_eq!(
+            allocate_slots(
+                &map,
+                &[QuotaRequest {
+                    id: 0,
+                    size: PAGE_SIZE
+                }]
+            ),
+            Err(AllocationError::InvalidSlotId)
+        );
+        assert_eq!(
+            allocate_slots(
+                &map,
+                &[
+                    QuotaRequest {
+                        id: 1,
+                        size: PAGE_SIZE
+                    },
+                    QuotaRequest {
+                        id: 1,
+                        size: PAGE_SIZE
+                    },
+                ]
+            ),
+            Err(AllocationError::DuplicateSlotId)
+        );
+        assert_eq!(
+            allocate_slots(&map, &[QuotaRequest { id: 1, size: 123 }]),
+            Err(AllocationError::UnalignedQuota)
+        );
+        assert_eq!(
+            allocate_slots(&map, &[QuotaRequest { id: 1, size: 0 }]),
+            Err(AllocationError::UnalignedQuota)
+        );
+    }
+
+    #[test]
+    fn too_many_extents_is_error_instead_of_silent_drop() {
+        // MAX_REGIONS (64) separate 2-page regions with holes between them.
+        // Slot 1 takes 63*2 + 1 = 127 pages (64 extents), leaving 1 page in the
+        // last region; slot 2 then needs a 65th extent and must return an error.
+        let mut map = Vec::new();
+        for i in 0..(MAX_REGIONS as u64) {
+            let start = i * 4 * PAGE_SIZE;
+            map.push(usable(start, start + 2 * PAGE_SIZE));
+        }
+        let quotas = [
+            QuotaRequest {
+                id: 1,
+                size: (2 * MAX_REGIONS as u64 - 1) * PAGE_SIZE,
+            },
+            QuotaRequest {
+                id: 2,
+                size: PAGE_SIZE,
+            },
+        ];
+        assert_eq!(
+            allocate_slots(&map, &quotas),
+            Err(AllocationError::TooManyExtents)
+        );
+    }
+
+    #[test]
     fn empty_map_is_error() {
         let map: [Region; 0] = [];
-        let quotas = [QuotaRequest { id: 1, size: 4096 }];
+        let quotas = [QuotaRequest {
+            id: 1,
+            size: PAGE_SIZE,
+        }];
         assert_eq!(allocate_slots(&map, &quotas), Err(AllocationError::NoMap));
     }
 
     #[test]
     fn only_reserved_is_error() {
         let map = [reserved(0, 4 * GIB)];
-        let quotas = [QuotaRequest { id: 1, size: 4096 }];
+        let quotas = [QuotaRequest {
+            id: 1,
+            size: PAGE_SIZE,
+        }];
         assert_eq!(allocate_slots(&map, &quotas), Err(AllocationError::NoMap));
     }
 
     #[test]
     fn too_many_quotas_is_error() {
         let map = [usable(0, 8 * GIB)];
-        let quotas: Vec<QuotaRequest> = (0..MAX_SLOTS + 1)
-            .map(|i| QuotaRequest {
-                id: i as u32,
-                size: 1,
+        let quotas: Vec<QuotaRequest> = (1..=(MAX_SLOTS as u32 + 1))
+            .map(|id| QuotaRequest {
+                id,
+                size: PAGE_SIZE,
             })
             .collect();
         assert_eq!(

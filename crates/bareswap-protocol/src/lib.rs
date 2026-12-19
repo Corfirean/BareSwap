@@ -35,3 +35,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Size of one hypercall frame / shared header, in bytes (one cache line).
 pub const FRAME_SIZE: usize = 64;
+
+/// Reserved slot id meaning "no slot" / "not applicable".
+pub const SLOT_NONE: u32 = 0;

@@ -8,18 +8,24 @@
 //!
 //! This module is pure logic and fully unit-tested on the host.
 
+/// Page granularity used when shrinking usable ranges inward for NPT safety.
+const PAGE_SIZE: u64 = 4096;
+
+/// Maximum number of regions handled in a single normalization pass.
+pub const MAX_NORMALIZED_REGIONS: usize = 256;
+
 /// Physical memory region types we care about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum RegionType {
-    /// Conventional usable RAM (E820 type 1 / EfiConventionalMemory).
+    /// Conventional usable RAM (E820 type 1 / `EfiConventionalMemory`).
     Usable = 1,
     /// Reserved by firmware, ACPI, or the kernel (E820 type 2 / everything
     /// else non-conventional in the EFI map).
     Reserved = 2,
-    /// ACPI reclaimable (usable after OS boot, but reserved for the hv).
+    /// ACPI reclaimable (E820 type 3 / `EfiACPIReclaimMemory`).
     AcpiReclaim = 3,
-    /// ACPI NVS (must not be touched across S3).
+    /// ACPI NVS (E820 type 4 / `EfiACPIMemoryNVS`; must not be touched across S3).
     AcpiNvs = 4,
 }
 
@@ -36,11 +42,20 @@ impl RegionType {
         }
     }
 
-    /// Map an EFI memory type. `EfiConventionalMemory` (7) is usable;
-    /// everything else is treated as reserved.
+    /// Map an EFI memory type (`EFI_MEMORY_TYPE`).
+    ///
+    /// * `7` (`EfiConventionalMemory`) -> [`RegionType::Usable`]
+    /// * `9` (`EfiACPIReclaimMemory`) -> [`RegionType::AcpiReclaim`]
+    /// * `10` (`EfiACPIMemoryNVS`) -> [`RegionType::AcpiNvs`]
+    /// * Everything else -> [`RegionType::Reserved`]
     #[must_use]
     pub const fn from_efi(t: u32) -> Self {
-        if t == 7 { Self::Usable } else { Self::Reserved }
+        match t {
+            7 => Self::Usable,
+            9 => Self::AcpiReclaim,
+            10 => Self::AcpiNvs,
+            _ => Self::Reserved,
+        }
     }
 
     /// `true` for regions the hypervisor may hand to a guest slot.
@@ -75,57 +90,43 @@ impl Region {
     }
 }
 
-/// Raw E820 entry as delivered by the BIOS (20 bytes).
+/// Raw ACPI 3.0 E820 entry as delivered by BIOS INT 15h AX=E820h (24 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct E820Entry {
-    /// Start address.
+    /// Base physical address of the region.
     pub start: u64,
-    /// End address (inclusive in E820, normalized here to exclusive).
-    pub end: u64,
-    /// E820 type.
+    /// Length of the region in bytes.
+    pub length: u64,
+    /// E820 address range type.
     pub kind: u32,
-    /// Extended attributes (ignored for now).
+    /// ACPI 3.0 extended attributes (ignored for now).
     pub attrs: u32,
 }
 
-/// Normalize a raw E820 table into sorted, non-overlapping [`Region`]s.
-///
-/// Steps: keep only `Usable` regions, drop empty ones, sort by start, merge
-/// adjacent/overlapping entries. The hypervisor owns the output buffer.
-///
-/// # Errors
-/// Returns `Err` if the output buffer is too small for the result.
-pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize, MapError> {
-    let mut buf: [Region; 64] = [Region {
-        start: 0,
-        end: 0,
-        kind: RegionType::Reserved,
-    }; 64];
-    let mut n = 0usize;
+const _: () = assert!(core::mem::size_of::<E820Entry>() == 24);
 
-    for e in entries {
-        let kind = RegionType::from_e820(e.kind);
-        if !kind.is_allocatable() || e.end <= e.start {
-            continue;
-        }
-        // E820 end is inclusive: normalize to exclusive.
-        let region = Region {
-            start: e.start,
-            end: e.end + 1,
-            kind,
-        };
-        if n == buf.len() {
-            return Err(MapError::BufferTooSmall);
-        }
-        buf[n] = region;
-        n += 1;
+/// Align `addr` up to a 4 KiB page boundary, returning `None` on overflow.
+const fn align_up_page(addr: u64) -> Option<u64> {
+    let rem = addr % PAGE_SIZE;
+    if rem == 0 {
+        Some(addr)
+    } else {
+        addr.checked_add(PAGE_SIZE - rem)
     }
-    if n == 0 {
-        return Ok(0);
-    }
+}
 
-    // Insertion sort by start address (stable, tiny n).
+/// Align `addr` down to a 4 KiB page boundary.
+const fn align_down_page(addr: u64) -> u64 {
+    addr & !(PAGE_SIZE - 1)
+}
+
+/// Sort `buf[..n]` by `start` and merge overlapping/adjacent intervals.
+fn sort_and_merge(buf: &mut [Region], n: usize) -> usize {
+    if n <= 1 {
+        return n;
+    }
+    // Insertion sort by start address (stable, small n).
     for i in 1..n {
         let mut j = i;
         while j > 0 && buf[j - 1].start > buf[j].start {
@@ -133,8 +134,6 @@ pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize
             j -= 1;
         }
     }
-
-    // Merge overlapping/adjacent regions.
     let mut merged = 1usize;
     for i in 1..n {
         let cur = buf[i];
@@ -148,18 +147,153 @@ pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize
             merged += 1;
         }
     }
+    merged
+}
 
-    if merged > out.len() {
+/// Subtract `[sub_start, sub_end)` from all usable intervals in `buf[..*n]`.
+fn subtract_interval(
+    buf: &mut [Region],
+    n: &mut usize,
+    sub_start: u64,
+    sub_end: u64,
+) -> Result<(), MapError> {
+    let mut i = 0usize;
+    while i < *n {
+        let r = buf[i];
+        if !r.overlaps(sub_start, sub_end) {
+            i += 1;
+            continue;
+        }
+        if sub_start <= r.start && sub_end >= r.end {
+            // Fully covered: remove entry by shifting left.
+            buf.copy_within(i + 1..*n, i);
+            *n -= 1;
+        } else if sub_start <= r.start {
+            // Trims the left edge.
+            buf[i].start = sub_end;
+            i += 1;
+        } else if sub_end >= r.end {
+            // Trims the right edge.
+            buf[i].end = sub_start;
+            i += 1;
+        } else {
+            // Strictly inside: split into [r.start, sub_start) and [sub_end, r.end).
+            if *n == buf.len() {
+                return Err(MapError::BufferTooSmall);
+            }
+            buf.copy_within(i + 1..*n, i + 2);
+            buf[i].end = sub_start;
+            buf[i + 1] = Region {
+                start: sub_end,
+                end: r.end,
+                kind: RegionType::Usable,
+            };
+            *n += 1;
+            i += 2;
+        }
+    }
+    Ok(())
+}
+
+/// Normalize a raw E820 table into sorted, non-overlapping, 4 KiB-aligned
+/// `Usable` [`Region`]s with all non-usable overlaps subtracted.
+///
+/// Steps:
+/// 1. Collect non-empty `Usable` intervals (`[start, start + length)`),
+///    saturating at `u64::MAX`.
+/// 2. Sort and merge adjacent/overlapping usable intervals.
+/// 3. Subtract every non-usable entry (`Reserved`, `AcpiReclaim`, `AcpiNvs`,
+///    unknown) because firmware maps treat the more restrictive type as winning.
+/// 4. Shrink remaining intervals inward to 4 KiB page boundaries and drop any
+///    empty result.
+///
+/// # Errors
+/// Returns [`MapError::BufferTooSmall`] if the internal scratch buffer
+/// ([`MAX_NORMALIZED_REGIONS`]) or the caller's `out` slice is too small.
+pub fn normalize_e820(entries: &[E820Entry], out: &mut [Region]) -> Result<usize, MapError> {
+    let mut buf: [Region; MAX_NORMALIZED_REGIONS] = [Region {
+        start: 0,
+        end: 0,
+        kind: RegionType::Reserved,
+    }; MAX_NORMALIZED_REGIONS];
+    let mut n = 0usize;
+
+    // 1) Collect usable regions.
+    for e in entries {
+        if e.length == 0 {
+            continue;
+        }
+        let kind = RegionType::from_e820(e.kind);
+        if !kind.is_allocatable() {
+            continue;
+        }
+        let end = e.start.saturating_add(e.length);
+        if end <= e.start {
+            continue;
+        }
+        if n == buf.len() {
+            return Err(MapError::BufferTooSmall);
+        }
+        buf[n] = Region {
+            start: e.start,
+            end,
+            kind,
+        };
+        n += 1;
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+
+    // 2) Sort and merge usable regions.
+    n = sort_and_merge(&mut buf, n);
+
+    // 3) Subtract all non-usable regions (Reserved, AcpiReclaim, AcpiNvs, ...).
+    for e in entries {
+        if e.length == 0 {
+            continue;
+        }
+        let kind = RegionType::from_e820(e.kind);
+        if kind.is_allocatable() {
+            continue;
+        }
+        let end = e.start.saturating_add(e.length);
+        if end <= e.start {
+            continue;
+        }
+        subtract_interval(&mut buf, &mut n, e.start, end)?;
+    }
+
+    // 4) Shrink usable intervals inward to 4 KiB page boundaries.
+    let mut aligned = 0usize;
+    for i in 0..n {
+        let Some(start) = align_up_page(buf[i].start) else {
+            continue;
+        };
+        let end = align_down_page(buf[i].end);
+        if end <= start {
+            continue;
+        }
+        buf[aligned] = Region {
+            start,
+            end,
+            kind: RegionType::Usable,
+        };
+        aligned += 1;
+    }
+
+    let final_len = sort_and_merge(&mut buf, aligned);
+    if final_len > out.len() {
         return Err(MapError::BufferTooSmall);
     }
-    out[..merged].copy_from_slice(&buf[..merged]);
-    Ok(merged)
+    out[..final_len].copy_from_slice(&buf[..final_len]);
+    Ok(final_len)
 }
 
 /// Errors from memory map normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapError {
-    /// The caller's output buffer is too small.
+    /// The scratch or caller output buffer is too small.
     BufferTooSmall,
 }
 
@@ -167,12 +301,25 @@ pub enum MapError {
 mod tests {
     use super::*;
 
+    fn empty_region() -> Region {
+        Region {
+            start: 0,
+            end: 0,
+            kind: RegionType::Reserved,
+        }
+    }
+
     #[test]
-    fn e820_type_mapping() {
+    fn e820_and_efi_type_mapping() {
         assert_eq!(RegionType::from_e820(1), RegionType::Usable);
         assert_eq!(RegionType::from_e820(2), RegionType::Reserved);
+        assert_eq!(RegionType::from_e820(3), RegionType::AcpiReclaim);
+        assert_eq!(RegionType::from_e820(4), RegionType::AcpiNvs);
         assert_eq!(RegionType::from_e820(99), RegionType::Reserved);
+
         assert_eq!(RegionType::from_efi(7), RegionType::Usable);
+        assert_eq!(RegionType::from_efi(9), RegionType::AcpiReclaim);
+        assert_eq!(RegionType::from_efi(10), RegionType::AcpiNvs);
         assert_eq!(RegionType::from_efi(0), RegionType::Reserved);
     }
 
@@ -181,65 +328,59 @@ mod tests {
         let entries = [
             E820Entry {
                 start: 0,
-                end: 0x9FC00,
+                length: 0x9_F000,
                 kind: 1,
                 attrs: 0,
-            }, // usable low
+            },
             E820Entry {
-                start: 0x100000,
-                end: 0x7FFF000,
+                start: 0x10_0000,
+                length: 0x7EF_0000,
                 kind: 1,
                 attrs: 0,
-            }, // usable RAM
+            },
             E820Entry {
-                start: 0x9FC00,
-                end: 0x9FFFF,
+                start: 0x9_F000,
+                length: 0x1000,
                 kind: 2,
                 attrs: 0,
-            }, // reserved
+            },
             E820Entry {
                 start: 0x1000,
-                end: 0x1000,
+                length: 0,
                 kind: 1,
                 attrs: 0,
-            }, // empty
+            },
         ];
-        let mut out = [Region {
-            start: 0,
-            end: 0,
-            kind: RegionType::Reserved,
-        }; 8];
+        let mut out = [empty_region(); 8];
         let n = normalize_e820(&entries, &mut out).unwrap();
         assert_eq!(n, 2);
         assert_eq!(out[0].start, 0);
-        assert_eq!(out[1].start, 0x100_000);
+        assert_eq!(out[0].end, 0x9_F000);
+        assert_eq!(out[1].start, 0x10_0000);
+        assert_eq!(out[1].end, 0x7FF_0000);
     }
 
     #[test]
     fn merges_adjacent_usable_regions() {
         let entries = [
             E820Entry {
-                start: 0x100000,
-                end: 0x3FFFFF,
+                start: 0x10_0000,
+                length: 0x30_0000,
                 kind: 1,
                 attrs: 0,
             },
             E820Entry {
-                start: 0x400000,
-                end: 0x7FFFFF,
+                start: 0x40_0000,
+                length: 0x40_0000,
                 kind: 1,
                 attrs: 0,
             },
         ];
-        let mut out = [Region {
-            start: 0,
-            end: 0,
-            kind: RegionType::Reserved,
-        }; 8];
+        let mut out = [empty_region(); 8];
         let n = normalize_e820(&entries, &mut out).unwrap();
         assert_eq!(n, 1);
-        assert_eq!(out[0].start, 0x100_000);
-        assert_eq!(out[0].end, 0x800_000);
+        assert_eq!(out[0].start, 0x10_0000);
+        assert_eq!(out[0].end, 0x80_0000);
     }
 
     #[test]
@@ -247,32 +388,91 @@ mod tests {
         let entries = [
             E820Entry {
                 start: 0x4000_0000,
-                end: 0x7FFF_FFF0,
+                length: 0x4000_0000,
                 kind: 1,
                 attrs: 0,
             },
             E820Entry {
                 start: 0x0100_0000,
-                end: 0x3FFF_FFF0,
+                length: 0x3E00_0000, // leaves a gap before 0x4000_0000
                 kind: 1,
                 attrs: 0,
             },
         ];
-        let mut out = [Region {
-            start: 0,
-            end: 0,
-            kind: RegionType::Reserved,
-        }; 8];
+        let mut out = [empty_region(); 8];
         let n = normalize_e820(&entries, &mut out).unwrap();
         assert_eq!(n, 2);
         assert!(out[0].start < out[1].start);
     }
 
     #[test]
+    fn reserved_and_acpi_nvs_subtract_from_usable() {
+        let entries = [
+            E820Entry {
+                start: 0x10_0000,
+                length: 0x10_0000, // [0x10_0000, 0x20_0000)
+                kind: 1,
+                attrs: 0,
+            },
+            // Splits usable range in the middle.
+            E820Entry {
+                start: 0x14_0000,
+                length: 0x2_0000, // [0x14_0000, 0x16_0000)
+                kind: 2,
+                attrs: 0,
+            },
+            // ACPI NVS trims the upper end.
+            E820Entry {
+                start: 0x1E_0000,
+                length: 0x4_0000, // [0x1E_0000, 0x22_0000)
+                kind: 4,
+                attrs: 0,
+            },
+        ];
+        let mut out = [empty_region(); 8];
+        let n = normalize_e820(&entries, &mut out).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(out[0].start, 0x10_0000);
+        assert_eq!(out[0].end, 0x14_0000);
+        assert_eq!(out[1].start, 0x16_0000);
+        assert_eq!(out[1].end, 0x1E_0000);
+    }
+
+    #[test]
+    fn unaligned_bounds_shrink_inward_to_pages() {
+        let entries = [E820Entry {
+            start: 0x10_0100,
+            length: 0x4F00, // ends at 0x10_5000
+            kind: 1,
+            attrs: 0,
+        }];
+        let mut out = [empty_region(); 8];
+        let n = normalize_e820(&entries, &mut out).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out[0].start, 0x10_1000);
+        assert_eq!(out[0].end, 0x10_5000);
+    }
+
+    #[test]
+    fn saturates_at_u64_max_without_overflow() {
+        let entries = [E820Entry {
+            start: u64::MAX - 0x2000,
+            length: 0x4000,
+            kind: 1,
+            attrs: 0,
+        }];
+        let mut out = [empty_region(); 8];
+        let n = normalize_e820(&entries, &mut out).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out[0].start % PAGE_SIZE, 0);
+        assert_eq!(out[0].end % PAGE_SIZE, 0);
+    }
+
+    #[test]
     fn buffer_too_small_is_error() {
         let entries = [E820Entry {
-            start: 0x100000,
-            end: 0x200000,
+            start: 0x10_0000,
+            length: 0x10_0000,
             kind: 1,
             attrs: 0,
         }];
@@ -284,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn overlaps_are_inclusive_correct() {
+    fn overlaps_are_half_open_correct() {
         let r = Region {
             start: 0x100,
             end: 0x200,

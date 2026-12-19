@@ -32,9 +32,11 @@ pub const HYPERCALL_LOG: u32 = 7;
 
 /// Agent -> hypervisor request frame.
 ///
-/// Layout: 16 x `u32` = 64 bytes. `magic`/`version` guard against a stale
-/// agent talking to a new hypervisor (or vice versa).
-#[repr(C)]
+/// Layout: 16 x `u32` = 64 bytes (cache-line aligned). `magic`/`version`
+/// guard against a stale agent talking to a new hypervisor (or vice versa).
+/// `seq` is echoed back in [`HvResponse::seq`] so the agent can distinguish
+/// fresh responses from stale mailbox contents.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HvRequest {
     /// [`MAGIC`](crate::MAGIC).
@@ -43,31 +45,35 @@ pub struct HvRequest {
     pub version: u32,
     /// One of the `HYPERCALL_*` constants.
     pub hypercall: u32,
-    /// Target OS slot id (`0 = current`, otherwise the slot index).
+    /// Target OS slot id (`0` = [`SLOT_NONE`](crate::SLOT_NONE), not
+    /// applicable / current slot for queries).
     pub target_os: u32,
     /// Bitflags from [`shared_flags`](crate::shared::shared_flags).
     pub flags: u32,
+    /// Monotonic request sequence number echoed in [`HvResponse::seq`].
+    pub seq: u32,
     /// Zeroed padding; reserved for future use.
-    pub reserved: [u32; 11],
+    pub reserved: [u32; 10],
 }
 
 impl HvRequest {
     /// A valid, zeroed request frame of the current protocol version.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             magic: MAGIC,
             version: PROTOCOL_VERSION,
             hypercall: HYPERCALL_NOP,
-            target_os: 0,
+            target_os: crate::SLOT_NONE,
             flags: 0,
-            reserved: [0; 11],
+            seq: 0,
+            reserved: [0; 10],
         }
     }
 
     /// Check that the frame comes from a compatible agent.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.magic == MAGIC && self.version == PROTOCOL_VERSION
     }
 }
@@ -80,9 +86,10 @@ impl Default for HvRequest {
 
 /// Hypervisor -> agent response frame.
 ///
-/// Layout: 16 x `u32` = 64 bytes. Written by the hypervisor into the same
-/// shared page; the agent polls `status` after a hypercall.
-#[repr(C)]
+/// Layout: 16 x `u32` = 64 bytes (cache-line aligned). Written by the
+/// hypervisor into the same shared page; the agent polls `seq` and
+/// `status` after a hypercall.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HvResponse {
     /// [`MAGIC`](crate::MAGIC).
@@ -93,26 +100,29 @@ pub struct HvResponse {
     pub status: u32,
     /// Slot id of the OS the hypervisor considers active.
     pub active_os: u32,
+    /// Echoed [`HvRequest::seq`] for the request this response answers.
+    pub seq: u32,
     /// Zeroed padding; reserved for future use.
-    pub reserved: [u32; 12],
+    pub reserved: [u32; 11],
 }
 
 impl HvResponse {
     /// A valid, zeroed response frame of the current protocol version.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             magic: MAGIC,
             version: PROTOCOL_VERSION,
             status: crate::status::HvStatus::Ok.as_code(),
-            active_os: 0,
-            reserved: [0; 12],
+            active_os: crate::SLOT_NONE,
+            seq: 0,
+            reserved: [0; 11],
         }
     }
 
     /// Check that the frame comes from a compatible hypervisor.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.magic == MAGIC && self.version == PROTOCOL_VERSION
     }
 }
@@ -123,9 +133,11 @@ impl Default for HvResponse {
     }
 }
 
-// Compile-time guard: frames must stay exactly one cache line.
+// Compile-time guards: frames must stay exactly one aligned cache line.
 const _: () = assert!(core::mem::size_of::<HvRequest>() == FRAME_SIZE);
+const _: () = assert!(core::mem::align_of::<HvRequest>() == FRAME_SIZE);
 const _: () = assert!(core::mem::size_of::<HvResponse>() == FRAME_SIZE);
+const _: () = assert!(core::mem::align_of::<HvResponse>() == FRAME_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -159,13 +171,34 @@ mod tests {
     }
 
     #[test]
+    fn frame_field_offsets_are_stable() {
+        assert_eq!(core::mem::offset_of!(HvRequest, magic), 0);
+        assert_eq!(core::mem::offset_of!(HvRequest, version), 4);
+        assert_eq!(core::mem::offset_of!(HvRequest, hypercall), 8);
+        assert_eq!(core::mem::offset_of!(HvRequest, target_os), 12);
+        assert_eq!(core::mem::offset_of!(HvRequest, flags), 16);
+        assert_eq!(core::mem::offset_of!(HvRequest, seq), 20);
+        assert_eq!(core::mem::offset_of!(HvRequest, reserved), 24);
+
+        assert_eq!(core::mem::offset_of!(HvResponse, magic), 0);
+        assert_eq!(core::mem::offset_of!(HvResponse, version), 4);
+        assert_eq!(core::mem::offset_of!(HvResponse, status), 8);
+        assert_eq!(core::mem::offset_of!(HvResponse, active_os), 12);
+        assert_eq!(core::mem::offset_of!(HvResponse, seq), 16);
+        assert_eq!(core::mem::offset_of!(HvResponse, reserved), 20);
+    }
+
+    #[test]
     fn frames_roundtrip_through_raw_bytes() {
         let req = HvRequest {
             hypercall: HYPERCALL_REQUEST_SWAP,
             target_os: 1,
+            seq: 42,
             ..HvRequest::new()
         };
+        // SAFETY: HvRequest is repr(C), 64 bytes, all integer fields with no padding.
         let bytes: [u8; FRAME_SIZE] = unsafe { core::mem::transmute(req) };
+        // SAFETY: `bytes` came directly from a valid HvRequest of identical size.
         let back: HvRequest = unsafe { core::mem::transmute(bytes) };
         assert_eq!(req, back);
     }

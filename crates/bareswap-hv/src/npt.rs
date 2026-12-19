@@ -15,18 +15,30 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const NPT_LEVELS: u32 = 4;
 
 /// NPT page-table entry bits (AMD APM Vol. 2, Ch. 15).
+///
+/// NOTE: AMD NPT treats all guest physical accesses as user-mode accesses, so
+/// [`USER`](Self::USER) must be set on every level of the nested page table
+/// for a guest mapping to be accessible (otherwise an immediate `#NPF` fires).
 pub mod npt_pte {
     /// Present.
     pub const VALID: u64 = 1 << 0;
     /// Writable.
     pub const WRITABLE: u64 = 1 << 1;
-    /// User-accessible.
+    /// User-accessible (must be set on all NPT levels for guest access).
     pub const USER: u64 = 1 << 2;
     /// Write-through.
     pub const WRITE_THROUGH: u64 = 1 << 3;
+    /// Cache disable (for uncached MMIO regions).
+    pub const CACHE_DISABLE: u64 = 1 << 4;
+    /// Accessed (set by hardware on read/write).
+    pub const ACCESSED: u64 = 1 << 5;
+    /// Dirty (set by hardware on write).
+    pub const DIRTY: u64 = 1 << 6;
+    /// Page size (1 = 2 MiB PDE or 1 GiB PDPE leaf page).
+    pub const PAGE_SIZE_BIT: u64 = 1 << 7;
     /// No-execute.
     pub const NO_EXECUTE: u64 = 1 << 63;
-    /// Physical address mask for a 4 KiB page (bits 52..12 used by NPT).
+    /// Physical address mask for a 4 KiB page (bits 51..12 used by NPT).
     pub const PA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 }
 
