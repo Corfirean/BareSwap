@@ -4,17 +4,19 @@
 //!
 //! 1. Stage 1: COM1 16550 self-check, console banner, CPUID SVM probe, and
 //!    `BootOrder`/`Boot####` dump.
-//! 2. Stage 2.1: allocate backing pages, call `ExitBootServices`, switch
-//!    exclusively to COM1, normalize the EFI memory map, and carve two
-//!    64 MiB guest RAM slots.
+//! 2. Stage 2.1: allocate backing pages, locate ACPI RSDP, call
+//!    `ExitBootServices`, switch exclusively to COM1, parse real ACPI tables
+//!    (`RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG`), normalize the EFI memory map,
+//!    and carve two 64 MiB guest RAM slots.
 //! 3. Stage 2.2: enable AMD SVM and initialize per-slot long-mode VMCBs.
 //! 4. Stage 2.3: build isolated 4-level AMD NPTs per slot (`NP_ENABLE`,
 //!    `N_CR3`) and prove Slot 2 triggers `VMEXIT_NPF` when reading Slot 1 RAM.
-//! 5. Stage 2.4: intercept `PM1a_CNT_BLK` (`0x0604`) via `IOPM` and perform
+//! 5. Stage 2.4: intercept discovered `PM1a_CNT_BLK` via `IOPM` and perform
 //!    RAM-resident fake-S3 swaps (`Slot 1 -> Slot 2 -> Slot 1`), verifying
 //!    Slot 1's RAM sentinel survives untouched.
-//! 6. Stage 2.5: arm the `Watchdog` on swap and prove automatic rollback to
-//!    Slot 1 when Slot 2 hangs without heartbeats.
+//! 6. Stage 2.5: drive the `Watchdog` from the real hardware ACPI PM Timer
+//!    and prove automatic rollback to Slot 1 when Slot 2 hangs without
+//!    heartbeats.
 //!
 //! Compiled only for the `x86_64-unknown-uefi` target (see `main.rs`).
 
@@ -25,8 +27,12 @@ use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
 use uefi::runtime::VariableVendor;
+use uefi::table::cfg::ConfigTableEntry;
 
-use bareswap_hv::acpi::{PmAction, decide_pm_action};
+use bareswap_hv::acpi::{
+    self, FadtInfo, McfgAllocation, PM_TIMER_FREQ_HZ, PmAction, PmTimerClock, decide_pm_action,
+    pm1_cnt,
+};
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, build_guest_identity_pt, create_root,
@@ -38,7 +44,7 @@ use bareswap_hv::svm::{
     self, GuestRegs, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_GUEST_CODE,
     SLOT1_SENTINEL, SLOT2_GUEST_CODE, Vmcb, exit_codes, vmcb_ctrl,
 };
-use bareswap_hv::watchdog::{DEFAULT_TIMEOUT_MS, Watchdog, WatchdogEvent};
+use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
 use crate::bootvars;
 
@@ -51,13 +57,144 @@ const STAGE2_SLOT_QUOTA: u64 = 64 * 1024 * 1024;
 /// Number of 4 KiB pages reserved for both slots' NPT tables (128 KiB).
 const NPT_POOL_PAGES: usize = 32;
 
-/// Backing pages pre-allocated before `ExitBootServices`.
+/// Short real-time watchdog timeout for the QEMU hang drill (1.5 seconds).
+const DEMO_WATCHDOG_TIMEOUT_MS: u64 = 1_500;
+
+/// Backing pages and firmware pointers captured before `ExitBootServices`.
 struct BackingPages {
+    rsdp_pa: Option<u64>,
     hsave_pa: u64,
     vmcb1_pa: u64,
     vmcb2_pa: u64,
     iopm_pa: u64,
     npt_pool_pa: u64,
+}
+
+/// Discovered platform ACPI parameters (with Q35 fallbacks if absent).
+struct AcpiPlatform {
+    pm1a_cnt_port: u16,
+    pm_tmr_port: Option<u16>,
+    pm_tmr_32bit: bool,
+    s3_slp_typ: u8,
+    mcfg: Option<McfgAllocation>,
+}
+
+/// Locate the ACPI RSDP pointer from the UEFI Configuration Table.
+fn find_rsdp_pa() -> Option<u64> {
+    uefi::system::with_config_table(|entries| {
+        entries
+            .iter()
+            .find(|e| e.guid == ConfigTableEntry::ACPI2_GUID)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| e.guid == ConfigTableEntry::ACPI_GUID)
+            })
+            .map(|e| e.address as u64)
+    })
+}
+
+/// Safely borrow an ACPI SDT table slice from identity-mapped physical RAM.
+///
+/// # Safety
+/// Caller guarantees `pa` points to a valid mapped ACPI table header.
+unsafe fn slice_acpi_table(pa: u64) -> Option<&'static [u8]> {
+    if pa == 0 {
+        return None;
+    }
+    // SAFETY: read the 36-byte header first to obtain the table length.
+    let hdr_bytes = unsafe { core::slice::from_raw_parts(pa as *const u8, acpi::SDT_HEADER_LEN) };
+    let hdr = acpi::parse_sdt_header(hdr_bytes)?;
+    let len = hdr.length as usize;
+    if len > 4 * 1024 * 1024 {
+        return None;
+    }
+    // SAFETY: firmware ACPI table spans `len` bytes in identity-mapped memory.
+    Some(unsafe { core::slice::from_raw_parts(pa as *const u8, len) })
+}
+
+/// Walk `RSDP -> XSDT/RSDT -> FADT + MCFG + DSDT` in identity-mapped RAM.
+///
+/// # Safety
+/// Must be called post-`ExitBootServices` with firmware ACPI tables intact.
+unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>) -> AcpiPlatform {
+    let mut platform = AcpiPlatform {
+        pm1a_cnt_port: QEMU_Q35_PM1A_CNT_PORT,
+        pm_tmr_port: None,
+        pm_tmr_32bit: false,
+        s3_slp_typ: QEMU_S3_SLP_TYP,
+        mcfg: None,
+    };
+
+    let Some(rsdp_addr) = rsdp_pa.filter(|&a| a != 0) else {
+        let _ = writeln!(uart, "[HV] ACPI: RSDP not found, using Q35 defaults");
+        return platform;
+    };
+
+    // SAFETY: RSDP pointer came from the UEFI configuration table.
+    let rsdp_slice = unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, 36) };
+    let Some(rsdp) = acpi::parse_rsdp(rsdp_slice) else {
+        let _ = writeln!(uart, "[HV] ACPI: invalid RSDP at 0x{rsdp_addr:x}");
+        return platform;
+    };
+
+    let mut fadt_info: Option<FadtInfo> = None;
+    let mut handle_entry = |table_pa: u64| {
+        // SAFETY: table pointer came from validated XSDT/RSDT.
+        let Some(table) = (unsafe { slice_acpi_table(table_pa) }) else {
+            return;
+        };
+        if fadt_info.is_none()
+            && let Some(f) = acpi::parse_fadt(table)
+        {
+            fadt_info = Some(f);
+        } else if platform.mcfg.is_none()
+            && let Some(m) = acpi::parse_mcfg_first(table)
+        {
+            platform.mcfg = Some(m);
+        }
+    };
+
+    if let Some(xsdt_pa) = rsdp.xsdt_pa {
+        // SAFETY: XSDT address came from validated ACPI 2.0+ RSDP.
+        if let Some(xsdt) = unsafe { slice_acpi_table(xsdt_pa) } {
+            for addr in acpi::xsdt_table_addrs(xsdt) {
+                handle_entry(addr);
+            }
+        }
+    } else if rsdp.rsdt_pa != 0 {
+        // SAFETY: RSDT address came from validated ACPI 1.0 RSDP.
+        if let Some(rsdt) = unsafe { slice_acpi_table(u64::from(rsdp.rsdt_pa)) } {
+            for addr in acpi::rsdt_table_addrs(rsdt) {
+                handle_entry(addr);
+            }
+        }
+    }
+
+    if let Some(fadt) = fadt_info {
+        platform.pm1a_cnt_port = fadt.pm1a_cnt_port;
+        platform.pm_tmr_port = fadt.pm_tmr_port;
+        platform.pm_tmr_32bit = fadt.pm_tmr_32bit;
+        // SAFETY: DSDT address came from validated FADT.
+        if let Some(dsdt) = unsafe { slice_acpi_table(fadt.dsdt_pa) }
+            && let Some(s3) = acpi::parse_dsdt_s3_slp_typ(dsdt)
+        {
+            platform.s3_slp_typ = s3;
+        } else {
+            let _ = writeln!(uart, "[HV] ACPI: \\_S3 not found in DSDT, defaulting to 1");
+        }
+    }
+
+    let _ = writeln!(
+        uart,
+        "[HV] ACPI: RSDP=0x{rsdp_addr:x} PM1a=0x{:x} PM_TMR=0x{:x} ({}-bit) S3_SLP_TYP={} MCFG=0x{:x}",
+        platform.pm1a_cnt_port,
+        platform.pm_tmr_port.unwrap_or(0),
+        if platform.pm_tmr_32bit { 32 } else { 24 },
+        platform.s3_slp_typ,
+        platform.mcfg.map_or(0, |m| m.base_address),
+    );
+    platform
 }
 
 #[entry]
@@ -99,6 +236,8 @@ fn main() -> Status {
         return Status::SUCCESS;
     }
 
+    let rsdp_pa = find_rsdp_pa();
+
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
     let (Ok(hsave_ptr), Ok(vmcb1_ptr), Ok(vmcb2_ptr), Ok(iopm_ptr), Ok(npt_ptr)) = (
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 1),
@@ -125,6 +264,7 @@ fn main() -> Status {
     }
 
     let pages = BackingPages {
+        rsdp_pa,
         hsave_pa: hsave_ptr.as_ptr() as u64,
         vmcb1_pa: vmcb1_ptr.as_ptr() as u64,
         vmcb2_pa: vmcb2_ptr.as_ptr() as u64,
@@ -151,11 +291,14 @@ fn main() -> Status {
 
 /// Lay out one slot's private guest page tables, code page, and scratch page.
 ///
+/// Patches any `mov eax, 0x2400` (`B8 00 24 00 00`) sleep immediate to match
+/// the platform's discovered `s3_slp_typ`.
+///
 /// Returns `(guest_cr3, guest_rip, guest_rsp, scratch_pa)`.
 ///
 /// # Safety
 /// Caller guarantees `[slot_base, slot_base + 0x7000)` is valid, owned RAM.
-unsafe fn setup_slot_memory(slot_base: u64, code: &[u8]) -> (u64, u64, u64, u64) {
+unsafe fn setup_slot_memory(slot_base: u64, code: &[u8], s3_slp_typ: u8) -> (u64, u64, u64, u64) {
     let pt_ptr = slot_base as *mut [PageTable; 3];
     // SAFETY: slot_base is 4 KiB-aligned and exclusively owned by this slot.
     let pt_tables = unsafe { &mut *pt_ptr };
@@ -164,20 +307,54 @@ unsafe fn setup_slot_memory(slot_base: u64, code: &[u8]) -> (u64, u64, u64, u64)
     let code_pa = slot_base + 0x4000;
     let scratch_pa = slot_base + 0x5000;
     let stack_top_pa = slot_base + 0x7000;
+    let sleep_val = pm1_cnt::encode_sleep(s3_slp_typ).to_le_bytes();
 
     // SAFETY: code and scratch pages lie inside the slot's 64 MiB extent.
     unsafe {
-        core::ptr::write_bytes(code_pa as *mut u8, 0, PAGE_SIZE as usize);
-        core::ptr::copy_nonoverlapping(code.as_ptr(), code_pa as *mut u8, code.len());
+        let code_slice = core::slice::from_raw_parts_mut(code_pa as *mut u8, PAGE_SIZE as usize);
+        code_slice.fill(0);
+        code_slice[..code.len()].copy_from_slice(code);
+        // Patch `mov eax, 0x2400` sleep encodings if firmware uses a different S3 SLP_TYP.
+        for i in 0..code.len().saturating_sub(4) {
+            if code_slice[i..i + 5] == [0xB8, 0x00, 0x24, 0x00, 0x00] {
+                code_slice[i + 1] = sleep_val[0];
+                code_slice[i + 2] = sleep_val[1];
+            }
+        }
         core::ptr::write_bytes(scratch_pa as *mut u8, 0, PAGE_SIZE as usize);
     }
 
     (guest_cr3, code_pa, stack_top_pa, scratch_pa)
 }
 
+/// Read current monotonic ms from the hardware ACPI PM Timer if available.
+fn sample_clock(
+    pm_tmr_port: Option<u16>,
+    clock: &mut Option<PmTimerClock>,
+    fallback_ms: u64,
+) -> u64 {
+    if let (Some(port), Some(clk)) = (pm_tmr_port, clock.as_mut()) {
+        // SAFETY: port came from validated FADT `PM_TMR_BLK`.
+        let raw = unsafe { acpi::read_pm_timer(port) };
+        clk.advance(raw)
+    } else {
+        fallback_ms
+    }
+}
+
 /// Post-`ExitBootServices` entry (zero heap allocations, COM1 logging only).
 fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: &BackingPages) {
     let _ = writeln!(uart, "[HV] post-ExitBootServices active on COM1");
+
+    // 0) Real ACPI table discovery (RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG).
+    // SAFETY: called post-ExitBootServices with identity-mapped ACPI tables.
+    let acpi_plat = unsafe { discover_acpi(uart, pages.rsdp_pa) };
+
+    let mut pm_clock = acpi_plat.pm_tmr_port.map(|port| {
+        // SAFETY: `port` came from validated FADT `PM_TMR_BLK`.
+        let initial = unsafe { acpi::read_pm_timer(port) };
+        PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
+    });
 
     // 1) Convert & normalize EFI memory map.
     let mut raw = [Region {
@@ -278,12 +455,12 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         NPT_POOL_PAGES
     );
 
-    // 4) Configure shared IOPM intercepting QEMU Q35 PM1a_CNT_BLK (0x0604..=0x0605).
+    // 4) Configure shared IOPM intercepting discovered PM1a_CNT_BLK.
     // SAFETY: `iopm_pa` owns 3 contiguous zeroed 4 KiB pages.
     let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
     iopm.zero();
-    iopm.set_port(QEMU_Q35_PM1A_CNT_PORT);
-    iopm.set_port(QEMU_Q35_PM1A_CNT_PORT + 1);
+    iopm.set_port(acpi_plat.pm1a_cnt_port);
+    iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
 
     // 5) Enable SVM and set up private guest memory + VMCBs.
     // SAFETY: `hsave_pa` is a dedicated zeroed 4 KiB page; ring 0, IF=0.
@@ -295,9 +472,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
 
     // SAFETY: both slot extents are owned 64 MiB RAM regions.
     let (cr3_1, rip_1, rsp_1, scratch_1) =
-        unsafe { setup_slot_memory(slot1_base, &SLOT1_GUEST_CODE) };
+        unsafe { setup_slot_memory(slot1_base, &SLOT1_GUEST_CODE, acpi_plat.s3_slp_typ) };
     let (cr3_2, rip_2, rsp_2, _scratch_2) =
-        unsafe { setup_slot_memory(slot2_base, &SLOT2_GUEST_CODE) };
+        unsafe { setup_slot_memory(slot2_base, &SLOT2_GUEST_CODE, acpi_plat.s3_slp_typ) };
 
     // SAFETY: ring 0 in 64-bit long mode.
     let host = unsafe { svm::capture_host_state() };
@@ -318,21 +495,21 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb2.enable_iopm(pages.iopm_pa);
 
     let mut regs1 = GuestRegs {
-        rdx: u64::from(QEMU_Q35_PM1A_CNT_PORT),
+        rdx: u64::from(acpi_plat.pm1a_cnt_port),
         r8: scratch_1,
         ..GuestRegs::default()
     };
     let mut regs2 = GuestRegs {
-        rdx: u64::from(QEMU_Q35_PM1A_CNT_PORT),
+        rdx: u64::from(acpi_plat.pm1a_cnt_port),
         r9: slot1_base, // forbidden foreign-slot address for NPT isolation proof
         ..GuestRegs::default()
     };
 
-    // 6) Run the two-slot scheduler loop.
+    // 6) Run the two-slot scheduler loop with real hardware PM Timer watchdog.
     let mut active_slot = 1u32;
     let mut pending_swap_target: Option<u32> = None;
-    let mut watchdog = Watchdog::new(DEFAULT_TIMEOUT_MS);
-    let mut sim_time_ms = 1_000u64;
+    let mut watchdog = Watchdog::new(DEMO_WATCHDOG_TIMEOUT_MS);
+    let mut fallback_ms = 0u64;
 
     let mut npt_isolation_ok = false;
     let mut swap_1_to_2_ok = false;
@@ -370,19 +547,21 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     }
                     HYPERCALL_HEARTBEAT => {
                         let seq = regs.rbx as u32;
-                        sim_time_ms += 1_000;
-                        let accepted = watchdog.heartbeat(active_slot, seq, sim_time_ms);
+                        fallback_ms += 100;
+                        let now_ms =
+                            sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
+                        let accepted = watchdog.heartbeat(active_slot, seq, now_ms);
                         if active_slot == 1 && regs.rcx as u32 == SLOT1_SENTINEL {
                             slot1_ram_preserved_ok = true;
                             let _ = writeln!(
                                 uart,
-                                "[HV] step={step} slot 1 HEARTBEAT seq={seq} accepted={accepted} sentinel=0x{:x} (RAM preserved!)",
+                                "[HV] step={step} slot 1 HEARTBEAT seq={seq} t={now_ms}ms accepted={accepted} sentinel=0x{:x} (RAM preserved!)",
                                 regs.rcx as u32
                             );
                         } else {
                             let _ = writeln!(
                                 uart,
-                                "[HV] step={step} slot {active_slot} HEARTBEAT seq={seq} accepted={accepted}"
+                                "[HV] step={step} slot {active_slot} HEARTBEAT seq={seq} t={now_ms}ms accepted={accepted}"
                             );
                         }
                     }
@@ -403,7 +582,6 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         uart,
                         "[HV] step={step} NPT isolation OK: slot 2 blocked from slot 1 PA 0x{fault_pa:x}"
                     );
-                    // Skip the 3-byte `mov rcx, [r9]` instruction (49 8B 09).
                     vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
                 } else {
                     let _ = writeln!(
@@ -416,8 +594,12 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             }
             exit_codes::IOIO => {
                 let io = IoioExitInfo::decode(vmcb.exitinfo1(), vmcb.exitinfo2());
-                let action = if !io.is_read && io.port == QEMU_Q35_PM1A_CNT_PORT {
-                    decide_pm_action(rax as u16, QEMU_S3_SLP_TYP, pending_swap_target.is_some())
+                let action = if !io.is_read && io.port == acpi_plat.pm1a_cnt_port {
+                    decide_pm_action(
+                        rax as u16,
+                        acpi_plat.s3_slp_typ,
+                        pending_swap_target.is_some(),
+                    )
                 } else {
                     PmAction::Passthrough
                 };
@@ -431,8 +613,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     };
                     vmcb.set_rip(next_rip);
                     let prev = active_slot;
+                    let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
                     watchdog.disarm();
-                    if let Err(err) = watchdog.arm(target, prev, sim_time_ms) {
+                    if let Err(err) = watchdog.arm(target, prev, now_ms) {
                         let _ = writeln!(uart, "[HV] ERROR: watchdog.arm failed: {err:?}");
                         return;
                     }
@@ -450,7 +633,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     next_vmcb.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
                     let _ = writeln!(
                         uart,
-                        "[HV] step={step} fake S3 swap (PM1a 0x{:x}=0x{:x}): slot {prev} -> slot {target} (watchdog armed)",
+                        "[HV] step={step} fake S3 swap (PM1a 0x{:x}=0x{:x}): slot {prev} -> slot {target} at t={now_ms}ms",
                         io.port, rax as u16
                     );
                 } else {
@@ -464,19 +647,38 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             }
             exit_codes::HLT => {
                 if active_slot == 2 {
-                    sim_time_ms += 10_000;
-                    if let WatchdogEvent::Expired {
-                        failed_slot,
-                        rollback_to,
-                    } = watchdog.tick(sim_time_ms)
-                    {
+                    // Wait on the real ACPI PM Timer (or bounded fallback ticks).
+                    let mut polls = 0u64;
+                    let expired = loop {
+                        if acpi_plat.pm_tmr_port.is_none() {
+                            fallback_ms += 500;
+                        }
+                        let now_ms =
+                            sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
+                        if let WatchdogEvent::Expired {
+                            failed_slot,
+                            rollback_to,
+                        } = watchdog.tick(now_ms)
+                        {
+                            break Some((failed_slot, rollback_to, now_ms));
+                        }
+                        polls += 1;
+                        if polls > (PM_TIMER_FREQ_HZ * 5) {
+                            break None;
+                        }
+                        core::hint::spin_loop();
+                    };
+                    if let Some((failed_slot, rollback_to, now_ms)) = expired {
                         watchdog_rollback_ok = failed_slot == 2 && rollback_to == 1;
                         let _ = writeln!(
                             uart,
-                            "[HV] step={step} WATCHDOG EXPIRED (slot {failed_slot} hung) -> rolling back to slot {rollback_to}!"
+                            "[HV] step={step} WATCHDOG EXPIRED at real t={now_ms}ms (slot {failed_slot} hung) -> rolling back to slot {rollback_to}!"
                         );
                         active_slot = rollback_to;
                         vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                    } else {
+                        let _ = writeln!(uart, "[HV] ERROR: PM Timer watchdog poll timed out");
+                        return;
                     }
                 } else if npt_isolation_ok
                     && swap_1_to_2_ok
@@ -486,7 +688,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 {
                     let _ = writeln!(
                         uart,
-                        "[HV] Stage 2.3-2.5 FULL DEMO OK (NPT + Fake-S3 Swap + Watchdog Rollback)!"
+                        "[HV] Stage 2.3-2.5 FULL DEMO OK (ACPI + Real PM Timer + NPT + Fake-S3 + Rollback)!"
                     );
                     return;
                 } else {
