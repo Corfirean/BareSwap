@@ -553,20 +553,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         total_usable_bytes / (1024 * 1024)
     );
 
-    if let Some(kern) = pages.linux_kernel {
-        run_two_linux_demo(
-            uart,
-            &acpi_plat,
-            &usable[..usable_count],
-            total_usable_bytes,
-            pages,
-            kern,
-        );
-        return;
-    }
-
-    // 2) Carve two 64 MiB guest RAM slots below 4 GiB so the 4 GiB guest
-    //    identity page tables work on bare-metal systems with >= 16 GiB RAM.
+    // 2) Filter usable RAM below 4 GiB so the 4 GiB guest identity page tables
+    //    and 32-bit Linux boot_params pointers work on bare-metal systems with
+    //    >= 16 GiB RAM.
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
     let mut usable_low4g = [Region {
         start: 0,
@@ -586,6 +575,19 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 low4g_count += 1;
             }
         }
+    }
+    let low4g_bytes: u64 = usable_low4g[..low4g_count].iter().map(Region::size).sum();
+
+    if let Some(kern) = pages.linux_kernel {
+        run_two_linux_demo(
+            uart,
+            &acpi_plat,
+            &usable_low4g[..low4g_count],
+            low4g_bytes,
+            pages,
+            kern,
+        );
+        return;
     }
 
     let quotas = [
@@ -1405,6 +1407,7 @@ fn run_two_linux_demo(
         vmcb1.rip(),
         bp_1
     );
+    draw_status_bar(pages.gop_fb, 0x003B_82F6, 2); // Blue (2): Linux Slot 1 booting
 
     let mut active_slot = 1u32;
     let mut slot1_booted = false;
@@ -1518,6 +1521,7 @@ fn run_two_linux_demo(
                             "\r\n[HV] === Linux Slot 1 booted & yielded (0xCF9) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
                             vmcb2.rip()
                         );
+                        draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 OK -> Slot 2 booting
                         // SAFETY: ring 0, OSFXSR active.
                         unsafe {
                             svm::fxsave(&mut fpu1);
@@ -1530,6 +1534,7 @@ fn run_two_linux_demo(
                             uart,
                             "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
                         );
+                        draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green (6): TWO-LINUX DEMO OK!
                         return;
                     }
                 }
