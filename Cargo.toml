@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bareswap-protocol",
+    "crates/bareswap-hv",
+    "crates/bareswap-uefi",
+    "crates/bareswap-agent",
+    "crates/bareswap-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/corfirean/BareSwap"
+authors = ["BareSwap contributors"]
+
+[workspace.dependencies]
+bareswap-protocol = { path = "crates/bareswap-protocol" }
+bareswap-hv = { path = "crates/bareswap-hv" }
+bareswap-agent = { path = "crates/bareswap-agent" }
+
+# Optimize the whole workspace in release; dev builds stay fast.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

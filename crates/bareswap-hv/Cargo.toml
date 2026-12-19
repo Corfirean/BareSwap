@@ -1,0 +1,21 @@
+[package]
+name = "bareswap-hv"
+description = "BareSwap thin hypervisor core: memory slotting, AMD-V/SVM plumbing, ACPI S3 interception, watchdog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bareswap-protocol = { workspace = true }
+
+[features]
+default = []
+# Enable raw AMD-V instruction wrappers (vmrun/vmload/vmmcall). Must NOT be
+# used on hosts without SVM, and never in CI tests.
+amdsvm = []
+
+[lints.rust]
+missing_docs = "warn"

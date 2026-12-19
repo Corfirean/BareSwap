@@ -1,0 +1,14 @@
+[package]
+name = "bareswap-protocol"
+description = "Wire protocol and shared-memory ABI between BareSwap agent, UEFI installer, and hypervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"

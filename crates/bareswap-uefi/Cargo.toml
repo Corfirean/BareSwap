@@ -1,0 +1,25 @@
+[package]
+name = "bareswap-uefi"
+description = "BareSwap UEFI application: ESP discovery, BootOrder inspection, hypervisor install (stage 1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "bareswap-uefi"
+path = "src/main.rs"
+
+[dependencies]
+
+# `bareswap-hv` (COM driver, version) and the `uefi` crate only link on the
+# UEFI target; on the host (tests, clippy) the crate compiles without them
+# so `bootvars` stays testable.
+[target.'cfg(target_os = "uefi")'.dependencies]
+bareswap-hv = { workspace = true }
+uefi = { version = "0.42.0", features = ["panic_handler", "global_allocator"] }
+
+[lints.rust]
+missing_docs = "warn"

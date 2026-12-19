@@ -1,0 +1,10 @@
+# BareSwap pins nightly because the hypervisor crates (bare-metal UEFI,
+# AMD-V/NPT, custom linker scripts) rely on unstable features.
+#
+# Rule: crates/bareswap-agent and crates/bareswap-app must stay
+# stable-compatible (see AGENTS.md). The hypervisor-side crates may use
+# nightly features, but every usage must be marked with a comment.
+[toolchain]
+channel = "nightly"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["x86_64-unknown-uefi"]

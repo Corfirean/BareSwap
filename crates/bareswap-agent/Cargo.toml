@@ -1,0 +1,15 @@
+[package]
+name = "bareswap-agent"
+description = "BareSwap OS agent: hypervisor client, OS profiles, platform hooks (Windows/Linux)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bareswap-protocol = { workspace = true }
+
+[lints.rust]
+missing_docs = "warn"

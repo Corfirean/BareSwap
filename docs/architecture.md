@@ -1,0 +1,128 @@
+# BareSwap Architecture
+
+How the pieces fit together. Product intent lives in
+[specification.md](specification.md); delivery order in
+[roadmap.md](roadmap.md).
+
+## Big picture
+
+```
+            +----------------------------------------------+
+            |              BareSwap hypervisor             |
+            |   (thin SVM hypervisor, installed on ESP)    |
+            |                                              |
+            |  +------------------+  +------------------+  |
+            |  | Slot 1 (Windows) |  | Slot 2 (Linux)  |  |
+            |  | RAM quota 16 GiB |  | RAM quota 16GiB |  |
+            |  | GPU 01:00.0      |  | iGPU            |  |
+            |  +------------------+  +------------------+  |
+            |            NPT per slot | watchdog          |
+            +----------------------------------------------+
+                 ^                        ^
+     mailbox     |                        |  mailbox
+   (shared page) |                        |
++----------------+---------+   +--------------------------+
+| Agent (Windows service)  |   | Agent (systemd service)  |
+| + Tauri tray popover     |   | (stage 4)                |
++--------------------------+   +--------------------------+
+```
+
+Boot flow:
+
+1. UEFI firmware → BareSwap loader (first entry in `BootOrder`).
+2. The loader verifies SVM support, builds slot maps from E820, loads
+   both guests' RAM images (or keeps them resident), installs VMCBs.
+3. The "active" slot is `VMRUN`; the other slot's RAM is untouched.
+4. The guest OS boots exactly as it would on bare metal (NPT makes its
+   page tables work unchanged).
+
+## Crates
+
+### bareswap-protocol (`no_std`, zero deps)
+
+The wire ABI between OS-side agents and the hypervisor:
+
+- `HvRequest` / `HvResponse`: 64-byte (`repr(C)`) frames — one cache
+  line, no padding surprises across compilers.
+- Shared page header (`SharedHeader`): magic, protocol version, flags,
+  request/response slots, heartbeat counters.
+- Hypercall IDs: `NOP`, `GET_STATUS`, `REQUEST_SWAP`, `HEARTBEAT`,
+  `ARM_WATCHDOG`, `LOG`, `SET_PROFILE` (see `abi.rs`).
+- `HvStatus`: machine-readable status codes shared by all components.
+
+Rule: the protocol crate never grows dependencies; serde DTOs for the
+agent/app live in `bareswap-agent`.
+
+### bareswap-hv (`no_std`)
+
+Hypervisor core logic, kept host-testable by splitting pure state
+machines from hardware access:
+
+- `e820`: normalize firmware memory maps to half-open usable regions.
+- `slot`: carve per-OS RAM quotas out of the map (top-down), report
+  shortfalls; `SlotList` holds the resulting extents.
+- `watchdog`: `Disarmed → AwaitingBoot → Watching` state machine;
+  heartbeats extend the deadline; expiry yields a rollback event.
+- `com`: 16550 UART driver (stage-1 observability via QEMU serial).
+- `svm`: CPUID feature decode, VMCB layout constants, `VMRUN`/`VMLOAD`
+  wrappers behind the `amdsvm` feature (stage 2).
+- `npt`: nested page-table constants and the map/unmap skeleton
+  (stage 2).
+- `acpi`: PM1 control block bit layout + the pure `decide_pm_action`
+  intercept decision (stage 4 wires real ACPI table parsing).
+
+### bareswap-uefi (`x86_64-unknown-uefi`)
+
+The UEFI application binary:
+
+- `bootvars` (host-tested): parse `BootOrder` (array of `u16` ids) and
+  `Boot####` (`EFI_LOAD_OPTION`: attributes, UTF-16 description, device
+  path) payloads.
+- `uefi_app` (UEFI target only): console banner, COM1 banner, BootOrder
+  dump. Stage 3 adds ESP scanning (SimpleFileSystem handles) and
+  hypervisor installation with rollback.
+
+The `uefi` crate dependency is target-gated so host `cargo test`/
+`clippy` work without a panic-handler clash.
+
+### bareswap-agent (std)
+
+OS-side half:
+
+- `client::HvClient` trait + `FallbackClient` (no hypervisor installed:
+  status = `NotSupported`, swap requests fail with `NoHypervisor`).
+- `profile::OsProfile`: slot id, name, EFI loader path, RAM quota, GPU
+  PCIe address, owned partitions; validation + overlap detection.
+- `platform::PlatformOps`: per-OS hooks (Fast Startup check, S3 entry,
+  reboot-to-firmware, fs sync). Windows/Linux stubs return
+  `NotImplemented` until stages 3/4.
+
+### bareswap-app (std, Tauri 2)
+
+Tray application: system tray icon, left-click popover (OS cards with
+state + Swap button), right-click menu (Settings / Real Sleep / Reboot
+to UEFI / Quit). Popover hides on focus loss. All hypervisor access
+goes through `bareswap-agent::client`, currently in fallback mode.
+
+## Swap sequence (target design)
+
+1. UI → agent: `request_swap(target)`.
+2. Agent → hypervisor mailbox: `REQUEST_SWAP` (pre-swap hooks already
+   done: fs sync, session pause).
+3. Hypervisor arms the watchdog (`AwaitingBoot`, rollback = current
+   slot) and enables the PM1a intercept.
+4. Agent triggers OS sleep; OS writes `SLP_EN|SLP_TYPE(S3)` to
+   `PM1a_CNT_BLK`.
+5. Hypervisor intercepts: freeze current slot, resume target slot
+   (`VMRUN` with its VMCB), deliver an S3-resume event to the target.
+6. Target OS heartbeats → watchdog moves to `Watching`.
+7. No heartbeat within the deadline → rollback: resume the previous
+   slot, mark the failed one cold, notify the UI.
+
+## Failure handling
+
+- SVM unavailable → loader refuses to install; plain boot chain kept.
+- Swap request without hypervisor → agent offers BootNext reboot only
+  (yellow tray dot).
+- Watchdog expiry → automatic rollback (spec §5).
+- Corrupted install → original `BootOrder` backup restores normal boot.

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BareSwap</title>
+    <style>
+      :root { color-scheme: dark light; }
+      body {
+        font-family: system-ui, sans-serif;
+        background: #111827;
+        color: #e5e7eb;
+        margin: 0;
+        padding: 12px;
+        user-select: none;
+      }
+      h1 { font-size: 13px; margin: 0 0 10px; font-weight: 600; }
+      .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+      .dot.green { background: #22c55e; }
+      .dot.yellow { background: #eab308; }
+      .card {
+        display: flex; align-items: center; justify-content: space-between;
+        background: #1f2937; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+      }
+      .card .name { font-size: 13px; font-weight: 500; }
+      .card .meta { font-size: 11px; color: #9ca3af; }
+      button {
+        background: #4f46e5; color: white; border: 0; border-radius: 6px;
+        padding: 5px 12px; font-size: 12px; cursor: pointer;
+      }
+      button:hover { background: #4338ca; }
+      #hint { font-size: 11px; color: #6b7280; margin-top: 4px; }
+    </style>
+  </head>
+  <body>
+    <h1><span id="hv-dot" class="dot yellow"></span>BareSwap</h1>
+    <div id="cards"></div>
+    <div id="hint">Loading…</div>
+    <script>
+      const invoke = window.__TAURI__?.core?.invoke;
+
+      async function refresh() {
+        if (!invoke) {
+          document.getElementById('hint').textContent =
+            'IPC bridge unavailable (run via cargo tauri dev)';
+          return;
+        }
+        try {
+          const status = await invoke('get_status');
+          document.getElementById('hv-dot').className =
+            'dot ' + (status.hv_ready ? 'green' : 'yellow');
+          const cards = document.getElementById('cards');
+          cards.innerHTML = '';
+          for (const os of status.oses) {
+            const card = document.createElement('div');
+            card.className = 'card';
+            const left = document.createElement('div');
+            left.innerHTML =
+              '<div class="name"></div><div class="meta"></div>';
+            left.querySelector('.name').textContent = os.name;
+            left.querySelector('.meta').textContent =
+              os.state + ' · ' + os.ram_gib + ' GiB' +
+              (os.gpu ? ' · GPU ' + os.gpu : '');
+            const btn = document.createElement('button');
+            btn.textContent = 'Swap';
+            btn.onclick = async () => {
+              btn.disabled = true;
+              try {
+                const r = await invoke('request_swap', { targetOs: os.id });
+                document.getElementById('hint').textContent = 'swap: ' + r;
+              } catch (e) {
+                document.getElementById('hint').textContent = String(e);
+              } finally {
+                btn.disabled = false;
+              }
+            };
+            card.appendChild(left);
+            card.appendChild(btn);
+            cards.appendChild(card);
+          }
+          document.getElementById('hint').textContent = '';
+        } catch (e) {
+          document.getElementById('hint').textContent = String(e);
+        }
+      }
+
+      refresh();
+    </script>
+  </body>
+</html>

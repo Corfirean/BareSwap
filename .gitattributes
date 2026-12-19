@@ -1,0 +1,13 @@
+# Normalize text files to LF in the repository.
+* text=auto eol=lf
+
+# Explicit binary files (never touch line endings)
+*.png binary
+*.ico binary
+*.efi binary
+*.rom binary
+*.bin binary
+
+# Shell scripts must stay LF for WSL/Linux contributors
+*.sh text eol=lf
+*.ps1 text eol=crlf
