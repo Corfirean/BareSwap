@@ -8,6 +8,7 @@
 //! [`bareswap_agent::client`] and currently run in fallback mode (no
 //! hypervisor installed yet).
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use bareswap_agent::{
@@ -29,6 +30,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 pub struct AppState {
     client: Mutex<Box<dyn HvClient + Send>>,
     config: Mutex<ProfileConfig>,
+    config_path: Mutex<Option<PathBuf>>,
 }
 
 impl Default for AppState {
@@ -36,6 +38,7 @@ impl Default for AppState {
         Self {
             client: Mutex::new(Box::new(FallbackClient)),
             config: Mutex::new(ProfileConfig::default_demo()),
+            config_path: Mutex::new(None),
         }
     }
 }
@@ -118,14 +121,23 @@ fn get_config(state: tauri::State<AppState>) -> Result<ConfigSnapshot, String> {
     })
 }
 
-/// Validate and save updated OS slot profiles in memory.
+/// Validate and save updated OS slot profiles (persisting atomically when
+/// `config_path` is configured).
 #[tauri::command]
 fn save_config(
     state: tauri::State<AppState>,
     config: ProfileConfig,
 ) -> Result<ConflictReport, String> {
     let mut store = state.config.lock().map_err(|e| e.to_string())?;
-    apply_config(&mut store, config)
+    let report = apply_config(&mut store, config)?;
+    if let Ok(path_guard) = state.config_path.lock()
+        && let Some(path) = path_guard.as_deref()
+    {
+        store
+            .save_to_file_atomic(path)
+            .map_err(|e| format!("failed to persist config: {e}"))?;
+    }
+    Ok(report)
 }
 
 /// Export a JSON diagnostics report (status, Fast Startup check, profiles, conflicts).
@@ -178,6 +190,21 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Load persisted profiles from app config dir if present.
+            if let Ok(dir) = app.path().app_config_dir() {
+                let path = dir.join("profiles.json");
+                let state = app.state::<AppState>();
+                if let Ok(loaded) = ProfileConfig::load_from_file(&path)
+                    && loaded.validate_all().is_ok()
+                    && let Ok(mut cfg) = state.config.lock()
+                {
+                    *cfg = loaded;
+                }
+                if let Ok(mut cp) = state.config_path.lock() {
+                    *cp = Some(path);
+                }
+            }
+
             let menu = Menu::with_items(
                 app,
                 &[

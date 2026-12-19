@@ -3,6 +3,9 @@
 //! Serializable profile configuration, conflict reporting, and UEFI
 //! `BootOrder` backup (stage 3 foundation).
 
+use std::io;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{OsProfile, ProfileError};
@@ -136,6 +139,28 @@ impl ProfileConfig {
     pub fn from_json(input: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(input)
     }
+
+    /// Load a validated [`ProfileConfig`] from `path`.
+    pub fn load_from_file(path: &Path) -> io::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_json(&raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    /// Atomically write this config to `path` (write temp file, then rename).
+    pub fn save_to_file_atomic(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = self
+            .to_json()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json.as_bytes())?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
 }
 
 /// Saved UEFI `BootOrder` backup used to cleanly uninstall BareSwap.
@@ -257,5 +282,19 @@ mod tests {
         let json = backup.to_json().unwrap();
         let back = BootBackup::from_json(&json).unwrap();
         assert_eq!(backup, back);
+    }
+
+    #[test]
+    fn profile_config_atomic_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bareswap_store_test_{}", std::process::id()));
+        let path = dir.join("profiles.json");
+        let cfg = ProfileConfig::default_demo();
+
+        cfg.save_to_file_atomic(&path).unwrap();
+        let loaded = ProfileConfig::load_from_file(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
