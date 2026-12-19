@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::{ConflictReport, ProfileConfig};
+
 /// Status snapshot presented to the tray popover UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatus {
@@ -33,4 +35,35 @@ pub struct OsStatus {
     pub ram_gib: u64,
     /// Bound GPU PCIe address, if any.
     pub gpu: Option<String>,
+}
+
+/// Validated profile configuration paired with its current [`ConflictReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    /// Current OS slot profiles.
+    pub config: ProfileConfig,
+    /// Shared-partition and shared-GPU conflict report.
+    pub conflicts: ConflictReport,
+}
+
+/// Exportable JSON diagnostics report for troubleshooting and bug reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsBundle {
+    /// Agent crate version.
+    pub agent_version: String,
+    /// Protocol version expected by the agent.
+    pub protocol_version: u32,
+    /// Current runtime status (including Fast Startup check).
+    pub status: AgentStatus,
+    /// Active profile configuration.
+    pub config: ProfileConfig,
+    /// Detected resource conflicts across slots.
+    pub conflicts: ConflictReport,
+}
+
+impl DiagnosticsBundle {
+    /// Serialize the diagnostics bundle as pretty JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
 }

@@ -12,8 +12,9 @@ use std::sync::Mutex;
 
 use bareswap_agent::{
     client::{ClientError, FallbackClient, HvClient},
-    dto::{AgentStatus, OsStatus},
+    dto::{AgentStatus, ConfigSnapshot, DiagnosticsBundle, OsStatus},
     platform::{CurrentPlatform, PlatformOps},
+    store::{ConflictReport, ProfileConfig},
 };
 use tauri::{
     Manager, PhysicalPosition,
@@ -21,52 +22,119 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+/// Bytes in one gibibyte.
+const GIB: u64 = 1024 * 1024 * 1024;
+
 /// Shared application state.
 pub struct AppState {
     client: Mutex<Box<dyn HvClient + Send>>,
+    config: Mutex<ProfileConfig>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
             client: Mutex::new(Box::new(FallbackClient)),
+            config: Mutex::new(ProfileConfig::default_demo()),
         }
     }
 }
 
-/// Build an [`AgentStatus`] snapshot from any [`HvClient`] and [`PlatformOps`].
-fn build_status(client: &mut dyn HvClient, platform: &dyn PlatformOps) -> AgentStatus {
+/// Build an [`AgentStatus`] snapshot from any [`HvClient`], [`PlatformOps`],
+/// and [`ProfileConfig`].
+fn build_status(
+    client: &mut dyn HvClient,
+    platform: &dyn PlatformOps,
+    config: &ProfileConfig,
+) -> AgentStatus {
     let hv_status = client.status();
     let hv_ready = hv_status.is_ok();
     let inactive_state = if hv_ready { "sleeping in RAM" } else { "cold" };
+    let oses = config
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| OsStatus {
+            id: p.id,
+            name: p.name.clone(),
+            state: if idx == 0 {
+                "active".into()
+            } else {
+                inactive_state.into()
+            },
+            ram_gib: p.ram_quota / GIB,
+            gpu: p.gpu_pcie.clone(),
+        })
+        .collect();
     AgentStatus {
-        oses: vec![
-            OsStatus {
-                id: 1,
-                name: "Windows".into(),
-                state: "active".into(),
-                ram_gib: 16,
-                gpu: Some("01:00.0".into()),
-            },
-            OsStatus {
-                id: 2,
-                name: "Linux".into(),
-                state: inactive_state.into(),
-                ram_gib: 16,
-                gpu: None,
-            },
-        ],
+        oses,
         hv_ready,
         fast_startup_enabled: platform.fast_startup_enabled(),
     }
+}
+
+/// Validate and store a new [`ProfileConfig`], returning its [`ConflictReport`].
+fn apply_config(store: &mut ProfileConfig, next: ProfileConfig) -> Result<ConflictReport, String> {
+    let report = next.validate_all().map_err(|e| e.to_string())?;
+    *store = next;
+    Ok(report)
+}
+
+/// Build a JSON [`DiagnosticsBundle`] snapshot.
+fn build_diagnostics_json(
+    client: &mut dyn HvClient,
+    platform: &dyn PlatformOps,
+    config: &ProfileConfig,
+) -> Result<String, String> {
+    let status = build_status(client, platform, config);
+    let conflicts = config.validate_all().unwrap_or_default();
+    let bundle = DiagnosticsBundle {
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: bareswap_agent::protocol::PROTOCOL_VERSION,
+        status,
+        config: config.clone(),
+        conflicts,
+    };
+    bundle.to_json().map_err(|e| e.to_string())
 }
 
 /// Return the current status (called by the popover UI).
 #[tauri::command]
 fn get_status(state: tauri::State<AppState>) -> Result<AgentStatus, String> {
     let mut client = state.client.lock().map_err(|e| e.to_string())?;
+    let config = state.config.lock().map_err(|e| e.to_string())?;
     let platform = CurrentPlatform::default();
-    Ok(build_status(client.as_mut(), &platform))
+    Ok(build_status(client.as_mut(), &platform, &config))
+}
+
+/// Return the current profile configuration and conflict report.
+#[tauri::command]
+fn get_config(state: tauri::State<AppState>) -> Result<ConfigSnapshot, String> {
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    let conflicts = config.validate_all().map_err(|e| e.to_string())?;
+    Ok(ConfigSnapshot {
+        config: config.clone(),
+        conflicts,
+    })
+}
+
+/// Validate and save updated OS slot profiles in memory.
+#[tauri::command]
+fn save_config(
+    state: tauri::State<AppState>,
+    config: ProfileConfig,
+) -> Result<ConflictReport, String> {
+    let mut store = state.config.lock().map_err(|e| e.to_string())?;
+    apply_config(&mut store, config)
+}
+
+/// Export a JSON diagnostics report (status, Fast Startup check, profiles, conflicts).
+#[tauri::command]
+fn export_diagnostics(state: tauri::State<AppState>) -> Result<String, String> {
+    let mut client = state.client.lock().map_err(|e| e.to_string())?;
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    let platform = CurrentPlatform::default();
+    build_diagnostics_json(client.as_mut(), &platform, &config)
 }
 
 /// Request a swap to `target_os` (stub until the stage-2 driver exists).
@@ -95,7 +163,13 @@ fn position_popover(win: &tauri::WebviewWindow, click: PhysicalPosition<f64>) {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![get_status, request_swap])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            get_config,
+            save_config,
+            export_diagnostics,
+            request_swap
+        ])
         .on_window_event(|window, event| {
             // Hide the popover when it loses focus (spec §4: compact popover).
             if let (true, tauri::WindowEvent::Focused(false)) = (window.label() == "popover", event)
@@ -125,9 +199,11 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "settings" => {
-                        // TODO(stage-3): open the settings window (RAM slider,
-                        // GPU/monitor binding, disk conflict checks, log export).
-                        let _ = app;
+                        if let Some(win) = app.get_webview_window("popover") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                            let _ = win.eval("window.openTab && window.openTab('settings')");
+                        }
                     }
                     "real_sleep" => {
                         // TODO(stage-3): platform::CurrentPlatform::enter_sleep_s3.
@@ -174,19 +250,52 @@ mod tests {
     fn fallback_status_marks_inactive_os_cold() {
         let mut client = FallbackClient;
         let platform = bareswap_agent::platform::UnsupportedPlatform;
-        let status = build_status(&mut client, &platform);
+        let cfg = ProfileConfig::default_demo();
+        let status = build_status(&mut client, &platform, &cfg);
         assert!(!status.hv_ready);
         assert_eq!(status.fast_startup_enabled, None);
         assert_eq!(status.oses.len(), 2);
         assert_eq!(status.oses[0].state, "active");
         assert_eq!(status.oses[1].state, "cold");
+        assert_eq!(status.oses[0].ram_gib, 16);
+        assert_eq!(status.oses[0].gpu.as_deref(), Some("01:00.0"));
     }
 
     #[test]
     fn default_app_state_uses_fallback_client() {
         let state = AppState::default();
         let mut client = state.client.lock().expect("mutex not poisoned");
+        let cfg = state.config.lock().expect("mutex not poisoned");
         let platform = bareswap_agent::platform::UnsupportedPlatform;
-        assert!(!build_status(client.as_mut(), &platform).hv_ready);
+        assert!(!build_status(client.as_mut(), &platform, &cfg).hv_ready);
+    }
+
+    #[test]
+    fn apply_config_validates_and_reports_shared_gpu_conflict() {
+        let mut store = ProfileConfig::default_demo();
+        let mut next = store.clone();
+        next.profiles[0].ram_quota = 24 * GIB;
+        next.profiles[1].gpu_pcie = Some("01:00.0".into());
+
+        let report = apply_config(&mut store, next).expect("valid config with conflict warning");
+        assert_eq!(report.shared_gpu.as_deref(), Some("01:00.0"));
+        assert_eq!(store.profiles[0].ram_quota, 24 * GIB);
+
+        // Invalid BDF must be rejected without clobbering `store`.
+        let mut bad = store.clone();
+        bad.profiles[1].gpu_pcie = Some("not-a-bdf".into());
+        assert!(apply_config(&mut store, bad).is_err());
+        assert_eq!(store.profiles[1].gpu_pcie.as_deref(), Some("01:00.0"));
+    }
+
+    #[test]
+    fn diagnostics_bundle_contains_protocol_and_profiles() {
+        let mut client = FallbackClient;
+        let platform = bareswap_agent::platform::UnsupportedPlatform;
+        let cfg = ProfileConfig::default_demo();
+        let json = build_diagnostics_json(&mut client, &platform, &cfg).unwrap();
+        assert!(json.contains("\"protocol_version\": 1"));
+        assert!(json.contains("\"Windows\""));
+        assert!(json.contains("\"Linux\""));
     }
 }

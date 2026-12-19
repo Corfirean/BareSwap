@@ -66,6 +66,33 @@ impl core::fmt::Display for ConfigError {
 impl core::error::Error for ConfigError {}
 
 impl ProfileConfig {
+    /// Default two-slot configuration used on first launch / fallback mode.
+    #[must_use]
+    pub fn default_demo() -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        Self {
+            version: CONFIG_SCHEMA_VERSION,
+            profiles: vec![
+                OsProfile {
+                    id: 1,
+                    name: "Windows".into(),
+                    efi_path: "EFI/Microsoft/Boot/bootmgfw.efi".into(),
+                    ram_quota: 16 * GIB,
+                    gpu_pcie: Some("01:00.0".into()),
+                    partitions: Vec::new(),
+                },
+                OsProfile {
+                    id: 2,
+                    name: "Linux".into(),
+                    efi_path: "EFI/Linux/vmlinuz.efi".into(),
+                    ram_quota: 16 * GIB,
+                    gpu_pcie: None,
+                    partitions: Vec::new(),
+                },
+            ],
+        }
+    }
+
     /// Validate all profiles and return a [`ConflictReport`] covering shared
     /// partitions and exclusive GPU bindings.
     pub fn validate_all(&self) -> Result<ConflictReport, ConfigError> {

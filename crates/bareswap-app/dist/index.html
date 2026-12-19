@@ -14,7 +14,17 @@
         padding: 12px;
         user-select: none;
       }
-      h1 { font-size: 13px; margin: 0 0 10px; font-weight: 600; }
+      .header {
+        display: flex; align-items: center; justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      h1 { font-size: 13px; margin: 0; font-weight: 600; }
+      .tabs { display: flex; gap: 4px; }
+      .tab {
+        background: #1f2937; color: #9ca3af; border: 0; border-radius: 5px;
+        padding: 3px 8px; font-size: 11px; cursor: pointer;
+      }
+      .tab.active { background: #374151; color: #f9fafb; }
       .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
       .dot.green { background: #22c55e; }
       .dot.yellow { background: #eab308; }
@@ -24,26 +34,94 @@
       }
       .card .name { font-size: 13px; font-weight: 500; }
       .card .meta { font-size: 11px; color: #9ca3af; }
-      button {
+      button.primary {
         background: #4f46e5; color: white; border: 0; border-radius: 6px;
         padding: 5px 12px; font-size: 12px; cursor: pointer;
       }
-      button:hover:not(:disabled) { background: #4338ca; }
-      button:disabled { background: #374151; color: #9ca3af; cursor: not-allowed; }
-      #hint { font-size: 11px; color: #6b7280; margin-top: 4px; }
+      button.primary:hover:not(:disabled) { background: #4338ca; }
+      button.primary:disabled { background: #374151; color: #9ca3af; cursor: not-allowed; }
+      button.secondary {
+        background: #374151; color: #e5e7eb; border: 0; border-radius: 6px;
+        padding: 5px 10px; font-size: 11px; cursor: pointer;
+      }
+      button.secondary:hover { background: #4b5563; }
+      .field-group {
+        background: #1f2937; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+      }
+      .field-row {
+        display: flex; align-items: center; justify-content: space-between;
+        font-size: 11px; margin-top: 4px; gap: 8px;
+      }
+      .field-row input[type="range"] { flex: 1; accent-color: #4f46e5; }
+      .field-row input[type="text"] {
+        width: 96px; background: #111827; color: #e5e7eb;
+        border: 1px solid #374151; border-radius: 4px; padding: 2px 6px; font-size: 11px;
+      }
+      .actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
+      #hint { font-size: 11px; color: #9ca3af; margin-top: 6px; min-height: 14px; }
       #warn {
         display: none; font-size: 11px; color: #fde68a; background: #78350f;
         border-radius: 6px; padding: 6px 8px; margin-bottom: 8px;
       }
+      .panel { display: none; }
+      .panel.active { display: block; }
     </style>
   </head>
   <body>
-    <h1><span id="hv-dot" class="dot yellow"></span>BareSwap</h1>
+    <div class="header">
+      <h1><span id="hv-dot" class="dot yellow"></span>BareSwap</h1>
+      <div class="tabs">
+        <button id="tab-swap" class="tab active" onclick="openTab('swap')">Swap</button>
+        <button id="tab-settings" class="tab" onclick="openTab('settings')">Settings</button>
+      </div>
+    </div>
     <div id="warn"></div>
-    <div id="cards"></div>
+
+    <div id="panel-swap" class="panel active">
+      <div id="cards"></div>
+    </div>
+
+    <div id="panel-settings" class="panel">
+      <div id="settings-form"></div>
+      <div class="actions">
+        <button class="secondary" onclick="copyDiagnostics()">Copy Diagnostics</button>
+        <button class="primary" onclick="saveSettings()">Save</button>
+      </div>
+    </div>
+
     <div id="hint">Loading…</div>
     <script>
       const invoke = window.__TAURI__?.core?.invoke;
+      const GIB = 1024 * 1024 * 1024;
+      let cachedConfig = null;
+
+      window.openTab = function (name) {
+        for (const t of ['swap', 'settings']) {
+          document.getElementById('tab-' + t).classList.toggle('active', t === name);
+          document.getElementById('panel-' + t).classList.toggle('active', t === name);
+        }
+        if (name === 'settings') loadSettings();
+      };
+
+      function showWarnings(fastStartup, conflicts) {
+        const msgs = [];
+        if (fastStartup === true) {
+          msgs.push('Windows Fast Startup is enabled (shared partition corruption risk).');
+        }
+        if (conflicts && conflicts.shared_gpu) {
+          msgs.push('GPU ' + conflicts.shared_gpu + ' is assigned to both OS slots.');
+        }
+        if (conflicts && conflicts.shared_partitions && conflicts.shared_partitions.length > 0) {
+          msgs.push('Shared partition conflict: ' + conflicts.shared_partitions.join(', '));
+        }
+        const warn = document.getElementById('warn');
+        if (msgs.length > 0) {
+          warn.textContent = 'Warning: ' + msgs.join(' ');
+          warn.style.display = 'block';
+        } else {
+          warn.style.display = 'none';
+        }
+      }
 
       async function refresh() {
         if (!invoke) {
@@ -52,7 +130,11 @@
           return;
         }
         try {
-          const status = await invoke('get_status');
+          const [status, snap] = await Promise.all([
+            invoke('get_status'),
+            invoke('get_config'),
+          ]);
+          cachedConfig = snap.config;
           document.getElementById('hv-dot').className =
             'dot ' + (status.hv_ready ? 'green' : 'yellow');
           const cards = document.getElementById('cards');
@@ -68,6 +150,7 @@
               os.state + ' · ' + os.ram_gib + ' GiB' +
               (os.gpu ? ' · GPU ' + os.gpu : '');
             const btn = document.createElement('button');
+            btn.className = 'primary';
             btn.textContent = 'Swap';
             btn.disabled = !status.hv_ready || os.state === 'active';
             btn.onclick = async () => {
@@ -85,17 +168,75 @@
             card.appendChild(btn);
             cards.appendChild(card);
           }
-          const warn = document.getElementById('warn');
-          if (status.fast_startup_enabled === true) {
-            warn.textContent =
-              'Warning: Windows Fast Startup is enabled (shared partition corruption risk).';
-            warn.style.display = 'block';
-          } else {
-            warn.style.display = 'none';
-          }
+          showWarnings(status.fast_startup_enabled, snap.conflicts);
           document.getElementById('hint').textContent = status.hv_ready
             ? ''
             : 'Fallback mode: hypervisor not installed';
+        } catch (e) {
+          document.getElementById('hint').textContent = String(e);
+        }
+      }
+
+      async function loadSettings() {
+        if (!invoke) return;
+        const snap = await invoke('get_config');
+        cachedConfig = snap.config;
+        const form = document.getElementById('settings-form');
+        form.innerHTML = '';
+        snap.config.profiles.forEach((p, idx) => {
+          const gib = Math.max(4, Math.round(p.ram_quota / GIB));
+          const group = document.createElement('div');
+          group.className = 'field-group';
+          group.innerHTML =
+            '<div class="name" style="font-size:12px;font-weight:600"></div>' +
+            '<div class="field-row"><span>RAM</span>' +
+            '<input type="range" min="4" max="64" step="2" id="ram-' + idx + '" value="' + gib + '" />' +
+            '<span id="ram-val-' + idx + '">' + gib + ' GiB</span></div>' +
+            '<div class="field-row"><span>GPU BDF</span>' +
+            '<input type="text" placeholder="01:00.0" id="gpu-' + idx + '" /></div>';
+          group.querySelector('.name').textContent = 'Slot ' + p.id + ': ' + p.name;
+          const range = group.querySelector('#ram-' + idx);
+          const label = group.querySelector('#ram-val-' + idx);
+          range.oninput = () => { label.textContent = range.value + ' GiB'; };
+          group.querySelector('#gpu-' + idx).value = p.gpu_pcie || '';
+          form.appendChild(group);
+        });
+      }
+
+      async function saveSettings() {
+        if (!invoke || !cachedConfig) return;
+        const next = structuredClone(cachedConfig);
+        next.profiles.forEach((p, idx) => {
+          const gib = Number(document.getElementById('ram-' + idx).value);
+          const gpuRaw = document.getElementById('gpu-' + idx).value.trim();
+          p.ram_quota = gib * GIB;
+          p.gpu_pcie = gpuRaw.length > 0 ? gpuRaw : null;
+        });
+        try {
+          const conflicts = await invoke('save_config', { config: next });
+          cachedConfig = next;
+          document.getElementById('hint').textContent =
+            conflicts.shared_gpu || conflicts.shared_partitions.length
+              ? 'Saved with conflict warnings.'
+              : 'Settings saved.';
+          await refresh();
+        } catch (e) {
+          document.getElementById('hint').textContent = String(e);
+        }
+      }
+
+      async function copyDiagnostics() {
+        if (!invoke) return;
+        try {
+          const json = await invoke('export_diagnostics');
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(json);
+            document.getElementById('hint').textContent =
+              'Diagnostics JSON copied (' + json.length + ' bytes).';
+          } else {
+            document.getElementById('hint').textContent =
+              'Diagnostics ready (' + json.length + ' bytes).';
+          }
         } catch (e) {
           document.getElementById('hint').textContent = String(e);
         }
