@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Stage-1 QEMU prototype: build bareswap-uefi, pack it into a FAT12 ESP
+# Stage-1 QEMU prototype: build bareswap-uefi, pack it into a FAT16 MBR ESP
 # image and boot it under OVMF with serial output on stdio.
 #
 # Prerequisites (see docs/prototype-stage1.md):
-#   - qemu-system-x86_64 on PATH
+#   - qemu-system-x86_64 installed (winget install SoftwareFreedomConservancy.QEMU)
 #   - OVMF_CODE.fd and OVMF_VARS.fd in proto\stage1\ovmf\
 #
 # Usage:
-#   .\proto\stage1\run-qemu.ps1          # build (incremental) + boot
-#   .\proto\stage1\run-qemu.ps1 -Rebuild # force-rebuild the ESP tool
+#   .\proto\stage1\run-qemu.ps1            # build (incremental) + boot (serial console)
+#   .\proto\stage1\run-qemu.ps1 -Cpu EPYC  # boot with AMD EPYC CPU (tests SVM CPUID decode)
+#   .\proto\stage1\run-qemu.ps1 -Gui       # open QEMU graphical window too
+#   .\proto\stage1\run-qemu.ps1 -Rebuild   # force-rebuild the ESP tool
 
 [CmdletBinding()]
 param(
     [string]$OvmfCode = (Join-Path $PSScriptRoot 'ovmf\OVMF_CODE.fd'),
     [string]$OvmfVars = (Join-Path $PSScriptRoot 'ovmf\OVMF_VARS.fd'),
+    [string]$Cpu = '',
+    [switch]$Gui,
     [switch]$Rebuild
 )
 
@@ -34,10 +38,14 @@ $EfiPath = Join-Path $RepoRoot 'target\x86_64-unknown-uefi\release\bareswap-uefi
 if (-not (Test-Path $EfiPath)) { throw "built EFI not found at $EfiPath" }
 
 # 2) Build the ESP image tool (standalone rustc, host target).
+$MkespSrc = Join-Path $PSScriptRoot 'mkesp.rs'
 $MkespExe = Join-Path $WorkDir 'mkesp.exe'
-if ($Rebuild -or -not (Test-Path $MkespExe)) {
+$NeedsMkespBuild = $Rebuild -or -not (Test-Path $MkespExe) -or (
+    (Get-Item $MkespSrc).LastWriteTimeUtc -gt (Get-Item $MkespExe).LastWriteTimeUtc
+)
+if ($NeedsMkespBuild) {
     Write-Host '==> building mkesp (ESP image tool)'
-    rustc -O -o $MkespExe (Join-Path $PSScriptRoot 'mkesp.rs')
+    rustc -O -o $MkespExe $MkespSrc
     if ($LASTEXITCODE -ne 0) { throw 'rustc mkesp.rs failed' }
 }
 
@@ -48,11 +56,19 @@ Write-Host '==> packing ESP image'
 if ($LASTEXITCODE -ne 0) { throw 'mkesp failed' }
 
 # 4) Check QEMU + OVMF availability.
-$Qemu = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
-if (-not $Qemu) {
+$QemuCmd = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
+$QemuExe = if ($QemuCmd) {
+    $QemuCmd.Source
+} else {
+    @(
+        'C:\Program Files\qemu\qemu-system-x86_64.exe',
+        (Join-Path $env:LOCALAPPDATA 'Programs\qemu\qemu-system-x86_64.exe')
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $QemuExe) {
     throw @'
-qemu-system-x86_64 not found on PATH.
-Install QEMU (e.g. `winget install qemu.qemu`) and retry.
+qemu-system-x86_64 not found on PATH or standard install locations.
+Install QEMU (`winget install SoftwareFreedomConservancy.QEMU`) and retry.
 '@
 }
 if (-not (Test-Path $OvmfCode)) {
@@ -67,10 +83,24 @@ if (-not (Test-Path $OvmfVars)) {
 $Nvram = Join-Path $WorkDir 'OVMF_VARS.fd'
 Copy-Item $OvmfVars $Nvram -Force
 
+$QemuArgs = @(
+    '-machine', 'q35',
+    '-m', '256M'
+)
+if ($Cpu) {
+    $QemuArgs += @('-cpu', $Cpu)
+}
+$QemuArgs += @(
+    '-drive', "if=pflash,format=raw,readonly=on,file=$OvmfCode",
+    '-drive', "if=pflash,format=raw,file=$Nvram",
+    '-drive', "format=raw,file=$EspImg",
+    '-net', 'none'
+)
+if ($Gui) {
+    $QemuArgs += @('-serial', 'mon:stdio')
+} else {
+    $QemuArgs += @('-nographic')
+}
+
 Write-Host '==> booting QEMU (Ctrl-A then X to quit; serial output on this console)'
-& qemu-system-x86_64 `
-    -drive "if=pflash,format=raw,readonly=on,file=$OvmfCode" `
-    -drive "if=pflash,format=raw,file=$Nvram" `
-    -drive "format=raw,file=$EspImg" `
-    -serial mon:stdio `
-    -net none
+& $QemuExe @QemuArgs
