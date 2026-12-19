@@ -69,25 +69,28 @@ Goal: real OSes, real UI, safe install/uninstall.
       conflict warnings (shared partitions, shared GPU), JSON diagnostics
       export, and Tauri 2 tray popover (`Swap` + `Settings` tabs).
 - [x] Linux kernel mailbox driver (`/dev/bareswap`: `drivers/linux/bareswap_drv.c`,
-      `bareswap_uapi.h`, `test_uapi.c`) + real `MailboxClient<T>` in `bareswap-agent`.
+      `bareswap_uapi.h`, `test_uapi.c`), Windows WDM mailbox driver
+      (`\\.\BareSwap`: `drivers/windows/bareswap_drv.c`, `bareswap_vmmcall.asm`),
+      `WindowsDeviceTransport`, and `auto_client()` in `bareswap-agent`/`bareswap-app`.
 - [ ] Live NVRAM `BootOrder` write execution (requires elevated installer
-      on target machine) and Windows KMDF mailbox driver (`\\.\BareSwap`).
+      on target machine).
 
 Exit criterion: on a QEMU machine with two real OS installs, a user can
 install BareSwap from the tray app and swap between the OSes.
 
-## Stage 4 — Real hardware
+## Stage 4 — Real hardware (in progress)
 
 Goal: the AMD B650 target machine.
 
-- [ ] Real ACPI table parsing (RSDP → XSDT → FADT → PM1a registers).
-- [ ] PCIe ECAM filtering: exclusive GPU assignment (RX 6900 XT +
-      iGPU), hide the inactive GPU from the guest.
-- [ ] UART logging pipeline from hypervisor to agent.
-- [ ] Linux agent (systemd service, `/dev/bareswap` mailbox).
-- [ ] Watchdog tuning + recovery drills on real hardware.
-- [ ] Data-corruption audit: shared partitions, Fast Startup, hibernation
-      files.
+- [x] Real ACPI table parsing (`RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG`) +
+      hardware PM Timer clock (`bareswap-hv::acpi`).
+- [x] PCIe ECAM filtering (`bareswap-hv::pcie`): hide inactive GPU BDF
+      returning `0xFFFF_FFFF`, verified live in QEMU.
+- [x] `no_std` hypervisor `RingLog` buffer + SMP `PerCpuPages` /
+      `detect_logical_cpus` topology support (`bareswap-hv::svm`) +
+      non-destructive USB bring-up guide (`docs/hardware-bringup.md`).
+- [ ] Multi-core AP bring-up via `EFI_MP_SERVICES_PROTOCOL` and live
+      bare-metal USB test on AMD B650 / Ryzen 7 7700X.
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

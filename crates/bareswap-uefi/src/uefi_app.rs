@@ -232,13 +232,15 @@ fn main() -> Status {
     log_line("=== BareSwap UEFI stage-1 prototype ===");
     log_line(&alloc::format!("hv version: {}", bareswap_hv::HV_VERSION));
 
-    // 2) SVM + NPT capability probe (CPUID only; safe on any x86_64 CPU).
+    // 2) SVM + NPT + SMP capability probe (CPUID only; safe on any x86_64 CPU).
     let svm_caps = svm::svm_supported();
+    let logical_cpus = svm::detect_logical_cpus();
     log_line(&alloc::format!(
-        "cpu svm={} npt={} nrips={}",
+        "cpu svm={} npt={} nrips={} logical_cpus={}",
         svm_caps.svm,
         svm_caps.npt,
-        svm_caps.nrips
+        svm_caps.nrips,
+        logical_cpus
     ));
     log_line("");
 

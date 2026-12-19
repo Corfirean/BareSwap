@@ -122,6 +122,88 @@ pub mod svm_cpuid_edx {
     pub const NRIPS: u32 = 1 << 3;
 }
 
+/// Maximum logical CPUs tracked in static `no_std` SMP tables (Stage 4).
+pub const MAX_SMP_CPUS: usize = 32;
+/// Number of 4 KiB SVM backing pages required per logical CPU
+/// (`HSAVE`, `host_vmcb`, `slot1_vmcb`, `slot2_vmcb`).
+pub const PAGES_PER_CPU: usize = 4;
+
+/// Per-CPU physical addresses of SVM backing pages for SMP bring-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerCpuPages {
+    /// Zero-based logical CPU index (`0` = BSP).
+    pub cpu_index: u32,
+    /// 4 KiB `MSR_VM_HSAVE_PA` page for this CPU.
+    pub hsave_pa: u64,
+    /// 4 KiB host `VMSAVE`/`VMLOAD` VMCB for this CPU.
+    pub host_vmcb_pa: u64,
+    /// 4 KiB Slot 1 guest VMCB for this CPU.
+    pub vmcb1_pa: u64,
+    /// 4 KiB Slot 2 guest VMCB for this CPU.
+    pub vmcb2_pa: u64,
+}
+
+/// Partition a contiguous `num_cpus * PAGES_PER_CPU * 4096` backing buffer
+/// starting at `base_pa` into per-CPU SVM page descriptors.
+#[must_use]
+pub fn partition_per_cpu_pages(
+    base_pa: u64,
+    num_cpus: usize,
+    out: &mut [PerCpuPages],
+) -> Option<usize> {
+    if num_cpus == 0 || num_cpus > out.len() || base_pa == 0 || !base_pa.is_multiple_of(4096) {
+        return None;
+    }
+    let stride = (PAGES_PER_CPU as u64) * 4096;
+    for (i, slot) in out.iter_mut().enumerate().take(num_cpus) {
+        let cpu_base = base_pa.checked_add((i as u64).checked_mul(stride)?)?;
+        *slot = PerCpuPages {
+            cpu_index: i as u32,
+            hsave_pa: cpu_base,
+            host_vmcb_pa: cpu_base + 4096,
+            vmcb1_pa: cpu_base + 2 * 4096,
+            vmcb2_pa: cpu_base + 3 * 4096,
+        };
+    }
+    Some(num_cpus)
+}
+
+/// Decode the logical CPU count from AMD `CPUID 0x0000_0001:EBX[23:16]` and
+/// `CPUID 0x8000_0008:ECX[7:0] + 1` (AMD APM Vol. 3).
+#[must_use]
+pub const fn decode_amd_logical_cpus(leaf1_ebx: u32, leaf8000_0008_ecx: u32) -> u32 {
+    let ext_nc = (leaf8000_0008_ecx & 0xFF) + 1;
+    let legacy = (leaf1_ebx >> 16) & 0xFF;
+    if ext_nc > 1 {
+        ext_nc
+    } else if legacy > 0 {
+        legacy
+    } else {
+        1
+    }
+}
+
+/// Query the host logical CPU count via CPUID.
+#[cfg(target_arch = "x86_64")]
+#[must_use]
+pub fn detect_logical_cpus() -> u32 {
+    let (_, ebx1, _, _) = cpuid(0x0000_0001);
+    let (max_ext, _, _, _) = cpuid(CPUID_LEAF_AMDAWARE);
+    let ecx8 = if max_ext >= 0x8000_0008 {
+        cpuid(0x8000_0008).2
+    } else {
+        0
+    };
+    decode_amd_logical_cpus(ebx1, ecx8)
+}
+
+/// Logical CPU count fallback for non-x86_64 hosts.
+#[cfg(not(target_arch = "x86_64"))]
+#[must_use]
+pub const fn detect_logical_cpus() -> u32 {
+    1
+}
+
 /// Decoded SVM features (pure function of CPUID leaves 0x80000001 and 0x8000000A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SvmFeatures {
@@ -1636,5 +1718,21 @@ mod tests {
 
         vmcb.clear_event_injection();
         assert_eq!(vmcb.read_u64(vmcb_ctrl::EVENTINJ), 0);
+    }
+
+    #[test]
+    fn smp_partition_and_cpu_count_decode() {
+        assert_eq!(decode_amd_logical_cpus(16 << 16, 15), 16);
+        assert_eq!(decode_amd_logical_cpus(4 << 16, 0), 4);
+        assert_eq!(decode_amd_logical_cpus(0, 0), 1);
+
+        let mut cpus = [PerCpuPages::default(); 4];
+        assert_eq!(partition_per_cpu_pages(0x1000_0000, 4, &mut cpus), Some(4));
+        assert_eq!(cpus[0].hsave_pa, 0x1000_0000);
+        assert_eq!(cpus[0].vmcb2_pa, 0x1000_3000);
+        assert_eq!(cpus[1].hsave_pa, 0x1000_4000);
+        assert_eq!(cpus[3].vmcb2_pa, 0x1000_F000);
+        assert_eq!(partition_per_cpu_pages(0x1000_0123, 2, &mut cpus), None);
+        assert_eq!(partition_per_cpu_pages(0x1000_0000, 0, &mut cpus), None);
     }
 }

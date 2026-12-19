@@ -69,6 +69,7 @@ $MemArg = if ($Linux) { "512M" } else { "256M" }
 Write-Host "[3/4] Booting QEMU/OVMF (ram=$MemArg, timeout ${TimeoutSeconds}s)..."
 $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
     "-machine", "q35",
+    "-smp", "4",
     "-m", $MemArg,
     "-cpu", "EPYC",
     "-nographic",
@@ -113,7 +114,7 @@ $required = if ($Linux) {
 } else {
     @(
         "\[COM1\] 16550 UART initialized",
-        "cpu svm=true npt=true",
+        "cpu svm=true npt=true nrips=(true|false) logical_cpus=4",
         "BootOrder \(\d+ entries\):",
         "\[ESP\] found EFI\\BOOT\\BOOTX64\.EFI",
         "\[HV\] ACPI: RSDP=0x[0-9a-f]+ PM1a=0x604 PM_TMR=0x608 \(24-bit\) S3_SLP_TYP=1 MCFG=0xe0000000",
