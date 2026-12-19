@@ -50,11 +50,12 @@ Goal: run one guest under SVM and prove the freeze/resume primitive.
       8 KiB `MSRPM` (`EFER.SVME` hiding + `VM_CR`/`HSAVE` protection),
       per-slot `FXSAVE64`/`FXRSTOR64` FPU/SSE state, `EVENTINJ`, `RingLog`,
       and Linux 64-bit `bzImage`/`boot_params` builder (`linux_boot.rs`).
-- [ ] Boot two real Linux `bzImage` VMs back and forth in QEMU without
-      rebooting QEMU (requires bundling test Linux kernel + initramfs).
+- [x] Boot and switch two real 64-bit Alpine Linux 6.12 `bzImage` kernels
+      in isolated 128 MiB NPT slots under BareSwap AMD-V in QEMU without
+      rebooting QEMU (`test-qemu.ps1 -Linux`, 7/7 live assertions green).
 
 Exit criterion: in QEMU, switch between two Linux VMs back and forth
-without rebooting QEMU; rollback works when the target crashes.
+without rebooting QEMU; rollback works when the target crashes. (**Stage 2 complete!**)
 
 ## Stage 3 — Agent + tray (in progress)
 
@@ -67,9 +68,10 @@ Goal: real OSes, real UI, safe install/uninstall.
 - [x] Read-only Windows Fast Startup (`HiberbootEnabled`) detection,
       conflict warnings (shared partitions, shared GPU), JSON diagnostics
       export, and Tauri 2 tray popover (`Swap` + `Settings` tabs).
+- [x] Linux kernel mailbox driver (`/dev/bareswap`: `drivers/linux/bareswap_drv.c`,
+      `bareswap_uapi.h`, `test_uapi.c`) + real `MailboxClient<T>` in `bareswap-agent`.
 - [ ] Live NVRAM `BootOrder` write execution (requires elevated installer
-      on target machine) and kernel mailbox driver (`/dev/bareswap` +
-      Windows KMDF driver).
+      on target machine) and Windows KMDF mailbox driver (`\\.\BareSwap`).
 
 Exit criterion: on a QEMU machine with two real OS installs, a user can
 install BareSwap from the tray app and swap between the OSes.
