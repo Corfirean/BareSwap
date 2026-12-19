@@ -26,18 +26,21 @@ banner to the serial console and dumps the firmware boot order.
 Goal: run one guest under SVM and prove the freeze/resume primitive.
 
 - [x] EFI memory map normalization + `ExitBootServices` + 2-slot RAM
-      carving verified in QEMU/OVMF (`107` EFI descriptors -> `9` usable
+      carving verified in QEMU/OVMF (`108` EFI descriptors -> `9` usable
       regions, two 64 MiB slots carved, shortfall `0 MiB`).
 - [x] AMD SVM enable (`EFER.SVME` + `MSR_VM_HSAVE_PA`), 4 KiB VMCB
       builder, and register-preserving `VMRUN` trampoline verified with
       a 64-bit micro-guest (`VMMCALL` `0x81` + `HLT` `0x78`) in QEMU.
-- [ ] VMCB setup + `VMRUN` for a single Linux guest in QEMU.
-- [ ] NPT construction from the E820 map; guest isolated to its slot.
-- [ ] PM1a intercept: QEMU ACPI exposure, `SLP_EN` trap →
-      "fake S3" freeze of the guest.
-- [ ] Second slot: RAM-resident freeze + resume (the actual swap).
-- [ ] Watchdog wired to real heartbeats; rollback tested by crashing
-      the guest after swap.
+- [x] 4-level AMD NPT construction (4 KiB + 2 MiB huge pages, `USER` on
+      all levels) isolating each 64 MiB slot; verified live with
+      `VMEXIT_NPF (0x400)` blocking Slot 2 from Slot 1 RAM.
+- [x] `IOPM` interception of QEMU Q35 `PM1a_CNT_BLK (0x0604)` + fake-S3
+      two-slot freeze/resume swap (`Slot 1 -> Slot 2 -> Slot 1`) with
+      RAM sentinel preservation verified in QEMU.
+- [x] Watchdog wired to `HEARTBEAT` hypercalls and verified rollback
+      drill when Slot 2 hangs without heartbeats.
+- [ ] VMCB setup + `VMRUN` for real Linux guests in QEMU (replacing the
+      minimal 64-bit demo payloads).
 
 Exit criterion: in QEMU, switch between two Linux VMs back and forth
 without rebooting QEMU; rollback works when the target crashes.

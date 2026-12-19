@@ -71,12 +71,14 @@ machines from hardware access:
   heartbeats extend the deadline; expiry yields a rollback event.
 - `com`: 16550 UART driver (stage-1 observability and stage-2
   post-`ExitBootServices` console via QEMU serial).
-- `svm`: CPUID feature decode, 4 KiB `Vmcb` layout builder, `GuestRegs`,
-  `HostState`, `enable_svm`, and the register-preserving
-  `vmrun_with_regs` assembly trampoline behind the `amdsvm` feature
-  (verified with a micro-guest `VMMCALL`/`HLT` round-trip in QEMU).
-- `npt`: nested page-table constants and the map/unmap skeleton
-  (stage 2).
+- `svm`: CPUID feature decode, 4 KiB `Vmcb` layout builder, 12 KiB
+  `Iopm` bitmap, `IoioExitInfo` decoder, `GuestRegs`, `HostState`,
+  `enable_svm`, and the register-preserving `vmrun_with_regs` assembly
+  trampoline behind the `amdsvm` feature (verified end-to-end in QEMU).
+- `npt`: pure 4-level AMD NPT builder/walker over `NptPool` supporting
+  4 KiB and 2 MiB huge pages, `build_guest_identity_pt`, and software
+  translation checking `VALID` + `USER` at every level (verified live
+  with `VMEXIT_NPF` isolation in QEMU).
 - `acpi`: PM1 control block bit layout + the pure `decide_pm_action`
   intercept decision (stage 4 wires real ACPI table parsing).
 

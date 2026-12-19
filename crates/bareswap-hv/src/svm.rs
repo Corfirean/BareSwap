@@ -155,8 +155,12 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_MISC1: usize = 0x000C;
     /// Intercept vector 4 (`u32`, miscellaneous instructions 2).
     pub const INTERCEPT_MISC2: usize = 0x0010;
+    /// Physical address of the 12 KiB I/O Permission Map (`u64`).
+    pub const IOPM_BASE_PA: usize = 0x0040;
     /// Guest ASID (`u32`, must be non-zero).
     pub const GUEST_ASID: usize = 0x0058;
+    /// TLB control (`u32`).
+    pub const TLB_CONTROL: usize = 0x005C;
     /// 64-bit exit reason code.
     pub const EXITCODE: usize = 0x0070;
     /// 64-bit exit information 1.
@@ -165,15 +169,26 @@ pub mod vmcb_ctrl {
     pub const EXITINFO2: usize = 0x0080;
     /// Nested paging enable (`u64`, bit 0).
     pub const NP_ENABLE: usize = 0x0090;
+    /// Nested page table CR3 (`u64`, physical address of guest's NPT PML4).
+    pub const N_CR3: usize = 0x00B0;
     /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
     pub const NRIP: usize = 0x00C8;
 
     /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
     pub const INTERCEPT_HLT: u32 = 1 << 24;
+    /// `INTERCEPT_MISC1` bit 27: intercept port I/O via `IOPM`.
+    pub const INTERCEPT_IOIO: u32 = 1 << 27;
     /// `INTERCEPT_MISC2` bit 0: intercept `vmrun` (required by AMD SVM).
     pub const INTERCEPT_VMRUN: u32 = 1 << 0;
     /// `INTERCEPT_MISC2` bit 1: intercept `vmmcall`.
     pub const INTERCEPT_VMMCALL: u32 = 1 << 1;
+
+    /// `NP_ENABLE` bit 0: enable AMD Nested Paging (NPT).
+    pub const NP_ENABLE_BIT: u64 = 1 << 0;
+    /// `TLB_CONTROL`: flush entire TLB on next `VMRUN`.
+    pub const TLB_FLUSH_ALL: u32 = 1;
+    /// `TLB_CONTROL`: flush this guest's ASID on next `VMRUN`.
+    pub const TLB_FLUSH_ASID: u32 = 3;
 }
 
 /// VMCB state-save area offsets relative to [`VMCB_STATE_SAVE_OFFSET`].
@@ -342,6 +357,135 @@ impl Vmcb {
     pub fn set_rax(&mut self, rax: u64) {
         self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RAX) as usize, rax);
     }
+
+    /// Set the guest ASID (must be non-zero).
+    pub fn set_guest_asid(&mut self, asid: u32) {
+        self.write_u32(vmcb_ctrl::GUEST_ASID, asid);
+    }
+
+    /// Set `TLB_CONTROL` for the next `VMRUN`.
+    pub fn set_tlb_control(&mut self, ctrl: u32) {
+        self.write_u32(vmcb_ctrl::TLB_CONTROL, ctrl);
+    }
+
+    /// Enable Nested Paging (NPT) pointing at the PML4 physical address `n_cr3`.
+    pub fn enable_npt(&mut self, n_cr3: u64) {
+        self.write_u64(vmcb_ctrl::NP_ENABLE, vmcb_ctrl::NP_ENABLE_BIT);
+        self.write_u64(vmcb_ctrl::N_CR3, n_cr3);
+    }
+
+    /// Enable port I/O interception using the 12 KiB [`Iopm`] at `iopm_pa`.
+    pub fn enable_iopm(&mut self, iopm_pa: u64) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(
+            &self.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4],
+        );
+        let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_IOIO;
+        self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
+        self.write_u64(vmcb_ctrl::IOPM_BASE_PA, iopm_pa);
+    }
+
+    /// Write guest `CR3`.
+    pub fn set_cr3(&mut self, cr3: u64) {
+        self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::CR3) as usize, cr3);
+    }
+
+    /// Write guest `RSP`.
+    pub fn set_rsp(&mut self, rsp: u64) {
+        self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RSP) as usize, rsp);
+    }
+}
+
+/// 12 KiB (3 contiguous 4 KiB pages) AMD SVM I/O Permission Map (`IOPM`).
+///
+/// One bit per I/O port (`0x0000..=0xFFFF`). Setting a bit intercepts guest
+/// accesses to that port with `VMEXIT_IOIO (0x7B)`.
+#[repr(C, align(4096))]
+pub struct Iopm {
+    /// Raw IOPM bitmap bytes (12 KiB covers all 65,536 I/O ports plus tail).
+    pub bytes: [u8; 12_288],
+}
+
+const _: () = assert!(core::mem::size_of::<Iopm>() == 12_288);
+const _: () = assert!(core::mem::align_of::<Iopm>() == 4096);
+
+impl Iopm {
+    /// Create a zeroed IOPM (no ports intercepted).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0; 12_288] }
+    }
+
+    /// Clear all port intercept bits.
+    pub fn zero(&mut self) {
+        self.bytes.fill(0);
+    }
+
+    /// Intercept accesses to `port`.
+    pub fn set_port(&mut self, port: u16) {
+        let idx = (port as usize) / 8;
+        let bit = (port as usize) % 8;
+        self.bytes[idx] |= 1 << bit;
+    }
+
+    /// Allow direct guest accesses to `port`.
+    pub fn clear_port(&mut self, port: u16) {
+        let idx = (port as usize) / 8;
+        let bit = (port as usize) % 8;
+        self.bytes[idx] &= !(1 << bit);
+    }
+
+    /// `true` if accesses to `port` are intercepted.
+    #[must_use]
+    pub const fn is_intercepted(&self, port: u16) -> bool {
+        let idx = (port as usize) / 8;
+        let bit = (port as usize) % 8;
+        self.bytes[idx] & (1 << bit) != 0
+    }
+}
+
+/// Decoded `VMEXIT_IOIO` (`0x7B`) metadata from `EXITINFO1` / `EXITINFO2`
+/// (AMD APM Vol. 2 §15.10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoioExitInfo {
+    /// I/O port number accessed by the guest.
+    pub port: u16,
+    /// `true` for `IN`/`INS`, `false` for `OUT`/`OUTS`.
+    pub is_read: bool,
+    /// `true` for string I/O (`INS`/`OUTS`).
+    pub is_string: bool,
+    /// `true` when `REP` prefix was present.
+    pub is_rep: bool,
+    /// Operand width in bytes (`1`, `2`, or `4`).
+    pub access_bytes: u8,
+    /// Next sequential RIP stored in `EXITINFO2`.
+    pub next_rip: u64,
+}
+
+impl IoioExitInfo {
+    /// Decode `EXITINFO1` and `EXITINFO2` for a `VMEXIT_IOIO` exit.
+    #[must_use]
+    pub const fn decode(exitinfo1: u64, exitinfo2: u64) -> Self {
+        let is_read = exitinfo1 & (1 << 0) != 0;
+        let is_string = exitinfo1 & (1 << 2) != 0;
+        let is_rep = exitinfo1 & (1 << 3) != 0;
+        let access_bytes = if exitinfo1 & (1 << 6) != 0 {
+            4
+        } else if exitinfo1 & (1 << 5) != 0 {
+            2
+        } else {
+            1
+        };
+        let port = ((exitinfo1 >> 16) & 0xFFFF) as u16;
+        Self {
+            port,
+            is_read,
+            is_string,
+            is_rep,
+            access_bytes,
+            next_rip: exitinfo2,
+        }
+    }
 }
 
 /// Guest general-purpose registers saved/restored around `vmrun` by
@@ -454,6 +598,66 @@ pub const MICRO_GUEST_CODE: [u8; 14] = [
 
 /// Expected `RBX` value delivered by [`MICRO_GUEST_CODE`] on `VMMCALL`.
 pub const MICRO_GUEST_RBX_MAGIC: u64 = 0x1337_C0DE;
+
+/// Standard `PM1a_CNT_BLK` I/O port on QEMU Q35 (ICH9 LPC).
+pub const QEMU_Q35_PM1A_CNT_PORT: u16 = 0x0604;
+
+/// Default DSDT `\_S3` `SLP_TYP` value on QEMU Q35.
+pub const QEMU_S3_SLP_TYP: u8 = 1;
+
+/// Sentinel value written by [`SLOT1_GUEST_CODE`] into its private RAM page
+/// to prove RAM preservation across a fake-S3 swap round-trip.
+pub const SLOT1_SENTINEL: u32 = 0x1111_2222;
+
+/// Stage-2.4/2.5 Slot 1 guest payload (64 bytes):
+///
+/// Expects `RDX = QEMU_Q35_PM1A_CNT_PORT` and `R8 = slot1_scratch_page`.
+/// 1. Writes [`SLOT1_SENTINEL`] to `[r8]`.
+/// 2. Requests swap to Slot 2 (`HYPERCALL_REQUEST_SWAP`) and writes
+///    `SLP_EN | SLP_TYP(S3)` (`0x2400`) to `PM1a_CNT_BLK`.
+/// 3. On resume from Slot 2, reloads `ECX = [r8]` and sends `HYPERCALL_HEARTBEAT`.
+/// 4. Requests a second swap to Slot 2 (which hangs in the watchdog drill).
+/// 5. On watchdog rollback, executes `HLT`.
+pub const SLOT1_GUEST_CODE: [u8; 64] = [
+    0x41, 0xC7, 0x00, 0x22, 0x22, 0x11, 0x11, // mov dword ptr [r8], 0x11112222
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2 (REQUEST_SWAP)
+    0xBB, 0x02, 0x00, 0x00, 0x00, // mov ebx, 2 (target = slot 2)
+    0x0F, 0x01, 0xD9, // vmmcall
+    0xB8, 0x00, 0x24, 0x00, 0x00, // mov eax, 0x2400 (S3 | SLP_EN)
+    0x66, 0xEF, // out dx, ax
+    0x41, 0x8B, 0x08, // mov ecx, dword ptr [r8]
+    0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (HEARTBEAT)
+    0xBB, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1 (seq = 1)
+    0x0F, 0x01, 0xD9, // vmmcall
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2 (REQUEST_SWAP)
+    0xBB, 0x02, 0x00, 0x00, 0x00, // mov ebx, 2 (target = slot 2)
+    0x0F, 0x01, 0xD9, // vmmcall
+    0xB8, 0x00, 0x24, 0x00, 0x00, // mov eax, 0x2400 (S3 | SLP_EN)
+    0x66, 0xEF, // out dx, ax
+    0xF4, // hlt (after watchdog rollback)
+];
+
+/// Stage-2.3/2.4/2.5 Slot 2 guest payload (39 bytes):
+///
+/// Expects `RDX = QEMU_Q35_PM1A_CNT_PORT` and `R9 = slot1_base` (forbidden).
+/// 1. Sends `HYPERCALL_HEARTBEAT` (disarms boot wait -> `Watching`).
+/// 2. Intentionally reads `[r9]` (Slot 1 RAM) to verify `#NPF` isolation.
+/// 3. Requests swap back to Slot 1 and writes `0x2400` to `PM1a_CNT_BLK`.
+/// 4. On second resume (watchdog rollback drill), loops on `HLT` with no
+///    heartbeats until the hypervisor watchdog rolls back to Slot 1.
+pub const SLOT2_GUEST_CODE: [u8; 39] = [
+    0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (HEARTBEAT)
+    0xBB, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1 (seq = 1)
+    0x0F, 0x01, 0xD9, // vmmcall
+    0x49, 0x8B, 0x09, // mov rcx, qword ptr [r9] (triggers #NPF)
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2 (REQUEST_SWAP)
+    0xBB, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1 (target = slot 1)
+    0x0F, 0x01, 0xD9, // vmmcall
+    0xB8, 0x00, 0x24, 0x00, 0x00, // mov eax, 0x2400 (S3 | SLP_EN)
+    0x66, 0xEF, // out dx, ax
+    0xF4, // hlt (hangs with no heartbeat)
+    0xEB, 0xFD, // jmp -3 (back to hlt)
+];
 
 /// Initialize a [`Vmcb`] for a minimal 64-bit ring-0 guest sharing the host's
 /// identity-mapped page tables and descriptor tables.
@@ -860,7 +1064,45 @@ mod tests {
         let mut vmcb = Vmcb::zeroed();
         vmcb.set_rip(0x1234_5678_9ABC_DEF0);
         vmcb.set_rax(0xDEAD_BEEF_CAFE_BABE);
+        vmcb.enable_npt(0x0002_0000);
+        vmcb.enable_iopm(0x0003_0000);
+        vmcb.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
         assert_eq!(vmcb.rip(), 0x1234_5678_9ABC_DEF0);
         assert_eq!(vmcb.rax(), 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::NP_ENABLE), 1);
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::N_CR3), 0x0002_0000);
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::IOPM_BASE_PA), 0x0003_0000);
+    }
+
+    #[test]
+    fn iopm_sets_and_clears_ports() {
+        let mut iopm = Iopm::zeroed();
+        assert!(!iopm.is_intercepted(QEMU_Q35_PM1A_CNT_PORT));
+        iopm.set_port(QEMU_Q35_PM1A_CNT_PORT);
+        iopm.set_port(QEMU_Q35_PM1A_CNT_PORT + 1);
+        assert!(iopm.is_intercepted(QEMU_Q35_PM1A_CNT_PORT));
+        assert!(iopm.is_intercepted(QEMU_Q35_PM1A_CNT_PORT + 1));
+        assert!(!iopm.is_intercepted(QEMU_Q35_PM1A_CNT_PORT + 2));
+        iopm.clear_port(QEMU_Q35_PM1A_CNT_PORT);
+        assert!(!iopm.is_intercepted(QEMU_Q35_PM1A_CNT_PORT));
+    }
+
+    #[test]
+    fn ioio_exit_info_decodes_out_word_and_in_byte() {
+        // 16-bit OUT to port 0x0604, next_rip = 0x10002.
+        let info1 = (u64::from(0x0604u16) << 16) | (1 << 5);
+        let decoded = IoioExitInfo::decode(info1, 0x1_0002);
+        assert_eq!(decoded.port, 0x0604);
+        assert!(!decoded.is_read);
+        assert!(!decoded.is_string);
+        assert_eq!(decoded.access_bytes, 2);
+        assert_eq!(decoded.next_rip, 0x1_0002);
+
+        // 8-bit IN from port 0x3FD.
+        let in_info = (u64::from(0x03FDu16) << 16) | (1 << 4) | 1;
+        let decoded_in = IoioExitInfo::decode(in_info, 0x2_0000);
+        assert_eq!(decoded_in.port, 0x03FD);
+        assert!(decoded_in.is_read);
+        assert_eq!(decoded_in.access_bytes, 1);
     }
 }
