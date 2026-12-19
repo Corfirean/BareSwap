@@ -251,6 +251,8 @@ pub mod vmcb_ctrl {
     pub const EXITINFO2: usize = 0x0080;
     /// Nested paging enable (`u64`, bit 0).
     pub const NP_ENABLE: usize = 0x0090;
+    /// Event injection (`u64`, AMD APM Vol. 2 §15.20).
+    pub const EVENTINJ: usize = 0x00A8;
     /// Nested page table CR3 (`u64`, physical address of guest's NPT PML4).
     pub const N_CR3: usize = 0x00B0;
     /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
@@ -275,6 +277,15 @@ pub mod vmcb_ctrl {
     pub const TLB_FLUSH_ALL: u32 = 1;
     /// `TLB_CONTROL`: flush this guest's ASID on next `VMRUN`.
     pub const TLB_FLUSH_ASID: u32 = 3;
+
+    /// `EVENTINJ` bit 31: injection valid.
+    pub const EVENTINJ_VALID: u64 = 1 << 31;
+    /// `EVENTINJ` bit 11: error code valid (bits 63:32).
+    pub const EVENTINJ_ERR_VALID: u64 = 1 << 11;
+    /// `EVENTINJ` type field (bits 10:8): hardware exception (`3`).
+    pub const EVENTINJ_TYPE_EXCEPTION: u64 = 3 << 8;
+    /// `EVENTINJ` type field (bits 10:8): external interrupt (`0`).
+    pub const EVENTINJ_TYPE_INTR: u64 = 0 << 8;
 }
 
 /// VMCB state-save area offsets relative to [`VMCB_STATE_SAVE_OFFSET`].
@@ -493,6 +504,29 @@ impl Vmcb {
         let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_MSR;
         self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
         self.write_u64(vmcb_ctrl::MSRPM_BASE_PA, msrpm_pa);
+    }
+
+    /// Inject a hardware exception (e.g., `#UD` = 6, `#GP` = 13, `#PF` = 14)
+    /// into the guest on the next `VMRUN` (AMD APM Vol. 2 §15.20).
+    pub fn inject_exception(&mut self, vector: u8, error_code: Option<u32>) {
+        let mut val =
+            u64::from(vector) | vmcb_ctrl::EVENTINJ_TYPE_EXCEPTION | vmcb_ctrl::EVENTINJ_VALID;
+        if let Some(err) = error_code {
+            val |= vmcb_ctrl::EVENTINJ_ERR_VALID | (u64::from(err) << 32);
+        }
+        self.write_u64(vmcb_ctrl::EVENTINJ, val);
+    }
+
+    /// Inject an external maskable interrupt vector into the guest on the next
+    /// `VMRUN`.
+    pub fn inject_interrupt(&mut self, vector: u8) {
+        let val = u64::from(vector) | vmcb_ctrl::EVENTINJ_TYPE_INTR | vmcb_ctrl::EVENTINJ_VALID;
+        self.write_u64(vmcb_ctrl::EVENTINJ, val);
+    }
+
+    /// Clear any pending `EVENTINJ`.
+    pub fn clear_event_injection(&mut self) {
+        self.write_u64(vmcb_ctrl::EVENTINJ, 0);
     }
 
     /// Write guest `CR3`.
@@ -1583,5 +1617,24 @@ mod tests {
             emulate_msr(msr::VM_HSAVE_PA, true, 0x1234_0000, host_efer),
             MsrAction::IgnoreWrite
         );
+    }
+
+    #[test]
+    fn eventinj_encodes_exceptions_and_interrupts() {
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.inject_exception(13, Some(0)); // #GP(0)
+        assert_eq!(
+            vmcb.read_u64(vmcb_ctrl::EVENTINJ),
+            13 | (3 << 8) | (1 << 11) | (1 << 31)
+        );
+
+        vmcb.inject_exception(6, None); // #UD (no error code)
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::EVENTINJ), 6 | (3 << 8) | (1 << 31));
+
+        vmcb.inject_interrupt(0x20);
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::EVENTINJ), 0x20 | (1 << 31));
+
+        vmcb.clear_event_injection();
+        assert_eq!(vmcb.read_u64(vmcb_ctrl::EVENTINJ), 0);
     }
 }

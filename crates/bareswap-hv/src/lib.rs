@@ -27,6 +27,7 @@
 pub mod acpi;
 pub mod com;
 pub mod e820;
+pub mod linux_boot;
 pub mod mailbox;
 pub mod npt;
 pub mod pcie;

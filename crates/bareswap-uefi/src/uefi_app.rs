@@ -241,6 +241,7 @@ fn main() -> Status {
 
     // 5) Read-only ESP bootloader scan (stage 3 discovery; zero writes).
     scan_esp();
+    probe_esp_linux_kernel();
 
     // 6) Stage 2 gate: leave the normal boot chain untouched if SVM+NPT absent.
     if !svm_caps.svm || !svm_caps.npt {
@@ -1019,6 +1020,48 @@ fn scan_esp() {
     };
 
     scan_esp_dir(&mut efi_dir, "EFI", 4);
+}
+
+/// Check for an optional `\EFI\BARESWAP\vmlinuz` 64-bit Linux `bzImage` on the
+/// ESP (read-only header probe).
+fn probe_esp_linux_kernel() {
+    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+        return;
+    };
+    let Ok(mut root) = fs.open_volume() else {
+        return;
+    };
+    let mut path_buf = [0u16; 48];
+    let Ok(path) = CStr16::from_str_with_buf(r"EFI\BARESWAP\vmlinuz", &mut path_buf) else {
+        return;
+    };
+    let Ok(handle) = root.open(path, FileMode::Read, FileAttribute::empty()) else {
+        log_line(r"[ESP] no \EFI\BARESWAP\vmlinuz -> running 2-slot HV self-test");
+        return;
+    };
+    let Some(mut file) = handle.into_regular_file() else {
+        return;
+    };
+    let mut hdr = [0u8; 4096];
+    let Ok(n) = file.read(&mut hdr) else {
+        log_err(r"[ESP] failed to read \EFI\BARESWAP\vmlinuz header");
+        return;
+    };
+    match bareswap_hv::linux_boot::parse_bzimage(&hdr[..n]) {
+        Ok(info) => {
+            log_line(&alloc::format!(
+                "[ESP] Linux bzImage ready: proto=0x{:x} align=0x{:x} init={} MiB",
+                info.version,
+                info.kernel_alignment,
+                info.init_size / (1024 * 1024)
+            ));
+        }
+        Err(err) => {
+            log_err(&alloc::format!(
+                "[ESP] invalid Linux bzImage header: {err:?}"
+            ));
+        }
+    }
 }
 
 /// Write `msg` followed by a newline to the UEFI console (`stdout`).
