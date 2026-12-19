@@ -3,8 +3,10 @@
 //! OS profiles (spec §1): the binding between a boot slot and what the
 //! hypervisor may give it (RAM quota, GPU, owned partitions).
 
+use serde::{Deserialize, Serialize};
+
 /// One OS slot profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsProfile {
     /// Slot id (1-based; 0 is reserved for "no OS").
     pub id: u32,
@@ -15,8 +17,8 @@ pub struct OsProfile {
     pub efi_path: String,
     /// RAM quota in bytes for this slot.
     pub ram_quota: u64,
-    /// PCIe address of the GPU assigned to this slot (e.g. `01:00.0`);
-    /// `None` means "no GPU filtering for this slot".
+    /// PCIe address of the GPU assigned to this slot (e.g. `01:00.0` or
+    /// `0000:01:00.0`); `None` means "no GPU filtering for this slot".
     pub gpu_pcie: Option<String>,
     /// Disk partitions this OS considers its own.
     ///
@@ -37,13 +39,43 @@ fn canonical_partition_id(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+/// Validate a PCIe BDF address string (`"BB:DD.F"` or `"DDDD:BB:DD.F"`).
+pub(crate) fn is_valid_pcie_bdf(s: &str) -> bool {
+    let trimmed = s.trim();
+    let (bus_str, dev_fn) = match trimmed.split_once(':') {
+        Some((first, rest)) => {
+            if let Some((bus, df)) = rest.split_once(':') {
+                if u16::from_str_radix(first, 16).is_err() {
+                    return false;
+                }
+                (bus, df)
+            } else {
+                (first, rest)
+            }
+        }
+        None => return false,
+    };
+    let Some((dev_str, fn_str)) = dev_fn.split_once('.') else {
+        return false;
+    };
+    let (Ok(_bus), Ok(dev), Ok(func)) = (
+        u8::from_str_radix(bus_str, 16),
+        u8::from_str_radix(dev_str, 16),
+        u8::from_str_radix(fn_str, 16),
+    ) else {
+        return false;
+    };
+    dev < 32 && func < 8
+}
+
 impl OsProfile {
     /// Validate profile invariants (spec §1).
     ///
     /// Checks:
-    /// * id != 0 (slot 0 is reserved),
-    /// * non-empty name and efi_path,
-    /// * ram_quota > 0.
+    /// * `id != 0` (slot 0 is reserved),
+    /// * non-empty `name` and `efi_path`,
+    /// * `ram_quota > 0`,
+    /// * valid `gpu_pcie` BDF format when present.
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.id == 0 {
             return Err(ProfileError::ZeroId);
@@ -56,6 +88,11 @@ impl OsProfile {
         }
         if self.ram_quota == 0 {
             return Err(ProfileError::ZeroQuota);
+        }
+        if let Some(gpu) = self.gpu_pcie.as_deref()
+            && !is_valid_pcie_bdf(gpu)
+        {
+            return Err(ProfileError::InvalidGpuPcie);
         }
         Ok(())
     }
@@ -97,6 +134,8 @@ pub enum ProfileError {
     EmptyEfiPath,
     /// RAM quota must be positive.
     ZeroQuota,
+    /// `gpu_pcie` is not a valid `BB:DD.F` or `DDDD:BB:DD.F` address.
+    InvalidGpuPcie,
 }
 
 impl core::fmt::Display for ProfileError {
@@ -106,6 +145,7 @@ impl core::fmt::Display for ProfileError {
             Self::EmptyName => "OS name must not be empty",
             Self::EmptyEfiPath => "EFI loader path must not be empty",
             Self::ZeroQuota => "RAM quota must be positive",
+            Self::InvalidGpuPcie => "GPU PCIe address must be BB:DD.F or DDDD:BB:DD.F",
         };
         f.write_str(msg)
     }
@@ -130,7 +170,20 @@ mod tests {
 
     #[test]
     fn valid_profile_passes() {
-        assert_eq!(profile(1).validate(), Ok(()));
+        let mut p = profile(1);
+        p.gpu_pcie = Some("01:00.0".into());
+        assert_eq!(p.validate(), Ok(()));
+        p.gpu_pcie = Some("0000:0a:1f.7".into());
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_gpu_pcie_rejected() {
+        let mut p = profile(1);
+        p.gpu_pcie = Some("01:20.0".into());
+        assert_eq!(p.validate(), Err(ProfileError::InvalidGpuPcie));
+        p.gpu_pcie = Some("not-a-bdf".into());
+        assert_eq!(p.validate(), Err(ProfileError::InvalidGpuPcie));
     }
 
     #[test]

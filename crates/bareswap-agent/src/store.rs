@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Serializable profile configuration, conflict reporting, and UEFI
+//! `BootOrder` backup (stage 3 foundation).
+
+use serde::{Deserialize, Serialize};
+
+use crate::profile::{OsProfile, ProfileError};
+
+/// Current profile config schema version.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum OS slots supported in v1 (spec §1).
+pub const MAX_PROFILES_V1: usize = 2;
+
+/// Persistent OS profile configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// Schema version ([`CONFIG_SCHEMA_VERSION`]).
+    pub version: u32,
+    /// Configured OS slots (1..=2 in v1).
+    pub profiles: Vec<OsProfile>,
+}
+
+/// Non-fatal or blocking resource conflicts detected across OS slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictReport {
+    /// GPT `PARTUUID`s claimed by more than one slot.
+    pub shared_partitions: Vec<String>,
+    /// PCIe GPU address assigned to both slots, if any.
+    pub shared_gpu: Option<String>,
+}
+
+impl ConflictReport {
+    /// `true` when no partition or GPU conflict exists.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.shared_partitions.is_empty() && self.shared_gpu.is_none()
+    }
+}
+
+/// Validation errors for [`ProfileConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Schema version does not match [`CONFIG_SCHEMA_VERSION`].
+    UnsupportedVersion,
+    /// More than [`MAX_PROFILES_V1`] profiles configured.
+    TooManyProfiles,
+    /// Two profiles share the same slot id.
+    DuplicateSlotId,
+    /// An individual profile failed validation.
+    InvalidProfile(ProfileError),
+}
+
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedVersion => f.write_str("unsupported profile config version"),
+            Self::TooManyProfiles => f.write_str("v1 supports at most two OS profiles"),
+            Self::DuplicateSlotId => f.write_str("duplicate OS slot id"),
+            Self::InvalidProfile(err) => write!(f, "invalid OS profile: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+impl ProfileConfig {
+    /// Validate all profiles and return a [`ConflictReport`] covering shared
+    /// partitions and exclusive GPU bindings.
+    pub fn validate_all(&self) -> Result<ConflictReport, ConfigError> {
+        if self.version != CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedVersion);
+        }
+        if self.profiles.len() > MAX_PROFILES_V1 {
+            return Err(ConfigError::TooManyProfiles);
+        }
+        for (i, p) in self.profiles.iter().enumerate() {
+            p.validate().map_err(ConfigError::InvalidProfile)?;
+            if self.profiles[..i].iter().any(|prev| prev.id == p.id) {
+                return Err(ConfigError::DuplicateSlotId);
+            }
+        }
+
+        let mut report = ConflictReport::default();
+        if self.profiles.len() == 2 {
+            let a = &self.profiles[0];
+            let b = &self.profiles[1];
+            report.shared_partitions = a
+                .overlapping_partitions(b)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if let (Some(ga), Some(gb)) = (a.gpu_pcie.as_deref(), b.gpu_pcie.as_deref())
+                && ga.trim().eq_ignore_ascii_case(gb.trim())
+            {
+                report.shared_gpu = Some(ga.trim().to_owned());
+            }
+        }
+        Ok(report)
+    }
+
+    /// Serialize this config as pretty JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Deserialize a config from JSON.
+    pub fn from_json(input: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(input)
+    }
+}
+
+/// Saved UEFI `BootOrder` backup used to cleanly uninstall BareSwap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootBackup {
+    /// The `Boot####` id created for BareSwap, if one was added.
+    pub created_boot_id: Option<u16>,
+    /// Original firmware `BootOrder` before BareSwap modified it.
+    pub original_boot_order: Vec<u16>,
+}
+
+impl BootBackup {
+    /// Serialize this backup as pretty JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Deserialize a backup from JSON.
+    pub fn from_json(input: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile(id: u32, name: &str, gpu: Option<&str>, part: &str) -> OsProfile {
+        OsProfile {
+            id,
+            name: name.into(),
+            efi_path: "EFI/Test/boot.efi".into(),
+            ram_quota: 16 * 1024 * 1024 * 1024,
+            gpu_pcie: gpu.map(str::to_owned),
+            partitions: vec![part.into()],
+        }
+    }
+
+    #[test]
+    fn clean_two_os_config_roundtrips_json() {
+        let cfg = ProfileConfig {
+            version: CONFIG_SCHEMA_VERSION,
+            profiles: vec![
+                sample_profile(
+                    1,
+                    "Windows 11",
+                    Some("01:00.0"),
+                    "11111111-1111-1111-1111-111111111111",
+                ),
+                sample_profile(
+                    2,
+                    "Linux",
+                    Some("0c:00.0"),
+                    "22222222-2222-2222-2222-222222222222",
+                ),
+            ],
+        };
+        let report = cfg.validate_all().unwrap();
+        assert!(report.is_clean());
+
+        let json = cfg.to_json().unwrap();
+        let back = ProfileConfig::from_json(&json).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn detects_shared_partition_and_shared_gpu() {
+        let cfg = ProfileConfig {
+            version: CONFIG_SCHEMA_VERSION,
+            profiles: vec![
+                sample_profile(
+                    1,
+                    "Windows 11",
+                    Some("01:00.0"),
+                    "11111111-1111-1111-1111-111111111111",
+                ),
+                sample_profile(
+                    2,
+                    "Linux",
+                    Some("01:00.0"),
+                    "{11111111-1111-1111-1111-111111111111}",
+                ),
+            ],
+        };
+        let report = cfg.validate_all().unwrap();
+        assert!(!report.is_clean());
+        assert_eq!(report.shared_partitions.len(), 1);
+        assert_eq!(report.shared_gpu.as_deref(), Some("01:00.0"));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_more_than_two_slots() {
+        let dup = ProfileConfig {
+            version: CONFIG_SCHEMA_VERSION,
+            profiles: vec![
+                sample_profile(1, "A", None, "a"),
+                sample_profile(1, "B", None, "b"),
+            ],
+        };
+        assert_eq!(dup.validate_all(), Err(ConfigError::DuplicateSlotId));
+
+        let too_many = ProfileConfig {
+            version: CONFIG_SCHEMA_VERSION,
+            profiles: vec![
+                sample_profile(1, "A", None, "a"),
+                sample_profile(2, "B", None, "b"),
+                sample_profile(3, "C", None, "c"),
+            ],
+        };
+        assert_eq!(too_many.validate_all(), Err(ConfigError::TooManyProfiles));
+    }
+
+    #[test]
+    fn boot_backup_roundtrips_json() {
+        let backup = BootBackup {
+            created_boot_id: Some(0x0004),
+            original_boot_order: vec![0x0000, 0x0002, 0x0001],
+        };
+        let json = backup.to_json().unwrap();
+        let back = BootBackup::from_json(&json).unwrap();
+        assert_eq!(backup, back);
+    }
+}

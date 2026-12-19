@@ -20,5 +20,6 @@ pub mod client;
 pub mod dto;
 pub mod platform;
 pub mod profile;
+pub mod store;
 
 pub use bareswap_protocol as protocol;

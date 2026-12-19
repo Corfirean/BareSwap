@@ -26,6 +26,7 @@ use uefi::boot::{AllocateType, MemoryType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
+use uefi::proto::media::file::{File as _, FileAttribute, FileMode};
 use uefi::runtime::VariableVendor;
 use uefi::table::cfg::ConfigTableEntry;
 
@@ -230,7 +231,10 @@ fn main() -> Status {
         dump_boot_option(*id);
     }
 
-    // 5) Stage 2 gate: leave the normal boot chain untouched if SVM+NPT absent.
+    // 5) Read-only ESP bootloader scan (stage 3 discovery; zero writes).
+    scan_esp();
+
+    // 6) Stage 2 gate: leave the normal boot chain untouched if SVM+NPT absent.
     if !svm_caps.svm || !svm_caps.npt {
         log_line("[HV] SVM+NPT unavailable; skipping stage-2 bring-up");
         return Status::SUCCESS;
@@ -775,6 +779,61 @@ fn dump_boot_option(id: u16) {
     let state = if opt.active { "ACTIVE" } else { "inactive" };
     let desc_str = String::from_utf16_lossy(&opt.description[..opt.desc_len]);
     log_line(&alloc::format!("Boot{id:04X}: {state} - \"{desc_str}\""));
+}
+
+/// Read-only scan of `\EFI\<dir>\*.efi` on the filesystem we booted from.
+fn scan_esp() {
+    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+        log_err("[ESP] image filesystem unavailable");
+        return;
+    };
+    let Ok(mut root) = fs.open_volume() else {
+        log_err("[ESP] failed to open volume root");
+        return;
+    };
+    let mut efi_name_buf = [0u16; 16];
+    let Ok(efi_name) = CStr16::from_str_with_buf("EFI", &mut efi_name_buf) else {
+        return;
+    };
+    let Ok(efi_handle) = root.open(efi_name, FileMode::Read, FileAttribute::empty()) else {
+        log_line("[ESP] no \\EFI directory found");
+        return;
+    };
+    let Some(mut efi_dir) = efi_handle.into_directory() else {
+        return;
+    };
+
+    let mut dir_buf = [0u8; 512];
+    let mut file_buf = [0u8; 512];
+    while let Ok(Some(entry)) = efi_dir.read_entry(&mut dir_buf) {
+        if !entry.is_directory() {
+            continue;
+        }
+        let dir_name = entry.file_name();
+        let dir_str = alloc::format!("{dir_name}");
+        if dir_str == "." || dir_str == ".." {
+            continue;
+        }
+        let Ok(sub_handle) = efi_dir.open(dir_name, FileMode::Read, FileAttribute::empty()) else {
+            continue;
+        };
+        let Some(mut sub_dir) = sub_handle.into_directory() else {
+            continue;
+        };
+        while let Ok(Some(file_entry)) = sub_dir.read_entry(&mut file_buf) {
+            if file_entry.is_directory() {
+                continue;
+            }
+            let file_str = alloc::format!("{}", file_entry.file_name());
+            let rel_path = alloc::format!("EFI\\{dir_str}\\{file_str}");
+            let mut lower = file_str.clone();
+            lower.make_ascii_lowercase();
+            if lower.ends_with(".efi") {
+                let kind = bootvars::classify_efi_path(&rel_path);
+                log_line(&alloc::format!("[ESP] found {rel_path} ({kind:?})"));
+            }
+        }
+    }
 }
 
 /// Write `msg` followed by a newline to the UEFI console (`stdout`).

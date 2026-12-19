@@ -79,8 +79,14 @@ machines from hardware access:
   4 KiB and 2 MiB huge pages, `build_guest_identity_pt`, and software
   translation checking `VALID` + `USER` at every level (verified live
   with `VMEXIT_NPF` isolation in QEMU).
-- `acpi`: PM1 control block bit layout + the pure `decide_pm_action`
-  intercept decision (stage 4 wires real ACPI table parsing).
+- `mailbox`: pure `no_std` 4 KiB `SharedPage` hypercall dispatcher
+  implementing the `bareswap-protocol` mailbox ABI with `seq` echoing.
+- `pcie`: pure PCIe `Bdf` parser, ECAM offset decoder, and per-slot
+  `PcieFilter` (hides inactive GPU and companion functions).
+- `acpi`: checksum-validated `RSDP`/`XSDT`/`RSDT`/`FADT`/`MCFG`/DSDT
+  `\_S3` parsers, wrap-safe `PmTimerClock`, PM1 control block bit layout,
+  and the pure `decide_pm_action` intercept decision (verified live in
+  QEMU/OVMF).
 
 ### bareswap-uefi (`x86_64-unknown-uefi`)
 

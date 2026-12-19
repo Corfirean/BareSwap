@@ -135,11 +135,170 @@ pub fn parse_boot_option(data: &[u8]) -> Option<BootOption> {
     })
 }
 
+/// Classification of an EFI bootloader path discovered on an ESP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootloaderKind {
+    /// Windows Boot Manager (`EFI/Microsoft/Boot/bootmgfw.efi`).
+    WindowsBootManager,
+    /// GNU GRUB (`EFI/*/grubx64.efi`, `EFI/*/grub.efi`, `shimx64.efi`).
+    Grub,
+    /// `systemd-boot` (`EFI/systemd/systemd-bootx64.efi`).
+    SystemdBoot,
+    /// OpenCore (`EFI/OC/OpenCore.efi`).
+    OpenCore,
+    /// BareSwap hypervisor loader (`EFI/BareSwap/*.efi`).
+    BareSwap,
+    /// UEFI removable-media fallback (`EFI/BOOT/BOOTX64.EFI`).
+    RemovableFallback,
+    /// Any other `.efi` binary.
+    Unknown,
+}
+
+/// Classify a relative ESP path (slashes normalized, ASCII case-insensitive).
+#[must_use]
+pub fn classify_efi_path(path: &str) -> BootloaderKind {
+    let mut lower = [0u8; 128];
+    let trimmed = path.trim().trim_start_matches(['\\', '/']);
+    let mut n = 0usize;
+    for b in trimmed.bytes() {
+        if n == lower.len() {
+            return BootloaderKind::Unknown;
+        }
+        lower[n] = if b == b'\\' {
+            b'/'
+        } else {
+            b.to_ascii_lowercase()
+        };
+        n += 1;
+    }
+    let s = &lower[..n];
+    if s == b"efi/microsoft/boot/bootmgfw.efi" {
+        BootloaderKind::WindowsBootManager
+    } else if s == b"efi/boot/bootx64.efi" {
+        BootloaderKind::RemovableFallback
+    } else if s == b"efi/systemd/systemd-bootx64.efi" {
+        BootloaderKind::SystemdBoot
+    } else if s == b"efi/oc/opencore.efi" {
+        BootloaderKind::OpenCore
+    } else if s.starts_with(b"efi/bareswap/") && s.ends_with(b".efi") {
+        BootloaderKind::BareSwap
+    } else if s.ends_with(b"/grubx64.efi")
+        || s.ends_with(b"/grub.efi")
+        || s.ends_with(b"/shimx64.efi")
+    {
+        BootloaderKind::Grub
+    } else {
+        BootloaderKind::Unknown
+    }
+}
+
+/// Encode a `BootOrder` slice as little-endian `u16` bytes.
+///
+/// Returns the number of bytes written, or `None` if `out` is too small.
+#[must_use]
+pub fn encode_boot_order(ids: &[u16], out: &mut [u8]) -> Option<usize> {
+    let needed = ids.len().checked_mul(2)?;
+    if needed > out.len() {
+        return None;
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
+    }
+    Some(needed)
+}
+
+/// Build a new `BootOrder` with `id` moved to index `0`, removing any prior
+/// duplicate occurrence while preserving the relative order of other entries.
+#[must_use]
+pub fn prepend_boot_order(current: &[u16], id: u16, out: &mut [u16]) -> Option<usize> {
+    if out.is_empty() {
+        return None;
+    }
+    out[0] = id;
+    let mut len = 1usize;
+    for &existing in current {
+        if existing == id {
+            continue;
+        }
+        if len >= out.len() {
+            return None;
+        }
+        out[len] = existing;
+        len += 1;
+    }
+    Some(len)
+}
+
+/// Remove `id` from `current` (used during uninstall / rollback).
+#[must_use]
+pub fn remove_from_boot_order(current: &[u16], id: u16, out: &mut [u16]) -> Option<usize> {
+    let mut len = 0usize;
+    for &existing in current {
+        if existing == id {
+            continue;
+        }
+        if len >= out.len() {
+            return None;
+        }
+        out[len] = existing;
+        len += 1;
+    }
+    Some(len)
+}
+
+/// Return the lowest unused `Boot####` id not present in `existing`.
+#[must_use]
+pub fn find_free_boot_id(existing: &[u16]) -> Option<u16> {
+    (0..=u16::MAX).find(|candidate| !existing.contains(candidate))
+}
+
+/// Encode an `EFI_LOAD_OPTION` payload (UEFI spec §3.1.3).
+///
+/// Returns the total byte length written, or `None` if `out` is too small or
+/// `device_path.len()` exceeds `u16::MAX`.
+#[must_use]
+pub fn build_load_option(
+    active: bool,
+    description: &str,
+    device_path: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let fp_len = u16::try_from(device_path.len()).ok()?;
+    let attrs = if active { LOAD_OPTION_ACTIVE } else { 0 };
+    if out.len() < 8 {
+        return None;
+    }
+    out[0..4].copy_from_slice(&attrs.to_le_bytes());
+    out[4..6].copy_from_slice(&fp_len.to_le_bytes());
+
+    let mut off = 6usize;
+    for unit in description.encode_utf16() {
+        if off + 2 > out.len() {
+            return None;
+        }
+        out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        off += 2;
+    }
+    // NUL terminator.
+    if off + 2 > out.len() {
+        return None;
+    }
+    out[off..off + 2].copy_from_slice(&0u16.to_le_bytes());
+    off += 2;
+
+    if off.checked_add(device_path.len())? > out.len() {
+        return None;
+    }
+    out[off..off + device_path.len()].copy_from_slice(device_path);
+    off += device_path.len();
+    Some(off)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn build_load_option(attrs: u32, desc: &str, device_path: &[u8]) -> Vec<u8> {
+    fn make_load_option(attrs: u32, desc: &str, device_path: &[u8]) -> Vec<u8> {
         let mut data = Vec::new();
         data.extend_from_slice(&attrs.to_le_bytes());
         data.extend_from_slice(&(device_path.len() as u16).to_le_bytes());
@@ -176,7 +335,7 @@ mod tests {
     #[test]
     fn parse_boot_option_active_preserves_first_char() {
         // Real UEFI layout: 4B attrs + 2B FilePathListLength + UTF-16LE desc + NUL + ACPI DP.
-        let data = build_load_option(
+        let data = make_load_option(
             LOAD_OPTION_ACTIVE,
             "Windows Boot Manager",
             &[0x02, 0x01, 0x0C, 0x00],
@@ -192,7 +351,7 @@ mod tests {
 
     #[test]
     fn parse_boot_option_empty_desc_with_device_path() {
-        let data = build_load_option(0, "", &[0x04, 0x01, 0x2A, 0x00]);
+        let data = make_load_option(0, "", &[0x04, 0x01, 0x2A, 0x00]);
         let opt = parse_boot_option(&data).unwrap();
         assert!(!opt.active);
         assert_eq!(opt.desc_len, 0);
@@ -204,7 +363,7 @@ mod tests {
     fn parse_boot_option_long_desc_finds_true_device_path_offset() {
         let long_desc = "A".repeat(80);
         let dp = [0x03, 0x17, 0x10, 0x00];
-        let data = build_load_option(LOAD_OPTION_ACTIVE, &long_desc, &dp);
+        let data = make_load_option(LOAD_OPTION_ACTIVE, &long_desc, &dp);
         let opt = parse_boot_option(&data).unwrap();
         assert_eq!(opt.desc_len, 64);
         assert_eq!(opt.device_path_offset, 6 + (80 + 1) * 2);
@@ -223,8 +382,73 @@ mod tests {
         assert_eq!(parse_boot_option(&no_nul), None);
 
         // FilePathListLength exceeds remaining bytes.
-        let mut trunc_dp = build_load_option(1, "Hi", &[0x02]);
+        let mut trunc_dp = make_load_option(1, "Hi", &[0x02]);
         trunc_dp[4..6].copy_from_slice(&16u16.to_le_bytes());
         assert_eq!(parse_boot_option(&trunc_dp), None);
+    }
+
+    #[test]
+    fn classify_efi_paths_is_case_and_slash_insensitive() {
+        assert_eq!(
+            classify_efi_path(r"\EFI\Microsoft\Boot\bootmgfw.efi"),
+            BootloaderKind::WindowsBootManager
+        );
+        assert_eq!(
+            classify_efi_path("EFI/BOOT/BOOTX64.EFI"),
+            BootloaderKind::RemovableFallback
+        );
+        assert_eq!(
+            classify_efi_path("efi/ubuntu/grubx64.efi"),
+            BootloaderKind::Grub
+        );
+        assert_eq!(
+            classify_efi_path("EFI/systemd/systemd-bootx64.efi"),
+            BootloaderKind::SystemdBoot
+        );
+        assert_eq!(
+            classify_efi_path("EFI/OC/OpenCore.efi"),
+            BootloaderKind::OpenCore
+        );
+        assert_eq!(
+            classify_efi_path("EFI/BareSwap/bareswap-uefi.efi"),
+            BootloaderKind::BareSwap
+        );
+        assert_eq!(
+            classify_efi_path("EFI/tools/shell.efi"),
+            BootloaderKind::Unknown
+        );
+    }
+
+    #[test]
+    fn boot_order_encode_prepend_remove_and_free_id() {
+        let mut out_ids = [0u16; 8];
+        let n = prepend_boot_order(&[0, 2, 1], 2, &mut out_ids).unwrap();
+        assert_eq!(&out_ids[..n], &[2, 0, 1]);
+
+        let mut removed = [0u16; 8];
+        let rn = remove_from_boot_order(&out_ids[..n], 2, &mut removed).unwrap();
+        assert_eq!(&removed[..rn], &[0, 1]);
+
+        assert_eq!(find_free_boot_id(&[0, 1, 3]), Some(2));
+
+        let mut bytes = [0u8; 8];
+        let bn = encode_boot_order(&[0x0002, 0x000A], &mut bytes).unwrap();
+        assert_eq!(bn, 4);
+        let mut roundtrip = [0u16; 4];
+        assert_eq!(parse_boot_order(&bytes[..bn], &mut roundtrip), Some(2));
+        assert_eq!(&roundtrip[..2], &[2, 10]);
+    }
+
+    #[test]
+    fn build_load_option_roundtrips_with_parser() {
+        let dp = [0x02, 0x01, 0x0C, 0x00];
+        let mut buf = [0u8; 128];
+        let len = build_load_option(true, "BareSwap", &dp, &mut buf).unwrap();
+        let parsed = parse_boot_option(&buf[..len]).unwrap();
+        assert!(parsed.active);
+        let desc = String::from_utf16(&parsed.description[..parsed.desc_len]).unwrap();
+        assert_eq!(desc, "BareSwap");
+        assert_eq!(parsed.file_path_list_len, dp.len() as u16);
+        assert_eq!(&buf[parsed.device_path_offset..len], &dp);
     }
 }

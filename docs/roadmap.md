@@ -37,8 +37,11 @@ Goal: run one guest under SVM and prove the freeze/resume primitive.
 - [x] `IOPM` interception of QEMU Q35 `PM1a_CNT_BLK (0x0604)` + fake-S3
       two-slot freeze/resume swap (`Slot 1 -> Slot 2 -> Slot 1`) with
       RAM sentinel preservation verified in QEMU.
-- [x] Watchdog wired to `HEARTBEAT` hypercalls and verified rollback
-      drill when Slot 2 hangs without heartbeats.
+- [x] Watchdog wired to `HEARTBEAT` hypercalls and real hardware ACPI
+      PM Timer (`RSDP -> XSDT -> FADT/DSDT/MCFG` discovery); verified
+      live rollback drill in QEMU (`1503 ms` elapsed on `1500 ms` timeout).
+- [x] Shared-page mailbox hypercall dispatcher (`bareswap-hv::mailbox`)
+      and pure PCIe ECAM GPU filter (`bareswap-hv::pcie`) + tests.
 - [ ] VMCB setup + `VMRUN` for real Linux guests in QEMU (replacing the
       minimal 64-bit demo payloads).
 
@@ -49,8 +52,9 @@ without rebooting QEMU; rollback works when the target crashes.
 
 Goal: real OSes, real UI, safe install/uninstall.
 
-- [ ] ESP scan + bootloader classification (Windows Boot Manager,
-      GRUB, systemd-boot, OpenCore).
+- [x] Read-only ESP scan + bootloader classification (`BootloaderKind`,
+      verified in QEMU finding `EFI\BOOT\BOOTX64.EFI`) + pure `BootOrder`
+      encode/prepend/remove/rollback helpers + `ProfileConfig`/`BootBackup`.
 - [ ] Hypervisor installation flow with `BootOrder` rewrite + backup +
       rollback UI.
 - [ ] Windows agent service: mailbox driver interface, pre/post-swap
