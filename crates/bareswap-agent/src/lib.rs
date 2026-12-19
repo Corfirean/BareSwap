@@ -18,6 +18,7 @@
 
 pub mod client;
 pub mod dto;
+pub mod installer;
 pub mod platform;
 pub mod profile;
 pub mod store;

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure, side-effect-free hypervisor install/uninstall planner (Stage 3).
+//!
+//! Computes the exact sequence of ESP/NVRAM operations, allocates a free
+//! `Boot####` id, produces a [`BootBackup`] for clean rollback, and flags
+//! safety blockers (Windows Fast Startup, shared partitions, shared GPU)
+//! before anything touches firmware variables.
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::{BootBackup, ConfigError, ProfileConfig};
+
+/// Default ESP destination path for the BareSwap UEFI hypervisor binary.
+pub const BARESWAP_ESP_PATH: &str = r"\EFI\BareSwap\bareswap-uefi.efi";
+
+/// Default UEFI `Boot####` entry description.
+pub const BARESWAP_BOOT_LABEL: &str = "BareSwap Hypervisor";
+
+/// One atomic step in a hypervisor installation plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum InstallStep {
+    /// Copy the signed/built `bareswap-uefi.efi` binary onto the ESP.
+    CopyHypervisorEfi {
+        /// Local source artifact path.
+        source: String,
+        /// Target path on the EFI System Partition.
+        destination: String,
+    },
+    /// Create a new `Boot####` UEFI variable pointing to the ESP binary.
+    CreateBootEntry {
+        /// Allocated `Boot####` id.
+        boot_id: u16,
+        /// Human-readable boot menu label.
+        label: String,
+        /// ESP-relative path.
+        efi_path: String,
+    },
+    /// Prepend the new `Boot####` id to firmware `BootOrder`.
+    PrependBootOrder {
+        /// Resulting `BootOrder` list.
+        new_order: Vec<u16>,
+    },
+    /// Persist the [`BootBackup`] JSON so uninstall can restore `BootOrder`.
+    WriteBootBackup {
+        /// Local path where the backup JSON will be stored.
+        path: String,
+    },
+}
+
+/// Complete dry-run installation plan for UI review and execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallPlan {
+    /// `true` when there are no blocking warnings and at least one OS profile.
+    pub ready: bool,
+    /// Human-readable safety warnings / blockers (Fast Startup, shared GPU/disk).
+    pub warnings: Vec<String>,
+    /// Backup snapshot to save before modifying `BootOrder`.
+    pub backup: BootBackup,
+    /// Ordered steps that installation would execute.
+    pub steps: Vec<InstallStep>,
+}
+
+/// Complete rollback / uninstall plan derived from a saved [`BootBackup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallPlan {
+    /// Original `BootOrder` to restore in UEFI NVRAM.
+    pub restore_boot_order: Vec<u16>,
+    /// BareSwap `Boot####` entry to delete, if one was created.
+    pub delete_boot_id: Option<u16>,
+    /// ESP file to remove.
+    pub remove_efi_path: String,
+}
+
+/// Pick the lowest unused `Boot####` id (`0x0001..=0xFFFE`) not present in
+/// `current_boot_order` or `existing_boot_ids`.
+#[must_use]
+pub fn find_free_boot_id(current_boot_order: &[u16], existing_boot_ids: &[u16]) -> Option<u16> {
+    (1u16..=0xFFFE).find(|id| !current_boot_order.contains(id) && !existing_boot_ids.contains(id))
+}
+
+/// Build a side-effect-free [`InstallPlan`] for the given firmware state and
+/// [`ProfileConfig`].
+pub fn plan_install(
+    current_boot_order: &[u16],
+    existing_boot_ids: &[u16],
+    config: &ProfileConfig,
+    fast_startup_enabled: Option<bool>,
+    backup_path: &str,
+) -> Result<InstallPlan, ConfigError> {
+    let conflicts = config.validate_all()?;
+    let mut warnings = Vec::new();
+
+    if config.profiles.is_empty() {
+        warnings.push("No OS profiles configured.".into());
+    }
+    if fast_startup_enabled == Some(true) {
+        warnings.push(
+            "Windows Fast Startup (HiberbootEnabled) is enabled; disable it before installing."
+                .into(),
+        );
+    }
+    if let Some(gpu) = conflicts.shared_gpu {
+        warnings.push(format!(
+            "GPU {gpu} is assigned to both OS slots; assign exclusive GPUs or leave one unset."
+        ));
+    }
+    if !conflicts.shared_partitions.is_empty() {
+        warnings.push(format!(
+            "Shared partitions claimed by both slots: {}",
+            conflicts.shared_partitions.join(", ")
+        ));
+    }
+
+    let boot_id = find_free_boot_id(current_boot_order, existing_boot_ids).unwrap_or(0x00FF);
+    let mut new_order = Vec::with_capacity(current_boot_order.len() + 1);
+    new_order.push(boot_id);
+    for &id in current_boot_order {
+        if id != boot_id {
+            new_order.push(id);
+        }
+    }
+
+    let backup = BootBackup {
+        created_boot_id: Some(boot_id),
+        original_boot_order: current_boot_order.to_vec(),
+    };
+
+    let steps = vec![
+        InstallStep::WriteBootBackup {
+            path: backup_path.into(),
+        },
+        InstallStep::CopyHypervisorEfi {
+            source: "bareswap-uefi.efi".into(),
+            destination: BARESWAP_ESP_PATH.into(),
+        },
+        InstallStep::CreateBootEntry {
+            boot_id,
+            label: BARESWAP_BOOT_LABEL.into(),
+            efi_path: BARESWAP_ESP_PATH.into(),
+        },
+        InstallStep::PrependBootOrder { new_order },
+    ];
+
+    Ok(InstallPlan {
+        ready: warnings.is_empty(),
+        warnings,
+        backup,
+        steps,
+    })
+}
+
+/// Build an [`UninstallPlan`] that cleanly reverts an installation using its
+/// saved [`BootBackup`].
+#[must_use]
+pub fn plan_uninstall(backup: &BootBackup) -> UninstallPlan {
+    UninstallPlan {
+        restore_boot_order: backup.original_boot_order.clone(),
+        delete_boot_id: backup.created_boot_id,
+        remove_efi_path: BARESWAP_ESP_PATH.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_install_and_uninstall_plan_roundtrip() {
+        let cfg = ProfileConfig::default_demo();
+        let plan = plan_install(
+            &[0x0001, 0x0002],
+            &[0x0000, 0x0001, 0x0002],
+            &cfg,
+            Some(false),
+            "boot_backup.json",
+        )
+        .unwrap();
+
+        assert!(plan.ready);
+        assert!(plan.warnings.is_empty());
+        assert_eq!(plan.backup.created_boot_id, Some(0x0003));
+        assert_eq!(plan.backup.original_boot_order, vec![0x0001, 0x0002]);
+        assert_eq!(plan.steps.len(), 4);
+
+        let uninstall = plan_uninstall(&plan.backup);
+        assert_eq!(uninstall.delete_boot_id, Some(0x0003));
+        assert_eq!(uninstall.restore_boot_order, vec![0x0001, 0x0002]);
+    }
+
+    #[test]
+    fn fast_startup_and_shared_gpu_mark_plan_not_ready() {
+        let mut cfg = ProfileConfig::default_demo();
+        cfg.profiles[1].gpu_pcie = Some("01:00.0".into());
+
+        let plan = plan_install(&[0x0001], &[0x0001], &cfg, Some(true), "backup.json").unwrap();
+        assert!(!plan.ready);
+        assert_eq!(plan.warnings.len(), 2);
+    }
+}

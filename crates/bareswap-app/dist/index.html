@@ -84,6 +84,7 @@
     <div id="panel-settings" class="panel">
       <div id="settings-form"></div>
       <div class="actions">
+        <button class="secondary" onclick="previewInstall()">Install Plan</button>
         <button class="secondary" onclick="copyDiagnostics()">Copy Diagnostics</button>
         <button class="primary" onclick="saveSettings()">Save</button>
       </div>
@@ -94,6 +95,10 @@
       const invoke = window.__TAURI__?.core?.invoke;
       const GIB = 1024 * 1024 * 1024;
       let cachedConfig = null;
+
+      window.showHint = function (msg) {
+        document.getElementById('hint').textContent = msg;
+      };
 
       window.openTab = function (name) {
         for (const t of ['swap', 'settings']) {
@@ -220,6 +225,19 @@
               ? 'Saved with conflict warnings.'
               : 'Settings saved.';
           await refresh();
+        } catch (e) {
+          document.getElementById('hint').textContent = String(e);
+        }
+      }
+
+      async function previewInstall() {
+        if (!invoke) return;
+        try {
+          const plan = await invoke('preview_install_plan');
+          const status = plan.ready
+            ? 'Install plan ready (' + plan.steps.length + ' steps, dry-run).'
+            : 'Install blocked: ' + plan.warnings.join(' ');
+          document.getElementById('hint').textContent = status;
         } catch (e) {
           document.getElementById('hint').textContent = String(e);
         }

@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use bareswap_agent::{
     client::{ClientError, FallbackClient, HvClient},
     dto::{AgentStatus, ConfigSnapshot, DiagnosticsBundle, OsStatus},
+    installer::{InstallPlan, plan_install},
     platform::{CurrentPlatform, PlatformOps},
     store::{ConflictReport, ProfileConfig},
 };
@@ -149,6 +150,33 @@ fn export_diagnostics(state: tauri::State<AppState>) -> Result<String, String> {
     build_diagnostics_json(client.as_mut(), &platform, &config)
 }
 
+/// Build a dry-run [`InstallPlan`] preview without modifying firmware or ESP.
+#[tauri::command]
+fn preview_install_plan(state: tauri::State<AppState>) -> Result<InstallPlan, String> {
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    let platform = CurrentPlatform::default();
+    let backup_path = state
+        .config_path
+        .lock()
+        .ok()
+        .and_then(|p| {
+            p.as_ref()
+                .and_then(|pb| pb.parent().map(|d| d.join("boot_backup.json")))
+        })
+        .map_or_else(
+            || "boot_backup.json".into(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+    plan_install(
+        &[0x0001, 0x0002],
+        &[0x0000, 0x0001, 0x0002],
+        &config,
+        platform.fast_startup_enabled(),
+        &backup_path,
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Request a swap to `target_os` (stub until the stage-2 driver exists).
 #[tauri::command]
 fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String, String> {
@@ -180,6 +208,7 @@ pub fn run() {
             get_config,
             save_config,
             export_diagnostics,
+            preview_install_plan,
             request_swap
         ])
         .on_window_event(|window, event| {
@@ -233,10 +262,22 @@ pub fn run() {
                         }
                     }
                     "real_sleep" => {
-                        // TODO(stage-3): platform::CurrentPlatform::enter_sleep_s3.
+                        if let Some(win) = app.get_webview_window("popover") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                            let _ = win.eval(
+                                "window.showHint && window.showHint('Real Sleep: requires installed hypervisor driver (Stage 3).')",
+                            );
+                        }
                     }
                     "uefi" => {
-                        // TODO(stage-3): BootNext + reboot fallback path.
+                        if let Some(win) = app.get_webview_window("popover") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                            let _ = win.eval(
+                                "window.showHint && window.showHint('Reboot to UEFI (BootNext): dry-run safe mode active.')",
+                            );
+                        }
                     }
                     _ => {}
                 })

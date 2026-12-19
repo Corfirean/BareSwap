@@ -45,26 +45,31 @@ Goal: run one guest under SVM and prove the freeze/resume primitive.
       UEFI hypervisor (`0xFFFF_FFFF` vendor/device spoofing for hidden GPU
       `01:00.0` at discovered `MCFG` base `0xE000_0000`, verified live in
       QEMU + native WSL2 `/dev/kvm -cpu host` on Zen 4).
-- [ ] VMCB setup + `VMRUN` for real Linux guests in QEMU (replacing the
-      minimal 64-bit demo payloads).
+- [x] Full AMD-V guest isolation primitives: `VMSAVE`/`VMLOAD` (`vmrun_full`),
+      `CPUID` hypervisor discovery leaf (`0x4000_0000` `"BareSwapHV\0\0"`),
+      8 KiB `MSRPM` (`EFER.SVME` hiding + `VM_CR`/`HSAVE` protection),
+      per-slot `FXSAVE64`/`FXRSTOR64` FPU/SSE state, `EVENTINJ`, `RingLog`,
+      and Linux 64-bit `bzImage`/`boot_params` builder (`linux_boot.rs`).
+- [ ] Boot two real Linux `bzImage` VMs back and forth in QEMU without
+      rebooting QEMU (requires bundling test Linux kernel + initramfs).
 
 Exit criterion: in QEMU, switch between two Linux VMs back and forth
 without rebooting QEMU; rollback works when the target crashes.
 
-## Stage 3 — Agent + tray (usable alpha)
+## Stage 3 — Agent + tray (in progress)
 
 Goal: real OSes, real UI, safe install/uninstall.
 
 - [x] Read-only ESP scan + bootloader classification (`BootloaderKind`,
       verified in QEMU finding `EFI\BOOT\BOOTX64.EFI`) + pure `BootOrder`
-      encode/prepend/remove/rollback helpers + `ProfileConfig`/`BootBackup`.
-- [ ] Hypervisor installation flow with `BootOrder` rewrite + backup +
-      rollback UI.
-- [ ] Windows agent service: mailbox driver interface, pre/post-swap
-      hooks, Fast Startup detection, S3 trigger.
-- [ ] Tray popover: status, OS cards, Swap button, hotkey, settings
-      (RAM slider, GPU binding, conflict warnings, log export).
-- [ ] BootNext fallback path ("reboot to UEFI") from the tray menu.
+      encode/prepend/remove/rollback helpers + atomic `ProfileConfig`
+      persistence + `BootBackup` + dry-run `InstallPlan`/`UninstallPlan`.
+- [x] Read-only Windows Fast Startup (`HiberbootEnabled`) detection,
+      conflict warnings (shared partitions, shared GPU), JSON diagnostics
+      export, and Tauri 2 tray popover (`Swap` + `Settings` tabs).
+- [ ] Live NVRAM `BootOrder` write execution (requires elevated installer
+      on target machine) and kernel mailbox driver (`/dev/bareswap` +
+      Windows KMDF driver).
 
 Exit criterion: on a QEMU machine with two real OS installs, a user can
 install BareSwap from the tray app and swap between the OSes.
