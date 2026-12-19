@@ -22,6 +22,72 @@ pub const CPUID_LEAF_AMDAWARE: u32 = 0x8000_0000;
 pub const CPUID_LEAF_EXT_FEATURES: u32 = 0x8000_0001;
 /// CPUID leaf reporting SVM revision and sub-features in EDX.
 pub const CPUID_LEAF_SVM: u32 = 0x8000_000A;
+/// Standard hypervisor vendor CPUID leaf (`0x4000_0000`).
+pub const CPUID_LEAF_HV_VENDOR: u32 = 0x4000_0000;
+/// BareSwap hypervisor slot/mailbox discovery leaf (`0x4000_0001`).
+pub const CPUID_LEAF_HV_INFO: u32 = 0x4000_0001;
+/// CPUID leaf `0x0000_0001` ECX bit 31: running under a hypervisor.
+pub const CPUID_HYPERVISOR_PRESENT: u32 = 1 << 31;
+
+/// BareSwap 12-byte hypervisor signature `"BareSwapHV\0\0"` in `EBX:ECX:EDX`.
+pub const HV_VENDOR_EBX: u32 = u32::from_le_bytes(*b"Bare");
+/// Second 4 bytes of `"BareSwapHV\0\0"`.
+pub const HV_VENDOR_ECX: u32 = u32::from_le_bytes(*b"Swap");
+/// Third 4 bytes of `"BareSwapHV\0\0"`.
+pub const HV_VENDOR_EDX: u32 = u32::from_le_bytes(*b"HV\0\0");
+
+/// Four 32-bit registers returned by a `CPUID` query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuidResult {
+    /// `EAX` register value.
+    pub eax: u32,
+    /// `EBX` register value.
+    pub ebx: u32,
+    /// `ECX` register value.
+    pub ecx: u32,
+    /// `EDX` register value.
+    pub edx: u32,
+}
+
+/// Pure hypervisor `CPUID` filter for guest OSes.
+///
+/// - Leaf `0x0000_0001`: sets `ECX[31]` (`HYPERVISOR_PRESENT`).
+/// - Leaf `0x4000_0000`: returns max HV leaf `0x4000_0001` and `"BareSwapHV\0\0"`.
+/// - Leaf `0x4000_0001`: returns `(PROTOCOL_VERSION, active_slot, shared_pa_lo, shared_pa_hi)`.
+/// - Leaf `0x8000_0001`: masks out `ECX[2]` (`SVM`) so guests do not attempt nested SVM.
+/// - All other leaves pass through `host`.
+#[must_use]
+pub const fn filter_cpuid(
+    leaf: u32,
+    _subleaf: u32,
+    host: CpuidResult,
+    active_slot: u32,
+    shared_page_pa: u64,
+) -> CpuidResult {
+    match leaf {
+        0x0000_0001 => CpuidResult {
+            ecx: host.ecx | CPUID_HYPERVISOR_PRESENT,
+            ..host
+        },
+        CPUID_LEAF_HV_VENDOR => CpuidResult {
+            eax: CPUID_LEAF_HV_INFO,
+            ebx: HV_VENDOR_EBX,
+            ecx: HV_VENDOR_ECX,
+            edx: HV_VENDOR_EDX,
+        },
+        CPUID_LEAF_HV_INFO => CpuidResult {
+            eax: bareswap_protocol::PROTOCOL_VERSION,
+            ebx: active_slot,
+            ecx: shared_page_pa as u32,
+            edx: (shared_page_pa >> 32) as u32,
+        },
+        CPUID_LEAF_EXT_FEATURES => CpuidResult {
+            ecx: host.ecx & !ext_cpuid_ecx::SVM,
+            ..host
+        },
+        _ => host,
+    }
+}
 
 /// SVM-related MSR addresses and bit definitions (AMD APM Vol. 2 §15.30).
 pub mod msr {
@@ -91,6 +157,20 @@ pub const fn decode_svm_features(ext_ecx: u32, svm_edx: u32) -> SvmFeatures {
 pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     let r = core::arch::x86_64::__cpuid(leaf);
     (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+/// Run CPUID `(leaf, subleaf)` returning a [`CpuidResult`].
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[must_use]
+pub fn cpuid_count(leaf: u32, subleaf: u32) -> CpuidResult {
+    let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+    CpuidResult {
+        eax: r.eax,
+        ebx: r.ebx,
+        ecx: r.ecx,
+        edx: r.edx,
+    }
 }
 
 /// Query SVM support from real hardware.
@@ -174,6 +254,8 @@ pub mod vmcb_ctrl {
     /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
     pub const NRIP: usize = 0x00C8;
 
+    /// `INTERCEPT_MISC1` bit 18: intercept `cpuid`.
+    pub const INTERCEPT_CPUID: u32 = 1 << 18;
     /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
     pub const INTERCEPT_HLT: u32 = 1 << 24;
     /// `INTERCEPT_MISC1` bit 27: intercept port I/O via `IOPM`.
@@ -238,6 +320,8 @@ pub mod vmcb_state {
 pub mod exit_codes {
     /// Physical NMI intercepted.
     pub const NMI: u64 = 0x61;
+    /// Guest executed `cpuid`.
+    pub const CPUID: u64 = 0x72;
     /// Guest executed `hlt`.
     pub const HLT: u64 = 0x78;
     /// Guest executed an intercepted port I/O instruction (`in`/`out`/`ins`/`outs`).
@@ -659,10 +743,17 @@ pub const SLOT2_GUEST_CODE: [u8; 39] = [
     0xEB, 0xFD, // jmp -3 (back to hlt)
 ];
 
-/// Slot 1 guest payload using the real 4 KiB `SharedPage` mailbox (98 bytes).
+/// Slot 1 guest payload using `CPUID 0x4000_0000` discovery and the real
+/// 4 KiB `SharedPage` mailbox (110 bytes).
 ///
 /// Expects `RDX = PM1a_CNT_BLK`, `R8 = slot1_scratch`, `R10 = slot1_shared_page`.
-pub const SLOT1_MAILBOX_CODE: [u8; 98] = [
+/// Leaves `R12D = EBX` from `CPUID 0x4000_0000` (`"Bare"`).
+pub const SLOT1_MAILBOX_CODE: [u8; 110] = [
+    0x52, // push rdx (preserve PM1a_CNT_BLK across CPUID)
+    0xB8, 0x00, 0x00, 0x00, 0x40, // mov eax, 0x40000000
+    0x0F, 0xA2, // cpuid (intercepted -> "BareSwapHV\0\0")
+    0x41, 0x89, 0xDC, // mov r12d, ebx
+    0x5A, // pop rdx
     0x41, 0xC7, 0x00, 0x22, 0x22, 0x11, 0x11, // mov dword ptr [r8], 0x11112222
     0x41, 0xC7, 0x42, 0x48, 0x02, 0x00, 0x00, 0x00, // req.hypercall = REQUEST_SWAP
     0x41, 0xC7, 0x42, 0x4C, 0x02, 0x00, 0x00, 0x00, // req.target_os = 2
@@ -712,7 +803,10 @@ pub fn init_long_mode_vmcb(vmcb: &mut Vmcb, host: &HostState, guest_rip: u64, gu
     vmcb.zero();
 
     // Control area.
-    vmcb.write_u32(vmcb_ctrl::INTERCEPT_MISC1, vmcb_ctrl::INTERCEPT_HLT);
+    vmcb.write_u32(
+        vmcb_ctrl::INTERCEPT_MISC1,
+        vmcb_ctrl::INTERCEPT_CPUID | vmcb_ctrl::INTERCEPT_HLT,
+    );
     vmcb.write_u32(
         vmcb_ctrl::INTERCEPT_MISC2,
         vmcb_ctrl::INTERCEPT_VMRUN | vmcb_ctrl::INTERCEPT_VMMCALL,
@@ -1083,6 +1177,60 @@ pub unsafe fn vmrun_with_regs(vmcb_pa: u64, regs: &mut GuestRegs) {
     }
 }
 
+/// 16-byte-aligned 512-byte x87 FPU / SSE / XMM save area (`FXSAVE64`/`FXRSTOR64`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct FpuState(pub [u8; 512]);
+
+const _: () = assert!(core::mem::size_of::<FpuState>() == 512);
+const _: () = assert!(core::mem::align_of::<FpuState>() == 16);
+
+impl FpuState {
+    /// Zero-initialized save area (call [`fxsave`] to seed with valid FCW/MXCSR).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self([0; 512])
+    }
+}
+
+impl Default for FpuState {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Save x87 FPU / SSE / XMM registers into `state` (`fxsave64`).
+///
+/// # Safety
+/// Ring 0 with `CR4.OSFXSR == 1` and `CR0.EM == 0, CR0.TS == 0`.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn fxsave(state: &mut FpuState) {
+    // SAFETY: `FpuState` is 16-byte aligned and 512 bytes; caller guarantees SSE enabled.
+    unsafe {
+        core::arch::asm!(
+            "fxsave64 [{}]",
+            in(reg) state.0.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Restore x87 FPU / SSE / XMM registers from `state` (`fxrstor64`).
+///
+/// # Safety
+/// Ring 0 with `CR4.OSFXSR == 1` and valid `MXCSR` bits in `state`.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn fxrstor(state: &FpuState) {
+    // SAFETY: `FpuState` is 16-byte aligned and 512 bytes; caller guarantees valid MXCSR.
+    unsafe {
+        core::arch::asm!(
+            "fxrstor64 [{}]",
+            in(reg) state.0.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// Full AMD-V guest entry with `VMSAVE`/`VMLOAD` isolation of `FS`, `GS`,
 /// `TR`, `LDTR`, `KERNEL_GS_BASE`, and `SYSCALL`/`SYSENTER` MSRs across
 /// `guest_vmcb_pa` and `host_vmcb_pa` while `GIF=0`.
@@ -1234,5 +1382,46 @@ mod tests {
         assert_eq!(decoded_in.port, 0x03FD);
         assert!(decoded_in.is_read);
         assert_eq!(decoded_in.access_bytes, 1);
+    }
+
+    #[test]
+    fn filter_cpuid_exposes_hv_leaves_and_hides_svm() {
+        let host_leaf1 = CpuidResult {
+            eax: 0x00A6_0F12,
+            ebx: 0,
+            ecx: 0x1234_5678,
+            edx: 0xABCD_0000,
+        };
+        let r1 = filter_cpuid(0x0000_0001, 0, host_leaf1, 1, 0x0007_8000);
+        assert_ne!(r1.ecx & CPUID_HYPERVISOR_PRESENT, 0);
+        assert_eq!(r1.eax, host_leaf1.eax);
+
+        let vendor = filter_cpuid(CPUID_LEAF_HV_VENDOR, 0, CpuidResult::default(), 1, 0);
+        assert_eq!(vendor.eax, CPUID_LEAF_HV_INFO);
+        assert_eq!(vendor.ebx, HV_VENDOR_EBX);
+        assert_eq!(vendor.ecx, HV_VENDOR_ECX);
+        assert_eq!(vendor.edx, HV_VENDOR_EDX);
+
+        let info = filter_cpuid(
+            CPUID_LEAF_HV_INFO,
+            0,
+            CpuidResult::default(),
+            2,
+            0x0000_0001_0008_0000,
+        );
+        assert_eq!(info.eax, bareswap_protocol::PROTOCOL_VERSION);
+        assert_eq!(info.ebx, 2);
+        assert_eq!(info.ecx, 0x0008_0000);
+        assert_eq!(info.edx, 1);
+
+        let host_ext = CpuidResult {
+            eax: 0,
+            ebx: 0,
+            ecx: ext_cpuid_ecx::SVM | 0x20,
+            edx: 0,
+        };
+        let ext = filter_cpuid(CPUID_LEAF_EXT_FEATURES, 0, host_ext, 1, 0);
+        assert_eq!(ext.ecx & ext_cpuid_ecx::SVM, 0);
+        assert_eq!(ext.ecx & 0x20, 0x20);
     }
 }

@@ -30,6 +30,7 @@ pub mod e820;
 pub mod mailbox;
 pub mod npt;
 pub mod pcie;
+pub mod ringlog;
 pub mod slot;
 pub mod svm;
 pub mod watchdog;

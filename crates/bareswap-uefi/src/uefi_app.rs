@@ -47,8 +47,9 @@ use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
 use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, allocate_slots};
 use bareswap_hv::svm::{
-    self, GuestRegs, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP,
-    SLOT1_MAILBOX_CODE, SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes, vmcb_ctrl,
+    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, QEMU_Q35_PM1A_CNT_PORT,
+    QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE, SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes,
+    vmcb_ctrl,
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
@@ -528,12 +529,16 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb2.enable_npt(npt2.phys);
     vmcb2.enable_iopm(pages.iopm_pa);
 
-    // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) so
-    // `vmrun_full` isolates them cleanly per slot.
-    // SAFETY: ring 0, SVM enabled, `vmcb1_pa` and `vmcb2_pa` are valid 4 KiB VMCBs.
+    // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) and
+    // per-slot x87/SSE/XMM FPU state so slots are fully isolated.
+    let mut fpu1 = FpuState::zeroed();
+    let mut fpu2 = FpuState::zeroed();
+    // SAFETY: ring 0, SVM enabled, valid VMCBs, SSE/OSFXSR active in UEFI long mode.
     unsafe {
         svm::vmsave(pages.vmcb1_pa);
         svm::vmsave(pages.vmcb2_pa);
+        svm::fxsave(&mut fpu1);
+        svm::fxsave(&mut fpu2);
     }
 
     let mut regs1 = GuestRegs {
@@ -556,6 +561,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let mut watchdog = Watchdog::new(DEMO_WATCHDOG_TIMEOUT_MS);
     let mut fallback_ms = 0u64;
 
+    let mut cpuid_hv_leaf_ok = false;
     let mut npt_isolation_ok = false;
     let mut pcie_gpu_hidden_ok = false;
     let mut swap_1_to_2_ok = false;
@@ -564,10 +570,22 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let mut watchdog_rollback_ok = false;
 
     for step in 0..32u32 {
-        let (vmcb, vmcb_pa, regs, shared_page) = if active_slot == 1 {
-            (&mut *vmcb1, pages.vmcb1_pa, &mut regs1, &mut *shared1)
+        let (vmcb, vmcb_pa, regs, shared_page, shared_pa) = if active_slot == 1 {
+            (
+                &mut *vmcb1,
+                pages.vmcb1_pa,
+                &mut regs1,
+                &mut *shared1,
+                shared_1_pa,
+            )
         } else {
-            (&mut *vmcb2, pages.vmcb2_pa, &mut regs2, &mut *shared2)
+            (
+                &mut *vmcb2,
+                pages.vmcb2_pa,
+                &mut regs2,
+                &mut *shared2,
+                shared_2_pa,
+            )
         };
 
         // SAFETY: ring 0, IF=0, SVM enabled, distinct valid guest/host VMCBs.
@@ -579,6 +597,22 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let rax = vmcb.rax();
 
         match code {
+            exit_codes::CPUID => {
+                let leaf = rax as u32;
+                let subleaf = regs.rcx as u32;
+                let host_cpuid = svm::cpuid_count(leaf, subleaf);
+                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, shared_pa);
+                vmcb.set_rax(u64::from(filtered.eax));
+                regs.rbx = u64::from(filtered.ebx);
+                regs.rcx = u64::from(filtered.ecx);
+                regs.rdx = u64::from(filtered.edx);
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+                let _ = writeln!(
+                    uart,
+                    "[HV] step={step} slot {active_slot} CPUID leaf=0x{leaf:x} -> eax=0x{:x} ebx=0x{:x} ecx=0x{:x} edx=0x{:x}",
+                    filtered.eax, filtered.ebx, filtered.ecx, filtered.edx
+                );
+            }
             exit_codes::VMMCALL => {
                 let next_rip = if nrip != 0 { nrip } else { rip + 3 };
                 vmcb.set_rip(next_rip);
@@ -600,13 +634,16 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 match action {
                     MailboxAction::SwapArmed { target_slot } => {
                         pending_swap_target = Some(target_slot);
+                        if active_slot == 1 && regs.r12 == u64::from(HV_VENDOR_EBX) {
+                            cpuid_hv_leaf_ok = true;
+                        }
                         if active_slot == 2 && regs.rdi == 0xFFFF_FFFF {
                             pcie_gpu_hidden_ok = true;
                         }
                         let _ = writeln!(
                             uart,
-                            "[HV] step={step} slot {active_slot} MAILBOX REQUEST_SWAP seq={req_seq} -> slot {target_slot} (rdi=0x{:x})",
-                            regs.rdi
+                            "[HV] step={step} slot {active_slot} MAILBOX REQUEST_SWAP seq={req_seq} -> slot {target_slot} (rdi=0x{:x} r12=0x{:x})",
+                            regs.rdi, regs.r12
                         );
                     }
                     MailboxAction::None if req_hc == HYPERCALL_HEARTBEAT => {
@@ -697,6 +734,17 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     } else if prev == 2 && target == 1 {
                         swap_2_to_1_ok = true;
                     }
+                    // Swap per-slot x87/SSE/XMM FPU state across slots.
+                    // SAFETY: ring 0, OSFXSR enabled, both FpuStates seeded via `fxsave`.
+                    unsafe {
+                        if prev == 1 && target == 2 {
+                            svm::fxsave(&mut fpu1);
+                            svm::fxrstor(&fpu2);
+                        } else if prev == 2 && target == 1 {
+                            svm::fxsave(&mut fpu2);
+                            svm::fxrstor(&fpu1);
+                        }
+                    }
                     active_slot = target;
                     let next_vmcb = if active_slot == 1 {
                         &mut *vmcb1
@@ -747,13 +795,19 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                             uart,
                             "[HV] step={step} WATCHDOG EXPIRED at real t={now_ms}ms (slot {failed_slot} hung) -> rolling back to slot {rollback_to}!"
                         );
+                        // SAFETY: ring 0, OSFXSR enabled, both FpuStates seeded via `fxsave`.
+                        unsafe {
+                            svm::fxsave(&mut fpu2);
+                            svm::fxrstor(&fpu1);
+                        }
                         active_slot = rollback_to;
                         vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
                     } else {
                         let _ = writeln!(uart, "[HV] ERROR: PM Timer watchdog poll timed out");
                         return;
                     }
-                } else if npt_isolation_ok
+                } else if cpuid_hv_leaf_ok
+                    && npt_isolation_ok
                     && pcie_gpu_hidden_ok
                     && swap_1_to_2_ok
                     && swap_2_to_1_ok
@@ -762,13 +816,13 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 {
                     let _ = writeln!(
                         uart,
-                        "[HV] FULL DEMO OK (ACPI + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
+                        "[HV] FULL DEMO OK (ACPI + CPUID + FPU + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
                     );
                     return;
                 } else {
                     let _ = writeln!(
                         uart,
-                        "[HV] ERROR: incomplete milestones npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
+                        "[HV] ERROR: incomplete milestones cpuid={cpuid_hv_leaf_ok} npt={npt_isolation_ok} gpu={pcie_gpu_hidden_ok} s12={swap_1_to_2_ok} s21={swap_2_to_1_ok} ram={slot1_ram_preserved_ok} wd={watchdog_rollback_ok}"
                     );
                     return;
                 }
