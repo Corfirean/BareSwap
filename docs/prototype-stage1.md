@@ -27,8 +27,11 @@ console.
 # from the repository root (Windows PowerShell)
 .\proto\stage1\run-qemu.ps1
 
-# decode AMD SVM features under TCG
+# decode AMD SVM + NPT under software TCG
 .\proto\stage1\run-qemu.ps1 -Cpu EPYC
+
+# native hardware nested SVM + NPT + NRIPS via WSL2 /dev/kvm
+.\proto\stage1\run-qemu.ps1 -Kvm
 ```
 
 The script:

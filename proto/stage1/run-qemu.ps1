@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Stage-1 QEMU prototype: build bareswap-uefi, pack it into a FAT16 MBR ESP
+# Stage-1/2 QEMU prototype: build bareswap-uefi, pack it into a FAT16 MBR ESP
 # image and boot it under OVMF with serial output on stdio.
 #
 # Prerequisites (see docs/prototype-stage1.md):
-#   - qemu-system-x86_64 installed (winget install SoftwareFreedomConservancy.QEMU)
+#   - Windows TCG mode: qemu-system-x86_64 (winget install SoftwareFreedomConservancy.QEMU)
+#   - WSL2 KVM mode (-Kvm): WSL2 with /dev/kvm and qemu-system-x86 installed
 #   - OVMF_CODE.fd and OVMF_VARS.fd in proto\stage1\ovmf\
 #
 # Usage:
-#   .\proto\stage1\run-qemu.ps1            # build (incremental) + boot (serial console)
-#   .\proto\stage1\run-qemu.ps1 -Cpu EPYC  # boot with AMD EPYC CPU (tests SVM CPUID decode)
+#   .\proto\stage1\run-qemu.ps1            # build + boot on Windows QEMU (TCG)
+#   .\proto\stage1\run-qemu.ps1 -Cpu EPYC  # boot with AMD EPYC CPU (TCG SVM+NPT)
+#   .\proto\stage1\run-qemu.ps1 -Kvm       # boot via WSL2 /dev/kvm (-cpu host, native nested SVM)
 #   .\proto\stage1\run-qemu.ps1 -Gui       # open QEMU graphical window too
 #   .\proto\stage1\run-qemu.ps1 -Rebuild   # force-rebuild the ESP tool
 
@@ -18,6 +20,8 @@ param(
     [string]$OvmfCode = (Join-Path $PSScriptRoot 'ovmf\OVMF_CODE.fd'),
     [string]$OvmfVars = (Join-Path $PSScriptRoot 'ovmf\OVMF_VARS.fd'),
     [string]$Cpu = '',
+    [string]$WslDistro = '',
+    [switch]$Kvm,
     [switch]$Gui,
     [switch]$Rebuild
 )
@@ -55,7 +59,47 @@ Write-Host '==> packing ESP image'
 & $MkespExe $EspImg $EfiPath
 if ($LASTEXITCODE -ne 0) { throw 'mkesp failed' }
 
-# 4) Check QEMU + OVMF availability.
+if (-not (Test-Path $OvmfCode)) {
+    throw "OVMF firmware not found at $OvmfCode. See docs/prototype-stage1.md for download instructions."
+}
+if (-not (Test-Path $OvmfVars)) {
+    throw "OVMF_VARS.fd not found at $OvmfVars. See docs/prototype-stage1.md."
+}
+
+# 4) Fresh NVRAM copy every run => OVMF loads \EFI\BOOT\BOOTX64.EFI cleanly.
+$Nvram = Join-Path $WorkDir 'OVMF_VARS.fd'
+Copy-Item $OvmfVars $Nvram -Force
+
+if ($Kvm) {
+    function Convert-ToWslPath([string]$WinPath) {
+        $full = (Resolve-Path $WinPath).Path
+        $drive = $full.Substring(0, 1).ToLowerInvariant()
+        $rest = $full.Substring(2).Replace('\', '/')
+        return "/mnt/$drive$rest"
+    }
+
+    $WslCode = Convert-ToWslPath $OvmfCode
+    $WslNvram = Convert-ToWslPath $Nvram
+    $WslEsp = Convert-ToWslPath $EspImg
+    $KvmCpu = if ($Cpu) { $Cpu } else { 'host' }
+    $DisplayFlag = if ($Gui) { '-serial mon:stdio' } else { '-nographic' }
+
+    $QemuCmdLine = "qemu-system-x86_64 -enable-kvm -machine q35 -m 256M -cpu $KvmCpu " +
+        "-drive if=pflash,format=raw,readonly=on,file='$WslCode' " +
+        "-drive if=pflash,format=raw,file='$WslNvram' " +
+        "-drive format=raw,file='$WslEsp' " +
+        "-net none $DisplayFlag"
+
+    $WslArgs = @()
+    if ($WslDistro) { $WslArgs += @('-d', $WslDistro) }
+    $WslArgs += @('--', 'sg', 'kvm', '-c', $QemuCmdLine)
+
+    Write-Host '==> booting QEMU via WSL2 /dev/kvm (Ctrl-A then X to quit)'
+    & wsl @WslArgs
+    exit $LASTEXITCODE
+}
+
+# 5) Windows native QEMU (TCG).
 $QemuCmd = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
 $QemuExe = if ($QemuCmd) {
     $QemuCmd.Source
@@ -71,17 +115,6 @@ qemu-system-x86_64 not found on PATH or standard install locations.
 Install QEMU (`winget install SoftwareFreedomConservancy.QEMU`) and retry.
 '@
 }
-if (-not (Test-Path $OvmfCode)) {
-    throw "OVMF firmware not found at $OvmfCode. See docs/prototype-stage1.md for download instructions."
-}
-if (-not (Test-Path $OvmfVars)) {
-    throw "OVMF_VARS.fd not found at $OvmfVars. See docs/prototype-stage1.md."
-}
-
-# 5) Boot. Fresh NVRAM copy every run => OVMF falls back to removable
-#    media boot and loads \EFI\BOOT\BOOTX64.EFI automatically.
-$Nvram = Join-Path $WorkDir 'OVMF_VARS.fd'
-Copy-Item $OvmfVars $Nvram -Force
 
 $QemuArgs = @(
     '-machine', 'q35',
