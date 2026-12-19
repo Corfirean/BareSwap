@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Automated QEMU/OVMF end-to-end verification test for BareSwap UEFI hypervisor.
+# Builds bareswap-uefi.efi, packs esp.img, boots QEMU/OVMF headlessly, and
+# asserts every required Stage 1 + Stage 2 milestone in the COM1 serial log.
+
+[CmdletBinding()]
+param(
+    [int]$TimeoutSeconds = 15,
+    [string]$QemuBin = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$WorkDir  = Join-Path $PSScriptRoot "work"
+$OvmfDir  = Join-Path $PSScriptRoot "ovmf"
+$OvmfCode = Join-Path $OvmfDir "OVMF_CODE.fd"
+$OvmfVarsSrc = Join-Path $OvmfDir "OVMF_VARS.fd"
+$OvmfVars = Join-Path $WorkDir "OVMF_VARS.fd"
+$EfiSrc   = Join-Path $RepoRoot "target\x86_64-unknown-uefi\release\bareswap-uefi.efi"
+$EfiDst   = Join-Path $WorkDir "BOOTX64.EFI"
+$EspImg   = Join-Path $WorkDir "esp.img"
+$MkEspExe = Join-Path $WorkDir "mkesp.exe"
+$MkEspSrc = Join-Path $PSScriptRoot "mkesp.rs"
+$SerialLog = Join-Path $WorkDir "serial_e2e_test.log"
+
+if (-not (Test-Path $QemuBin)) {
+    throw "QEMU binary not found at $QemuBin"
+}
+if (-not (Test-Path $OvmfCode) -or -not (Test-Path $OvmfVarsSrc)) {
+    throw "OVMF firmware missing in $OvmfDir"
+}
+
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+
+Write-Host "[1/4] Building bareswap-uefi (release, x86_64-unknown-uefi)..."
+Push-Location $RepoRoot
+try {
+    cargo build --release -p bareswap-uefi --target x86_64-unknown-uefi
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+} finally {
+    Pop-Location
+}
+
+if (-not (Test-Path $MkEspExe)) {
+    Write-Host "[2/4] Building mkesp helper..."
+    rustc -O $MkEspSrc -o $MkEspExe
+    if ($LASTEXITCODE -ne 0) { throw "rustc mkesp failed" }
+}
+
+Write-Host "[2/4] Packing FAT16 ESP image..."
+Copy-Item $EfiSrc $EfiDst -Force
+& $MkEspExe $EspImg $EfiDst
+if ($LASTEXITCODE -ne 0) { throw "mkesp failed" }
+Copy-Item $OvmfVarsSrc $OvmfVars -Force
+Remove-Item $SerialLog -ErrorAction SilentlyContinue
+
+Write-Host "[3/4] Booting QEMU/OVMF (timeout ${TimeoutSeconds}s)..."
+$proc = Start-Process -FilePath $QemuBin -ArgumentList @(
+    "-machine", "q35",
+    "-m", "256M",
+    "-cpu", "EPYC",
+    "-nographic",
+    "-no-reboot",
+    "-drive", "if=pflash,format=raw,readonly=on,file=$OvmfCode",
+    "-drive", "if=pflash,format=raw,file=$OvmfVars",
+    "-drive", "format=raw,file=$EspImg",
+    "-serial", "file:$SerialLog",
+    "-monitor", "none"
+) -PassThru -NoNewWindow
+
+$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$doneMarker = "FULL DEMO OK"
+while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 300
+    if ((Test-Path $SerialLog) -and ((Get-Content $SerialLog -Raw -ErrorAction SilentlyContinue) -match $doneMarker)) {
+        break
+    }
+}
+if (-not $proc.HasExited) {
+    Stop-Process -Id $proc.Id -Force
+}
+
+if (-not (Test-Path $SerialLog)) {
+    throw "Serial log was not created: $SerialLog"
+}
+
+$logText = Get-Content $SerialLog -Raw
+Remove-Item $SerialLog -ErrorAction SilentlyContinue
+
+Write-Host "[4/4] Checking required milestones..."
+$required = @(
+    "\[COM1\] 16550 UART initialized",
+    "cpu svm=true npt=true",
+    "BootOrder \(\d+ entries\):",
+    "\[ESP\] found EFI\\BOOT\\BOOTX64\.EFI",
+    "\[HV\] ACPI: RSDP=0x[0-9a-f]+ PM1a=0x604 PM_TMR=0x608 \(24-bit\) S3_SLP_TYP=1 MCFG=0xe0000000",
+    "\[HV\] SVM enabled",
+    "CPUID leaf=0x40000000 -> eax=0x40000001 ebx=0x65726142 ecx=0x70617753 edx=0x5648",
+    "RDMSR 0xc0000080 -> 0xd00 \(SVME hidden\)",
+    "NPT isolation OK: slot 2 blocked from slot 1",
+    "PCIe ECAM filter OK: hid GPU 01:00\.0 at PA 0xe0100000 -> spoofed 0xffffffff",
+    "sentinel=0x11112222 \(RAM preserved!\)",
+    "WATCHDOG EXPIRED at real t=\d+ms \(slot 2 hung\) -> rolling back to slot 1!",
+    "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!"
+)
+
+$missing = @()
+foreach ($pattern in $required) {
+    if ($logText -notmatch $pattern) {
+        $missing += $pattern
+    }
+}
+
+if ($missing.Count -gt 0) {
+    Write-Host "--- SERIAL LOG ---"
+    Write-Host $logText
+    Write-Host "--- MISSING ASSERTIONS ---"
+    $missing | ForEach-Object { Write-Host "  MISSING: $_" }
+    exit 1
+}
+
+Write-Host "PASS: all $($required.Count)/$($required.Count) live QEMU/OVMF hypervisor assertions succeeded!"
+exit 0
