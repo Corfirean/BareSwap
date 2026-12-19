@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use bareswap_agent::{
-    client::{ClientError, FallbackClient, HvClient},
+    client::{ClientError, HvClient, auto_client},
     dto::{AgentStatus, ConfigSnapshot, DiagnosticsBundle, OsStatus},
     installer::{InstallPlan, plan_install},
     platform::{CurrentPlatform, PlatformOps},
@@ -37,7 +37,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            client: Mutex::new(Box::new(FallbackClient)),
+            client: Mutex::new(auto_client()),
             config: Mutex::new(ProfileConfig::default_demo()),
             config_path: Mutex::new(None),
         }
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn fallback_status_marks_inactive_os_cold() {
-        let mut client = FallbackClient;
+        let mut client = bareswap_agent::client::FallbackClient;
         let platform = bareswap_agent::platform::UnsupportedPlatform;
         let cfg = ProfileConfig::default_demo();
         let status = build_status(&mut client, &platform, &cfg);
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn diagnostics_bundle_contains_protocol_and_profiles() {
-        let mut client = FallbackClient;
+        let mut client = bareswap_agent::client::FallbackClient;
         let platform = bareswap_agent::platform::UnsupportedPlatform;
         let cfg = ProfileConfig::default_demo();
         let json = build_diagnostics_json(&mut client, &platform, &cfg).unwrap();

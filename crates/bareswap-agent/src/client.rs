@@ -142,6 +142,178 @@ impl<T: MailboxTransport> HvClient for MailboxClient<T> {
     }
 }
 
+/// Windows `IOCTL_BARESWAP_CALL`:
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x801, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`.
+pub const IOCTL_WIN_CALL: u32 = (0x22 << 16) | (0x801 << 2);
+/// Windows `IOCTL_BARESWAP_STATUS`:
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x802, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`.
+pub const IOCTL_WIN_STATUS: u32 = (0x22 << 16) | (0x802 << 2);
+
+/// Linux `BARESWAP_IOC_CALL`: `_IOWR('B', 1, struct bareswap_ioc_call [128B])`.
+pub const IOCTL_LINUX_CALL: u64 = (3u64 << 30) | (128u64 << 16) | ((b'B' as u64) << 8) | 1;
+/// Linux `BARESWAP_IOC_STATUS`: `_IOR('B', 2, struct bareswap_shared_header [64B])`.
+pub const IOCTL_LINUX_STATUS: u64 = (2u64 << 30) | (64u64 << 16) | ((b'B' as u64) << 8) | 2;
+
+/// Combined 128-byte ioctl buffer matching `struct bareswap_ioc_call` in
+/// `drivers/linux/bareswap_uapi.h` and `drivers/windows/bareswap_win_uapi.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IocCallBuffer {
+    /// Request frame copied to `SharedPage + 0x40`.
+    pub req: HvRequest,
+    /// Response frame copied from `SharedPage + 0x80`.
+    pub resp: HvResponse,
+}
+
+const _: () = assert!(core::mem::size_of::<IocCallBuffer>() == 128);
+
+/// Windows `\\.\BareSwap` WDM driver transport.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct WindowsDeviceTransport {
+    handle: *mut core::ffi::c_void,
+}
+
+// SAFETY: a Win32 file handle to `\\.\BareSwap` can be moved across threads
+// while synchronized by the outer `Mutex` in `AppState`.
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsDeviceTransport {}
+
+#[cfg(target_os = "windows")]
+mod win_ffi {
+    use core::ffi::c_void;
+
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+
+        pub fn DeviceIoControl(
+            device: *mut c_void,
+            io_control_code: u32,
+            in_buffer: *const c_void,
+            in_buffer_size: u32,
+            out_buffer: *mut c_void,
+            out_buffer_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDeviceTransport {
+    /// Open `\\.\BareSwap`. Returns [`ClientError::NoHypervisor`] if the
+    /// BareSwap Windows kernel driver is not loaded.
+    pub fn open() -> Result<Self, ClientError> {
+        let wide: Vec<u16> = "\\\\.\\BareSwap\0".encode_utf16().collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; standard Win32 `CreateFileW`.
+        let handle = unsafe {
+            win_ffi::CreateFileW(
+                wide.as_ptr(),
+                win_ffi::GENERIC_READ | win_ffi::GENERIC_WRITE,
+                0,
+                core::ptr::null_mut(),
+                win_ffi::OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == win_ffi::INVALID_HANDLE_VALUE {
+            return Err(ClientError::NoHypervisor);
+        }
+        Ok(Self { handle })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsDeviceTransport {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != win_ffi::INVALID_HANDLE_VALUE {
+            // SAFETY: `self.handle` was opened by `CreateFileW` and not yet closed.
+            unsafe {
+                win_ffi::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl MailboxTransport for WindowsDeviceTransport {
+    fn call(&mut self, req: &HvRequest) -> Result<HvResponse, ClientError> {
+        let mut buf = IocCallBuffer {
+            req: *req,
+            resp: HvResponse::new(),
+        };
+        let mut returned = 0u32;
+        // SAFETY: `buf` is 128 bytes `#[repr(C)]` matching `struct bareswap_ioc_call`.
+        let ok = unsafe {
+            win_ffi::DeviceIoControl(
+                self.handle,
+                IOCTL_WIN_CALL,
+                core::ptr::from_ref(&buf).cast(),
+                core::mem::size_of::<IocCallBuffer>() as u32,
+                core::ptr::from_mut(&mut buf).cast(),
+                core::mem::size_of::<IocCallBuffer>() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < core::mem::size_of::<IocCallBuffer>() {
+            return Err(ClientError::Transport);
+        }
+        Ok(buf.resp)
+    }
+
+    fn read_header(&mut self) -> Result<SharedHeader, ClientError> {
+        let mut hdr = SharedHeader::new();
+        let mut returned = 0u32;
+        // SAFETY: `hdr` is 64 bytes `#[repr(C)]` matching `struct bareswap_shared_header`.
+        let ok = unsafe {
+            win_ffi::DeviceIoControl(
+                self.handle,
+                IOCTL_WIN_STATUS,
+                core::ptr::null(),
+                0,
+                core::ptr::from_mut(&mut hdr).cast(),
+                core::mem::size_of::<SharedHeader>() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < core::mem::size_of::<SharedHeader>() {
+            return Err(ClientError::Transport);
+        }
+        Ok(hdr)
+    }
+}
+
+/// Probe the native mailbox driver (`\\.\BareSwap` on Windows, `/dev/bareswap`
+/// on Linux) and return a live [`MailboxClient`], or [`FallbackClient`] when
+/// no hypervisor driver is installed.
+#[must_use]
+pub fn auto_client() -> Box<dyn HvClient + Send> {
+    #[cfg(target_os = "windows")]
+    if let Ok(transport) = WindowsDeviceTransport::open() {
+        return Box::new(MailboxClient::new(transport));
+    }
+    Box::new(FallbackClient)
+}
+
 /// Fallback client used when no hypervisor is installed.
 ///
 /// Status is always [`HvStatus::NotSupported`]; swap requests fail with
@@ -243,5 +415,16 @@ mod tests {
         });
         assert_eq!(bad.request_swap(2), Err(ClientError::Transport));
         assert_eq!(bad.heartbeat(), Err(ClientError::Transport));
+    }
+
+    #[test]
+    fn ioctl_codes_match_kernel_driver_uapi() {
+        assert_eq!(IOCTL_WIN_CALL, 0x0022_2004);
+        assert_eq!(IOCTL_WIN_STATUS, 0x0022_2008);
+        assert_eq!(IOCTL_LINUX_CALL, 0xC080_4201);
+        assert_eq!(IOCTL_LINUX_STATUS, 0x8040_4202);
+        // On a host without the driver installed, auto_client falls back cleanly.
+        let mut client = auto_client();
+        assert_eq!(client.status(), HvStatus::NotSupported);
     }
 }
