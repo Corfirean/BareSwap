@@ -46,6 +46,7 @@ typedef uint64_t __u64;
 #define BARESWAP_HC_THAW          5U
 #define BARESWAP_HC_ROLLBACK      6U
 #define BARESWAP_HC_LOG           7U
+#define BARESWAP_HC_READ_LOG      8U
 
 /* Status codes (HvStatus — matches crates/bareswap-protocol/src/status.rs) */
 #define BARESWAP_STATUS_OK                0U

@@ -34,10 +34,11 @@ typedef uint64_t bareswap_u64;
 #define BARESWAP_VENDOR_ECX       0x70617753U /* "Swap" */
 #define BARESWAP_VENDOR_EDX       0x00005648U /* "HV\0\0" */
 
+/* DRV-01: require read+write access for hypercalls and read access for status. */
 #define IOCTL_BARESWAP_CALL \
-	CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+	CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_BARESWAP_STATUS \
-	CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+	CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 __declspec(align(64)) struct bareswap_shared_header {
 	bareswap_u32 magic;

@@ -10,6 +10,7 @@
  */
 
 #include <ntddk.h>
+#include <wdmsec.h>
 #include <intrin.h>
 
 #include "bareswap_win_uapi.h"
@@ -175,14 +176,21 @@ NTSTATUS DriverEntry(
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
+	/* DRV-01: restrict device access to SYSTEM and built-in Administrators only. */
+	static const GUID BARESWAP_DEV_CLASS_GUID =
+		{ 0x8b4a1e20, 0x7c3f, 0x4d9a, { 0x9e, 0x11, 0x52, 0x41, 0x53, 0x57, 0x41, 0x50 } };
+	DECLARE_CONST_UNICODE_STRING(sddlAdminOnly, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+
 	RtlInitUnicodeString(&devName, BARESWAP_DEVICE_NAME);
-	status = IoCreateDevice(
+	status = IoCreateDeviceSecure(
 		DriverObject,
 		sizeof(BARESWAP_DEV_EXT),
 		&devName,
 		FILE_DEVICE_UNKNOWN,
 		FILE_DEVICE_SECURE_OPEN,
 		FALSE,
+		&sddlAdminOnly,
+		&BARESWAP_DEV_CLASS_GUID,
 		&devObj);
 	if (!NT_SUCCESS(status)) {
 		MmUnmapIoSpace(sharedVa, PAGE_SIZE);

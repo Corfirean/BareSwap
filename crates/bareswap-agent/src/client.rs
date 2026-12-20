@@ -104,6 +104,17 @@ impl<T: MailboxTransport> MailboxClient<T> {
         Ok(hdr)
     }
 
+    /// Resynchronize `next_seq` from the hypervisor `SharedHeader::heartbeat_seq`
+    /// so an agent restart never replays a stale sequence number (HV-15).
+    pub fn sync_seq_from_header(&mut self) -> Result<(), ClientError> {
+        let hdr = self.read_header()?;
+        if hdr.heartbeat_seq != 0 {
+            let next = hdr.heartbeat_seq.wrapping_add(1);
+            self.next_seq = if next == 0 { 1 } else { next };
+        }
+        Ok(())
+    }
+
     fn alloc_seq(&mut self) -> u32 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -135,6 +146,9 @@ impl<T: MailboxTransport> HvClient for MailboxClient<T> {
     }
 
     fn heartbeat(&mut self) -> Result<(), ClientError> {
+        if self.next_seq == 1 {
+            let _ = self.sync_seq_from_header();
+        }
         match self.send(HYPERCALL_HEARTBEAT, SLOT_NONE)? {
             HvStatus::Ok => Ok(()),
             _ => Err(ClientError::Transport),
@@ -143,11 +157,11 @@ impl<T: MailboxTransport> HvClient for MailboxClient<T> {
 }
 
 /// Windows `IOCTL_BARESWAP_CALL`:
-/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x801, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`.
-pub const IOCTL_WIN_CALL: u32 = (0x22 << 16) | (0x801 << 2);
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x801, METHOD_BUFFERED=0, FILE_READ_ACCESS|FILE_WRITE_ACCESS=3)` (DRV-01).
+pub const IOCTL_WIN_CALL: u32 = (0x22 << 16) | (3 << 14) | (0x801 << 2);
 /// Windows `IOCTL_BARESWAP_STATUS`:
-/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x802, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`.
-pub const IOCTL_WIN_STATUS: u32 = (0x22 << 16) | (0x802 << 2);
+/// `CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x802, METHOD_BUFFERED=0, FILE_READ_ACCESS=1)` (DRV-01).
+pub const IOCTL_WIN_STATUS: u32 = (0x22 << 16) | (1 << 14) | (0x802 << 2);
 
 /// Linux `BARESWAP_IOC_CALL`: `_IOWR('B', 1, struct bareswap_ioc_call [128B])`.
 pub const IOCTL_LINUX_CALL: u64 = (3u64 << 30) | (128u64 << 16) | ((b'B' as u64) << 8) | 1;
@@ -495,8 +509,9 @@ mod tests {
 
     #[test]
     fn ioctl_codes_match_kernel_driver_uapi() {
-        assert_eq!(IOCTL_WIN_CALL, 0x0022_2004);
-        assert_eq!(IOCTL_WIN_STATUS, 0x0022_2008);
+        // DRV-01: FILE_READ_ACCESS|FILE_WRITE_ACCESS (3<<14) for CALL, FILE_READ_ACCESS (1<<14) for STATUS.
+        assert_eq!(IOCTL_WIN_CALL, 0x0022_E004);
+        assert_eq!(IOCTL_WIN_STATUS, 0x0022_6008);
         assert_eq!(IOCTL_LINUX_CALL, 0xC080_4201);
         assert_eq!(IOCTL_LINUX_STATUS, 0x8040_4202);
         // On a host without the driver installed, auto_client falls back cleanly.

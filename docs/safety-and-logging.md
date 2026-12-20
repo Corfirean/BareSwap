@@ -53,10 +53,10 @@ across all supported v1 OS combinations (**Windows + Linux**,
   - PCIe ECAM hidden BDFs (GPU + NVMe controllers)
   - Every `REQUEST_SWAP`, fake-S3 intercept, FPU/VMCB switch,
     `HEARTBEAT`, `#NPF` violation, and `WATCHDOG ROLLBACK`.
-- **Guest Readout**: New protocol hypercall `HYPERCALL_READ_LOG` (`id = 5`,
-  `arg0 = byte_offset`, `arg1 = max_len`) copies up to 48 bytes per call
-  (or into the `SharedPage` log window) so the guest agent can persist
-  the hypervisor log after every swap or rollback.
+- **Guest Readout**: Protocol hypercall `HYPERCALL_READ_LOG` (`id = 8`)
+  copies the newest hypervisor log bytes directly into the `SharedPage`
+  log window (4-byte little-endian length prefix + UTF-8 payload) so the
+  guest agent can persist the hypervisor log after every swap or rollback.
 - **On-Screen Fallback**: Fatal UEFI/HV errors always render onto the
   GOP framebuffer console (`FbConsole`) with a red status bar.
 
