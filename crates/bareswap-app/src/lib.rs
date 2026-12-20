@@ -21,7 +21,7 @@ use bareswap_agent::{
     store::{ConflictReport, ProfileConfig},
 };
 use tauri::{
-    Manager, PhysicalPosition,
+    Manager,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -308,19 +308,7 @@ fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String,
         .map_err(|err: ClientError| err.to_string())
 }
 
-/// Position the popover window near the tray click position (clamped above
-/// negative coordinates).
-fn position_popover(win: &tauri::WebviewWindow, click: PhysicalPosition<f64>) {
-    if let Ok(size) = win.outer_size() {
-        let w = i32::try_from(size.width).unwrap_or(340);
-        let h = i32::try_from(size.height).unwrap_or(250);
-        let x = (click.x as i32 - w / 2).max(0);
-        let y = (click.y as i32 - h - 8).max(0);
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-    }
-}
-
-/// Run the tray application (blocking).
+/// Run the desktop + tray application (blocking).
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -334,13 +322,6 @@ pub fn run() {
             get_swap_events,
             request_swap
         ])
-        .on_window_event(|window, event| {
-            // Hide the popover when it loses focus (spec §4: compact popover).
-            if let (true, tauri::WindowEvent::Focused(false)) = (window.label() == "popover", event)
-            {
-                let _ = window.hide();
-            }
-        })
         .setup(|app| {
             // Load persisted profiles from app config dir if present.
             if let Ok(dir) = app.path().app_config_dir() {
@@ -378,14 +359,15 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "settings" => {
-                        if let Some(win) = app.get_webview_window("popover") {
+                        if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
+                            let _ = win.unminimize();
                             let _ = win.set_focus();
-                            let _ = win.eval("window.openTab && window.openTab('settings')");
+                            let _ = win.eval("window.openTab && window.openTab('slots')");
                         }
                     }
                     "real_sleep" => {
-                        if let Some(win) = app.get_webview_window("popover") {
+                        if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();
                             let _ = win.eval(
@@ -394,7 +376,7 @@ pub fn run() {
                         }
                     }
                     "uefi" => {
-                        if let Some(win) = app.get_webview_window("popover") {
+                        if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();
                             let _ = win.eval(
@@ -405,24 +387,18 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    // Toggle the popover on left mouse button release.
                     if let (
                         Some(win),
                         TrayIconEvent::Click {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
-                            position,
                             ..
                         },
-                    ) = (tray.app_handle().get_webview_window("popover"), event)
+                    ) = (tray.app_handle().get_webview_window("main"), event)
                     {
-                        if win.is_visible().unwrap_or(false) {
-                            let _ = win.hide();
-                        } else {
-                            position_popover(&win, position);
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
                     }
                 })
                 .build(app)?;

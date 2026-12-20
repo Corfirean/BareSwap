@@ -10,16 +10,18 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "label": "popover",
+        "label": "main",
         "title": "BareSwap",
-        "width": 360,
-        "height": 340,
-        "visible": false,
-        "decorations": false,
-        "alwaysOnTop": true,
-        "resizable": false,
-        "skipTaskbar": true,
-        "shadow": false
+        "width": 520,
+        "height": 640,
+        "minWidth": 460,
+        "minHeight": 540,
+        "visible": true,
+        "center": true,
+        "decorations": true,
+        "alwaysOnTop": false,
+        "resizable": true,
+        "skipTaskbar": false
       }
     ],
     "security": {
