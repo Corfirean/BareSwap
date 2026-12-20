@@ -204,6 +204,21 @@ pub fn parse_linux_esp_rw(proc_mounts: &str) -> bool {
     false
 }
 
+/// Pure command specification for Windows S3 sleep entry (`SetSuspendState`).
+#[must_use]
+pub const fn windows_s3_sleep_command() -> (&'static str, &'static [&'static str]) {
+    ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"])
+}
+
+/// Pure command specification for Windows UEFI firmware reboot.
+#[must_use]
+pub const fn windows_reboot_fw_command() -> (&'static str, &'static [&'static str]) {
+    ("shutdown.exe", &["/r", "/fw", "/t", "0"])
+}
+
+/// Linux sysfs power state path used to trigger ACPI S3 (`"mem"`).
+pub const LINUX_SYS_POWER_STATE: &str = "/sys/power/state";
+
 /// Windows implementation (stage 3).
 #[derive(Debug, Default)]
 pub struct Windows;
@@ -234,19 +249,68 @@ impl PlatformOps for Windows {
     }
 
     fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
-        // TODO(stage-3): SetSystemPowerState / SetSuspendState with the
-        // hypervisor mailbox armed beforehand.
-        Err(PlatformError::NotImplemented)
+        #[cfg(windows)]
+        {
+            let (bin, args) = windows_s3_sleep_command();
+            let status = std::process::Command::new(bin)
+                .args(args)
+                .status()
+                .map_err(|_| PlatformError::Io)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::PermissionDenied)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn reboot_to_firmware(&self) -> Result<(), PlatformError> {
-        // TODO(stage-3): BootNext variable write + shutdown /r /fw /t 0.
-        Err(PlatformError::NotImplemented)
+        #[cfg(windows)]
+        {
+            let (bin, args) = windows_reboot_fw_command();
+            let status = std::process::Command::new(bin)
+                .args(args)
+                .status()
+                .map_err(|_| PlatformError::Io)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::PermissionDenied)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn sync_filesystems(&self) -> Result<(), PlatformError> {
-        // TODO(stage-3): FlushFileBuffers on volumes + `sync` equivalent.
-        Err(PlatformError::NotImplemented)
+        #[cfg(windows)]
+        {
+            // Flush mounted fixed-drive write caches via PowerShell Storage cmdlet.
+            let status = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue }",
+                ])
+                .status()
+                .map_err(|_| PlatformError::Io)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::PermissionDenied)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn hibernation_enabled(&self) -> Option<bool> {
@@ -319,20 +383,57 @@ impl PlatformOps for Linux {
     }
 
     fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
-        // TODO(stage-4): write "mem" to /sys/power/state after arming the
-        // hypervisor mailbox (same protocol as Windows S3).
-        Err(PlatformError::NotImplemented)
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(LINUX_SYS_POWER_STATE, b"mem").map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    PlatformError::PermissionDenied
+                } else {
+                    PlatformError::Io
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn reboot_to_firmware(&self) -> Result<(), PlatformError> {
-        // TODO(stage-4): efibootmgr --boot-next + reboot, or WriteVariable
-        // through the kernel EFI variable interface.
-        Err(PlatformError::NotImplemented)
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("systemctl")
+                .args(["reboot", "--firmware-setup"])
+                .status()
+                .map_err(|_| PlatformError::Io)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::PermissionDenied)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn sync_filesystems(&self) -> Result<(), PlatformError> {
-        // TODO(stage-4): sync(2) via libc.
-        Err(PlatformError::NotImplemented)
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("sync")
+                .status()
+                .map_err(|_| PlatformError::Io)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::Io)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
     }
 
     fn s3_sleep_supported(&self) -> Option<bool> {
@@ -400,11 +501,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_stubs_report_not_implemented() {
-        let w = Windows;
-        assert_eq!(w.enter_sleep_s3(), Err(PlatformError::NotImplemented));
-        assert_eq!(w.reboot_to_firmware(), Err(PlatformError::NotImplemented));
-        assert_eq!(w.sync_filesystems(), Err(PlatformError::NotImplemented));
+    fn windows_command_builders_are_well_formed() {
+        let (sleep_bin, sleep_args) = windows_s3_sleep_command();
+        assert_eq!(sleep_bin, "rundll32.exe");
+        assert!(sleep_args.iter().any(|a| a.contains("SetSuspendState")));
+
+        let (fw_bin, fw_args) = windows_reboot_fw_command();
+        assert_eq!(fw_bin, "shutdown.exe");
+        assert!(fw_args.contains(&"/fw"));
     }
 
     #[test]

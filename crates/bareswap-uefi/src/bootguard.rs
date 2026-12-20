@@ -219,6 +219,60 @@ pub struct EspConfigOverrides {
     pub boot_guard_max_failures: Option<u8>,
     /// Whether `\EFI\BARESWAP\BOOT.LOG` writing is enabled.
     pub esp_boot_logging: Option<bool>,
+    /// Optional fallback/primary `.efi` loader path (e.g. `EFI\Microsoft\Boot\bootmgfw.efi`).
+    pub fallback_efi_len: usize,
+    /// UTF-8 bytes of `fallback_efi_path` (`0..fallback_efi_len`).
+    pub fallback_efi_buf: [u8; 128],
+}
+
+impl EspConfigOverrides {
+    /// Empty overrides (all defaults).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            watchdog_timeout_secs: None,
+            boot_guard_max_failures: None,
+            esp_boot_logging: None,
+            fallback_efi_len: 0,
+            fallback_efi_buf: [0; 128],
+        }
+    }
+
+    /// Borrow the parsed fallback `.efi` path, if present and non-empty.
+    #[must_use]
+    pub fn fallback_efi_path(&self) -> Option<&str> {
+        if self.fallback_efi_len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.fallback_efi_buf[..self.fallback_efi_len]).ok()
+    }
+}
+
+fn parse_json_string_into(s: &str, out: &mut [u8; 128]) -> usize {
+    let Some(rest) = s.strip_prefix('"') else {
+        return 0;
+    };
+    let mut len = 0usize;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && len < out.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            break;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            // Unescape `\\` into single `\`.
+            let next = bytes[i + 1];
+            out[len] = if next == b'/' { b'\\' } else { next };
+            len += 1;
+            i += 2;
+            continue;
+        }
+        out[len] = if b == b'/' { b'\\' } else { b };
+        len += 1;
+        i += 1;
+    }
+    len
 }
 
 fn find_json_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
@@ -264,10 +318,15 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
         .map(|v| v.clamp(1, 5) as u8);
     let esp_boot_logging =
         find_json_value(json, "\"esp_boot_logging\"").and_then(parse_bool_prefix);
+    let mut fallback_efi_buf = [0u8; 128];
+    let fallback_efi_len = find_json_value(json, "\"efi_path\"")
+        .map_or(0, |v| parse_json_string_into(v, &mut fallback_efi_buf));
     EspConfigOverrides {
         watchdog_timeout_secs,
         boot_guard_max_failures,
         esp_boot_logging,
+        fallback_efi_len,
+        fallback_efi_buf,
     }
 }
 
@@ -349,6 +408,9 @@ mod tests {
     fn parses_esp_config_json_overrides_and_clamps_bounds() {
         let json = r#"{
             "version": 1,
+            "profiles": [
+                { "id": 1, "efi_path": "EFI/Microsoft/Boot/bootmgfw.efi" }
+            ],
             "protection": {
                 "watchdog_timeout_secs": 30,
                 "boot_guard_max_failures": 3,
@@ -359,6 +421,10 @@ mod tests {
         assert_eq!(ov.watchdog_timeout_secs, Some(30));
         assert_eq!(ov.boot_guard_max_failures, Some(3));
         assert_eq!(ov.esp_boot_logging, Some(false));
+        assert_eq!(
+            ov.fallback_efi_path(),
+            Some(r"EFI\Microsoft\Boot\bootmgfw.efi")
+        );
 
         let extreme = r#"{"watchdog_timeout_secs": 999, "boot_guard_max_failures": 0}"#;
         let clamped = parse_esp_config_json(extreme);

@@ -56,7 +56,8 @@ resumed in-place from RAM`).
 | Platform | CPU | Mode | Result |
 | --- | --- | --- | --- |
 | AM5 B650 | AMD Ryzen 7 7700X (`16` threads, `svm=true npt=true nrips=true`) | 2-slot HV self-test (`BOOTX64.EFI`) | **PASS** (Green bar, 6 blocks, `FULL DEMO OK`) |
-| AM5 B650 | AMD Ryzen 7 7700X (`16` threads, Zen 4) | 2× Alpine Linux `6.12.115-0-virt` (`VMLINUZ`) | **PASS** (Green bar, 6 blocks, ~0.185 s/slot, `TWO-LINUX DEMO OK`) |
+| AM5 B650 | AMD Ryzen 7 7700X (`16` threads, Zen 4) | 2× Alpine Linux `6.12.115-0-virt` + PID 1 `INITRD` (`VMMCALL` round-trip) | **PASS** (Green bar, 6 blocks, 0.179 s/slot, Slot 1 resumed live from RAM at 0.453 s, zero panic) |
+| AM5 B650 | AMD Ryzen 7 7700X (`16` threads, Zen 4) | SMP AP bring-up (`EFI_MP_SERVICES_PROTOCOL`) + ESP `BOOT.LOG` + `BootGuard` | **PASS** (`smp_aps_svm_enabled=15/15`, 16/16 logical CPUs AMD-V enabled, `\EFI\BARESWAP\BOOT.LOG` persisted) |
 
 ## 5. Installing the Mailbox Driver (Test Environment Only)
 

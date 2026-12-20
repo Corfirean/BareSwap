@@ -21,15 +21,17 @@
 //! Compiled only for the `x86_64-unknown-uefi` target (see `main.rs`).
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use uefi::boot::{AllocateType, MemoryType};
+use uefi::boot::{AllocateType, LoadImageSource, MemoryType, SearchType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode, FileSystemInfo};
+use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::proto::pi::mp::MpServices;
 use uefi::runtime::{VariableAttributes, VariableVendor};
 use uefi::table::cfg::ConfigTableEntry;
@@ -345,8 +347,12 @@ fn main() -> Status {
         | BootDecision::BypassOnceFlag
         | BootDecision::BypassFailLimit { .. } => {
             log_line(&alloc::format!(
-                "[GUARD] {guard_decision:?} -> bypassing hypervisor and returning to firmware boot chain"
+                "[GUARD] {guard_decision:?} -> bypassing hypervisor, attempting fallback chainload"
             ));
+            let target = esp_cfg.fallback_efi_path();
+            if let Some(loaded_path) = chainload_fallback_os(target, &mut boot_log) {
+                let _ = writeln!(boot_log, "chainloaded={loaded_path}");
+            }
             if esp_logging_enabled {
                 write_esp_boot_log(boot_log.as_bytes());
             }
@@ -2016,6 +2022,83 @@ fn bring_up_ap_svm(per_cpu: &[PerCpuPages]) -> usize {
     ctx.ready.load(Ordering::Acquire)
 }
 
+/// Attempt to chainload an existing UEFI OS bootloader (from `preferred_path`
+/// or standard ESP locations across all mounted FAT volumes) via
+/// `BootServices::load_image` + `start_image`.
+fn chainload_fallback_os<'a>(
+    preferred_path: Option<&'a str>,
+    boot_log: &mut BootLogBuffer,
+) -> Option<&'a str> {
+    const FALLBACK_CANDIDATES: [&str; 4] = [
+        r"EFI\Microsoft\Boot\bootmgfw.efi",
+        r"EFI\systemd\systemd-bootx64.efi",
+        r"EFI\ubuntu\grubx64.efi",
+        r"EFI\BOOT\BOOTx64.efi.opencore.bak",
+    ];
+    let handles =
+        uefi::boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()).ok()?;
+
+    let mut try_path = |rel_path: &str| -> bool {
+        let mut path_buf = [0u16; 128];
+        let Ok(cpath) = CStr16::from_str_with_buf(rel_path, &mut path_buf) else {
+            return false;
+        };
+        for &handle in handles.iter() {
+            let Ok(mut fs) = uefi::boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else {
+                continue;
+            };
+            let Ok(mut root) = fs.open_volume() else {
+                continue;
+            };
+            let Ok(file_handle) = root.open(cpath, FileMode::Read, FileAttribute::empty()) else {
+                continue;
+            };
+            let Some(mut reg) = file_handle.into_regular_file() else {
+                continue;
+            };
+            let mut image_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reg.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => image_bytes.extend_from_slice(&chunk[..n]),
+                    Err(_) => {
+                        image_bytes.clear();
+                        break;
+                    }
+                }
+            }
+            if image_bytes.is_empty() {
+                continue;
+            }
+            log_line(&alloc::format!(
+                "[GUARD] chainloading {rel_path} ({} KiB)",
+                image_bytes.len() / 1024
+            ));
+            let _ = writeln!(boot_log, "chainload_attempt={rel_path}");
+            let Ok(child) = uefi::boot::load_image(
+                uefi::boot::image_handle(),
+                LoadImageSource::FromBuffer {
+                    buffer: &image_bytes,
+                    file_path: None,
+                },
+            ) else {
+                continue;
+            };
+            let _ = uefi::boot::start_image(child);
+            return true;
+        }
+        false
+    };
+
+    if let Some(p) = preferred_path
+        && try_path(p)
+    {
+        return Some(p);
+    }
+    FALLBACK_CANDIDATES.into_iter().find(|&cand| try_path(cand))
+}
+
 /// Non-blocking poll of UEFI `SimpleTextInput` for the `Esc` safe-key escape hatch.
 fn poll_safe_key() -> bool {
     uefi::system::with_stdin(|stdin| {
@@ -2033,11 +2116,7 @@ fn poll_safe_key() -> bool {
 
 /// Read optional `\EFI\BARESWAP\config.json` (up to 4 KiB) for protection overrides.
 fn load_esp_config_overrides() -> bootguard::EspConfigOverrides {
-    let empty = bootguard::EspConfigOverrides {
-        watchdog_timeout_secs: None,
-        boot_guard_max_failures: None,
-        esp_boot_logging: None,
-    };
+    let empty = bootguard::EspConfigOverrides::empty();
     let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
         return empty;
     };

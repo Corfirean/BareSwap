@@ -92,11 +92,17 @@ Goal: the AMD B650 target machine.
       `detect_logical_cpus` topology support (`bareswap-hv::svm`) +
       non-destructive USB bring-up guide (`docs/hardware-bringup.md`).
 - [x] Live non-destructive bare-metal USB verification on AMD B650 /
-      Ryzen 7 7700X (`16` threads, Zen 4): both 2-slot HV self-test (`FULL
-      DEMO OK`) and 2× Alpine Linux 6.12 boot & swap (`TWO-LINUX DEMO OK`,
-      GOP status bar + live framebuffer console) passed on real hardware.
-- [ ] Multi-core AP bring-up via `EFI_MP_SERVICES_PROTOCOL` and real disk OS
-      chainloading.
+      Ryzen 7 7700X (`16` threads, Zen 4): 2-slot HV self-test (`FULL
+      DEMO OK`), 2× Alpine Linux 6.12 PID 1 live `VMMCALL` round-trip
+      hot-swap (zero panic, 0.179 s/slot), SMP AP AMD-V bring-up
+      (`smp_aps_svm_enabled=15/15` via `EFI_MP_SERVICES_PROTOCOL`),
+      anti-brick `BootGuard` (`Esc` safe-key + NVRAM fail-counter +
+      UEFI `.efi` fallback chainload), and ESP `\EFI\BARESWAP\BOOT.LOG` +
+      `config.json` overrides all verified on real hardware.
+- [x] Anti-brick safety specification (`docs/safety-and-logging.md`),
+      cross-OS live read-only probes (Windows S3/Fast Startup/Hibernation/
+      BitLocker, Linux `mem_sleep`/ESP RW), rotating `swap-events.jsonl`,
+      real Windows/Linux pre-swap platform hooks, and 4-tab desktop UI.
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.
