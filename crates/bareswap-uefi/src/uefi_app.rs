@@ -22,6 +22,7 @@
 
 use alloc::string::String;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use uefi::boot::{AllocateType, MemoryType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
@@ -428,6 +429,24 @@ fn main() -> Status {
         return Status::OUT_OF_RESOURCES;
     }
     let bsp = per_cpu[0];
+
+    // Stage 4 SMP AP bring-up: enable AMD-V SVM (`EFER.SVME` + dedicated
+    // `MSR_VM_HSAVE_PA`) on every Application Processor via UEFI MP Services.
+    let aps_enabled = bring_up_ap_svm(&per_cpu[..smp_cpus]);
+    if smp_cpus > 1 {
+        let msg = alloc::format!(
+            "[HV] SMP AP bring-up: {aps_enabled}/{} APs enabled AMD-V SVM (total {}/{} CPUs ready)",
+            smp_cpus - 1,
+            aps_enabled + 1,
+            smp_cpus
+        );
+        log_line(&msg);
+        let _ = writeln!(
+            boot_log,
+            "smp_aps_svm_enabled={aps_enabled}/{}",
+            smp_cpus - 1
+        );
+    }
 
     let pages = BackingPages {
         rsdp_pa,
@@ -1927,6 +1946,64 @@ fn load_esp_linux_kernel() -> Option<LoadedKernel> {
             None
         }
     }
+}
+
+/// Shared SMP bring-up state passed to UEFI `MP_SERVICES::StartupAllAPs`.
+struct ApBringupContext {
+    per_cpu: *const PerCpuPages,
+    count: usize,
+    next_idx: AtomicUsize,
+    ready: AtomicUsize,
+}
+
+/// UEFI MP Services procedure executed on each Application Processor (AP) to
+/// enable AMD-V SVM (`EFER.SVME` + dedicated per-CPU `MSR_VM_HSAVE_PA`).
+extern "efiapi" fn ap_enable_svm_proc(arg: *mut core::ffi::c_void) {
+    if arg.is_null() {
+        return;
+    }
+    // SAFETY: `arg` points to a live `ApBringupContext` on the BSP stack for
+    // the synchronous duration of `startup_all_aps`.
+    let ctx = unsafe { &*(arg as *const ApBringupContext) };
+    let idx = ctx.next_idx.fetch_add(1, Ordering::AcqRel);
+    if idx >= ctx.count {
+        return;
+    }
+    // SAFETY: `idx < ctx.count` is within the `per_cpu` slice owned by BSP.
+    let pages = unsafe { *ctx.per_cpu.add(idx) };
+    // SAFETY: AP is running in ring 0 with its own dedicated 4 KiB HSAVE page.
+    if unsafe { svm::enable_svm(pages.hsave_pa) }.is_ok() {
+        ctx.ready.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Enable AMD-V SVM on all Application Processors via `EFI_MP_SERVICES_PROTOCOL`.
+fn bring_up_ap_svm(per_cpu: &[PerCpuPages]) -> usize {
+    if per_cpu.len() <= 1 {
+        return 0;
+    }
+    let Ok(handle) = uefi::boot::get_handle_for_protocol::<MpServices>() else {
+        return 0;
+    };
+    let Ok(mp) = uefi::boot::open_protocol_exclusive::<MpServices>(handle) else {
+        return 0;
+    };
+    let mut ctx = ApBringupContext {
+        per_cpu: per_cpu.as_ptr(),
+        count: per_cpu.len(),
+        next_idx: AtomicUsize::new(1), // index 0 is BSP
+        ready: AtomicUsize::new(0),
+    };
+    // SAFETY: `ap_enable_svm_proc` only reads `ctx.per_cpu` and atomically
+    // updates `ctx.next_idx`/`ctx.ready` while `startup_all_aps` blocks BSP.
+    let _ = mp.startup_all_aps(
+        false,
+        ap_enable_svm_proc,
+        (&raw mut ctx).cast::<core::ffi::c_void>(),
+        None,
+        None,
+    );
+    ctx.ready.load(Ordering::Acquire)
 }
 
 /// Non-blocking poll of UEFI `SimpleTextInput` for the `Esc` safe-key escape hatch.

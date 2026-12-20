@@ -17,7 +17,7 @@ use bareswap_agent::{
     eventlog::{SwapEvent, SwapEventKind, SwapEventLog},
     installer::{InstallPlan, plan_install},
     platform::{CurrentPlatform, PlatformOps},
-    safety::{DiskIsolationMode, HostSafetySnapshot, OsFamily, SafetyReport, audit_safety},
+    safety::{HostSafetySnapshot, OsFamily, SafetyReport, audit_safety},
     store::{ConflictReport, ProfileConfig},
 };
 use tauri::{
@@ -140,6 +140,11 @@ fn save_config(
             .save_to_file_atomic(path)
             .map_err(|e| format!("failed to persist config: {e}"))?;
     }
+    if let Some(mirror) = store.protection.esp_mirror_path.as_deref()
+        && !mirror.trim().is_empty()
+    {
+        let _ = store.save_to_file_atomic(std::path::Path::new(mirror));
+    }
     Ok(report)
 }
 
@@ -204,19 +209,14 @@ fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> Sa
         .profiles
         .get(1)
         .map_or(OsFamily::Linux, |p| infer_os_family(&p.name, &p.efi_path));
-    let disk_mode = if config.profiles.iter().all(|p| p.partitions.is_empty()) {
-        DiskIsolationMode::DedicatedPcieNvme
-    } else {
-        DiskIsolationMode::SharedDiskPartitions
-    };
     let snap = HostSafetySnapshot {
         slot1_os,
         slot2_os,
-        disk_mode,
+        disk_mode: config.protection.disk_mode,
         windows_fast_startup: platform.fast_startup_enabled(),
         windows_hibernation: None,
         windows_bitlocker_active: None,
-        bitlocker_recovery_key_backed_up: false,
+        bitlocker_recovery_key_backed_up: config.protection.bitlocker_recovery_key_backed_up,
         s3_sleep_supported: None,
         shared_writable_partitions: conflicts.shared_partitions,
         shared_linux_swap: false,
@@ -224,7 +224,7 @@ fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> Sa
         shared_gpu_bdf: conflicts.shared_gpu,
         shared_nvme_bdf: None,
         boot_guard_fail_count: 0,
-        boot_guard_max_failures: 2,
+        boot_guard_max_failures: config.protection.boot_guard_max_failures,
         esp_free_bytes: None,
     };
     audit_safety(&snap)
@@ -258,6 +258,42 @@ fn get_swap_events(state: tauri::State<AppState>) -> Result<Vec<SwapEvent>, Stri
         return Ok(Vec::new());
     };
     log.read_recent(25).map_err(|e| e.to_string())
+}
+
+/// Locate and read `\EFI\BARESWAP\BOOT.LOG` from a mounted ESP/USB volume
+/// (read-only) so the Safety & Logs tab can display bare-metal UEFI logs.
+#[tauri::command]
+fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, String> {
+    if let Ok(cfg) = state.config.lock()
+        && let Some(mirror) = cfg.protection.esp_mirror_path.as_deref()
+        && let Some(parent) = std::path::Path::new(mirror).parent()
+    {
+        let candidate = parent.join("BOOT.LOG");
+        if let Ok(text) = std::fs::read_to_string(&candidate) {
+            return Ok(Some(format!("[{}]\n{}", candidate.display(), text)));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for p in [
+            "/boot/efi/EFI/BARESWAP/BOOT.LOG",
+            "/efi/EFI/BARESWAP/BOOT.LOG",
+        ] {
+            if let Ok(text) = std::fs::read_to_string(p) {
+                return Ok(Some(format!("[{p}]\n{text}")));
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'D'..=b'Z' {
+            let p = format!("{}:\\EFI\\BARESWAP\\BOOT.LOG", letter as char);
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                return Ok(Some(format!("[{p}]\n{text}")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Request a swap to `target_os` after verifying the pre-swap safety audit.
@@ -320,6 +356,7 @@ pub fn run() {
             preview_install_plan,
             get_safety_audit,
             get_swap_events,
+            get_esp_boot_log,
             request_swap
         ])
         .setup(|app| {

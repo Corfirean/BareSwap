@@ -9,12 +9,50 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{OsProfile, ProfileError};
+use crate::safety::DiskIsolationMode;
 
 /// Current profile config schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum OS slots supported in v1 (spec §1).
 pub const MAX_PROFILES_V1: usize = 2;
+
+/// Persistent anti-brick, watchdog, and logging settings synced across OSes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionConfig {
+    /// Storage isolation strategy (`dedicated_pcie_nvme` or `shared_disk_partitions`).
+    pub disk_mode: DiskIsolationMode,
+    /// Hardware PM Timer watchdog timeout in seconds (`5..=60`).
+    pub watchdog_timeout_secs: u32,
+    /// Consecutive unconfirmed boots before Boot Guard auto-bypasses HV (`1..=5`).
+    pub boot_guard_max_failures: u8,
+    /// Global swap hotkey string (e.g. `"Ctrl+Alt+S"`).
+    pub hotkey: String,
+    /// Write `\EFI\BARESWAP\BOOT.LOG` when ESP free space >= 4 MiB.
+    pub esp_boot_logging: bool,
+    /// Flush OS filesystem caches before triggering fake-S3 swap.
+    pub pre_swap_sync: bool,
+    /// User acknowledged BitLocker recovery key backup.
+    pub bitlocker_recovery_key_backed_up: bool,
+    /// Optional path to mirror read-only `config.json` onto ESP/USB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esp_mirror_path: Option<String>,
+}
+
+impl Default for ProtectionConfig {
+    fn default() -> Self {
+        Self {
+            disk_mode: DiskIsolationMode::DedicatedPcieNvme,
+            watchdog_timeout_secs: 15,
+            boot_guard_max_failures: 2,
+            hotkey: "Ctrl+Alt+S".into(),
+            esp_boot_logging: true,
+            pre_swap_sync: true,
+            bitlocker_recovery_key_backed_up: false,
+            esp_mirror_path: None,
+        }
+    }
+}
 
 /// Persistent OS profile configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +61,9 @@ pub struct ProfileConfig {
     pub version: u32,
     /// Configured OS slots (1..=2 in v1).
     pub profiles: Vec<OsProfile>,
+    /// Anti-brick, watchdog, and logging preferences.
+    #[serde(default)]
+    pub protection: ProtectionConfig,
 }
 
 /// Non-fatal or blocking resource conflicts detected across OS slots.
@@ -93,6 +134,7 @@ impl ProfileConfig {
                     partitions: Vec::new(),
                 },
             ],
+            protection: ProtectionConfig::default(),
         }
     }
 
@@ -217,6 +259,7 @@ mod tests {
                     "22222222-2222-2222-2222-222222222222",
                 ),
             ],
+            protection: ProtectionConfig::default(),
         };
         let report = cfg.validate_all().unwrap();
         assert!(report.is_clean());
@@ -244,6 +287,7 @@ mod tests {
                     "{11111111-1111-1111-1111-111111111111}",
                 ),
             ],
+            protection: ProtectionConfig::default(),
         };
         let report = cfg.validate_all().unwrap();
         assert!(!report.is_clean());
@@ -259,6 +303,7 @@ mod tests {
                 sample_profile(1, "A", None, "a"),
                 sample_profile(1, "B", None, "b"),
             ],
+            protection: ProtectionConfig::default(),
         };
         assert_eq!(dup.validate_all(), Err(ConfigError::DuplicateSlotId));
 
@@ -269,6 +314,7 @@ mod tests {
                 sample_profile(2, "B", None, "b"),
                 sample_profile(3, "C", None, "c"),
             ],
+            protection: ProtectionConfig::default(),
         };
         assert_eq!(too_many.validate_all(), Err(ConfigError::TooManyProfiles));
     }

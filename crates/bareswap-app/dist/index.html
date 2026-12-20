@@ -364,8 +364,8 @@
         <div class="field-row">
           <label for="opt-disk-mode">Disk Isolation</label>
           <select id="opt-disk-mode">
-            <option value="dedicated">Dedicated NVMe (PCIe BDF Hide)</option>
-            <option value="shared">Shared Disk (Pre-Swap Flush &amp; Guard)</option>
+            <option value="dedicated_pcie_nvme">Dedicated NVMe (PCIe BDF Hide)</option>
+            <option value="shared_disk_partitions">Shared Disk (Pre-Swap Flush &amp; Guard)</option>
           </select>
         </div>
         <div class="field-row">
@@ -424,8 +424,10 @@
         <span id="safety-badge" class="badge ok">SAFE</span>
       </div>
       <div id="safety-findings"></div>
+      <div class="section-title" style="margin-top:10px">UEFI Boot Log (\EFI\BARESWAP\BOOT.LOG)</div>
+      <div id="esp-boot-log" class="log-box" style="height:88px">No mounted ESP/USB BOOT.LOG detected.</div>
       <div class="section-title" style="margin-top:10px">Recent Swap &amp; Boot Events</div>
-      <div id="event-log" class="log-box">No swap or boot events recorded yet.</div>
+      <div id="event-log" class="log-box" style="height:96px">No swap or boot events recorded yet.</div>
       <div class="actions">
         <button id="btn-refresh-safety" class="secondary">Refresh</button>
         <button id="btn-copy-diag" class="secondary">Copy Diagnostics JSON</button>
@@ -452,6 +454,7 @@
           document.getElementById('panel-' + t).classList.toggle('active', t === name);
         }
         if (name === 'slots') loadSettings();
+        if (name === 'protection') loadProtectionPrefs();
         if (name === 'safety') loadSafety();
       };
 
@@ -594,12 +597,43 @@
         }
       }
 
-      function saveProtectionPrefs() {
-        const hk = document.getElementById('opt-hotkey').value;
-        document.getElementById('hotkey-footer').textContent = hk;
-        const wd = document.getElementById('opt-watchdog').value;
-        const mf = document.getElementById('opt-maxfail').value;
-        showHint('Protection applied: watchdog=' + wd + 's, boot_guard=' + mf + ' fails, hotkey=' + hk);
+      function loadProtectionPrefs() {
+        if (!cachedConfig || !cachedConfig.protection) return;
+        const p = cachedConfig.protection;
+        document.getElementById('opt-disk-mode').value = p.disk_mode || 'dedicated_pcie_nvme';
+        document.getElementById('opt-watchdog').value = p.watchdog_timeout_secs || 15;
+        document.getElementById('val-watchdog').textContent = (p.watchdog_timeout_secs || 15) + ' s';
+        document.getElementById('opt-maxfail').value = p.boot_guard_max_failures || 2;
+        document.getElementById('val-maxfail').textContent = (p.boot_guard_max_failures || 2) + ' fails';
+        document.getElementById('opt-hotkey').value = p.hotkey || 'Ctrl+Alt+S';
+        document.getElementById('hotkey-footer').textContent = p.hotkey || 'Ctrl+Alt+S';
+        document.getElementById('sw-esplog').checked = p.esp_boot_logging !== false;
+        document.getElementById('sw-sync').checked = p.pre_swap_sync !== false;
+        document.getElementById('sw-bitlocker').checked = Boolean(p.bitlocker_recovery_key_backed_up);
+      }
+
+      async function saveProtectionPrefs() {
+        if (!invoke || !cachedConfig) return;
+        const next = structuredClone(cachedConfig);
+        next.protection = {
+          disk_mode: document.getElementById('opt-disk-mode').value,
+          watchdog_timeout_secs: Number(document.getElementById('opt-watchdog').value),
+          boot_guard_max_failures: Number(document.getElementById('opt-maxfail').value),
+          hotkey: document.getElementById('opt-hotkey').value,
+          esp_boot_logging: document.getElementById('sw-esplog').checked,
+          pre_swap_sync: document.getElementById('sw-sync').checked,
+          bitlocker_recovery_key_backed_up: document.getElementById('sw-bitlocker').checked,
+          esp_mirror_path: cachedConfig.protection?.esp_mirror_path || null,
+        };
+        try {
+          await invoke('save_config', { config: next });
+          cachedConfig = next;
+          document.getElementById('hotkey-footer').textContent = next.protection.hotkey;
+          showHint('Protection settings persisted to profiles.json.');
+          await refresh();
+        } catch (e) {
+          showHint(String(e));
+        }
       }
 
       async function previewInstall() {
@@ -634,10 +668,13 @@
       async function loadSafety() {
         if (!invoke) return;
         try {
-          const [report, events] = await Promise.all([
+          const [report, events, espLog] = await Promise.all([
             invoke('get_safety_audit'),
             invoke('get_swap_events'),
+            invoke('get_esp_boot_log'),
           ]);
+          document.getElementById('esp-boot-log').textContent =
+            espLog || 'No mounted ESP/USB BOOT.LOG detected.';
           document.getElementById('safety-combo').textContent = 'OS Pair: ' + report.combination;
           const badge = document.getElementById('safety-badge');
           badge.textContent = report.can_swap ? 'SAFE TO SWAP' : 'BLOCKED';
