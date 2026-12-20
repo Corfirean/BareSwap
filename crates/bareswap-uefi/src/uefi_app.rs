@@ -45,8 +45,8 @@ use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_re
 use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
-    GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, build_guest_identity_pt_4gib, create_root,
-    map_identity_range,
+    GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, ProtectedRanges, build_guest_identity_pt_4gib,
+    create_root, map_identity_range, map_page_4k, npt_pte,
 };
 use bareswap_hv::pcie::{Bdf, EcamAction, PcieFilter};
 use bareswap_hv::protocol::SLOT_NONE;
@@ -163,10 +163,14 @@ struct BackingPages {
     host_vmcb_pa: u64,
     vmcb1_pa: u64,
     vmcb2_pa: u64,
+    per_cpu_base_pa: u64,
+    per_cpu_bytes: u64,
     iopm_pa: u64,
     msrpm_pa: u64,
     npt_pool_pa: u64,
     hv_stack_top_pa: u64,
+    hv_stack_base_pa: u64,
+    hv_stack_bytes: u64,
     linux_kernel: Option<LoadedKernel>,
     linux_initrd: Option<LoadedKernel>,
 }
@@ -408,27 +412,20 @@ fn main() -> Status {
         Err(_) => (logical_cpus as usize).clamp(1, MAX_SMP_CPUS),
     };
 
-    // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
+    // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices using
+    // RESERVED_MEMORY_TYPE so real guest OSes never reclaim HV RAM (HV-01).
     const HV_STACK_PAGES: usize = 16; // 64 KiB dedicated hypervisor host stack
     let svm_pages_total = smp_cpus * PAGES_PER_CPU;
     let (Ok(per_cpu_ptr), Ok(iopm_ptr), Ok(msrpm_ptr), Ok(npt_ptr), Ok(hv_stack_ptr)) = (
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
-            MemoryType::LOADER_DATA,
+            MemoryType::RESERVED,
             svm_pages_total,
         ),
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 3),
-        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 2),
-        uefi::boot::allocate_pages(
-            AllocateType::AnyPages,
-            MemoryType::LOADER_DATA,
-            NPT_POOL_PAGES,
-        ),
-        uefi::boot::allocate_pages(
-            AllocateType::AnyPages,
-            MemoryType::LOADER_DATA,
-            HV_STACK_PAGES,
-        ),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, 3),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, 2),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, NPT_POOL_PAGES),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, HV_STACK_PAGES),
     ) else {
         log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack backing pages");
         return Status::OUT_OF_RESOURCES;
@@ -478,10 +475,14 @@ fn main() -> Status {
         host_vmcb_pa: bsp.host_vmcb_pa,
         vmcb1_pa: bsp.vmcb1_pa,
         vmcb2_pa: bsp.vmcb2_pa,
+        per_cpu_base_pa: per_cpu_ptr.as_ptr() as u64,
+        per_cpu_bytes: (svm_pages_total as u64) * PAGE_SIZE,
         iopm_pa: iopm_ptr.as_ptr() as u64,
         msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,
         hv_stack_top_pa: hv_stack_ptr.as_ptr() as u64 + (HV_STACK_PAGES as u64 * PAGE_SIZE),
+        hv_stack_base_pa: hv_stack_ptr.as_ptr() as u64,
+        hv_stack_bytes: (HV_STACK_PAGES as u64) * PAGE_SIZE,
         linux_kernel,
         linux_initrd,
     };
@@ -1445,7 +1446,8 @@ fn run_two_linux_demo(
         slot2.size / (1024 * 1024)
     );
 
-    // Build isolated NPTs: low 1 MiB + each slot's own RAM (foreign slot unmapped).
+    // Build isolated NPTs: private low-1 MiB copy per slot (HV-08) + each
+    // slot's own RAM (foreign slot and all HV backing pages unmapped; HV-02).
     // SAFETY: `npt_pool_pa` owns `NPT_POOL_PAGES` contiguous 4 KiB tables.
     let npt_frames = unsafe {
         core::slice::from_raw_parts_mut(pages.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
@@ -1455,14 +1457,39 @@ fn run_two_linux_demo(
         let _ = writeln!(uart, "[HV] ERROR: failed to create Linux NPT roots");
         return;
     };
-    if map_identity_range(&mut pool, npt1, 0, 0x10_0000, GUEST_RAM_FLAGS).is_err()
-        || map_identity_range(&mut pool, npt2, 0, 0x10_0000, GUEST_RAM_FLAGS).is_err()
-        || map_identity_range(&mut pool, npt1, slot1.base, slot1.size, GUEST_RAM_FLAGS).is_err()
+    // Carve private 1 MiB low-memory shadow at `[slot.base + 0x10_0000 .. + 0x20_0000)`
+    // (between boot_params/stack at +0xA000 and 2 MiB-aligned kernel at +0x20_0000).
+    let low1_hpa = slot1.base + 0x10_0000;
+    let low2_hpa = slot2.base + 0x10_0000;
+    // SAFETY: both 1 MiB shadow regions lie inside each slot's owned RAM.
+    unsafe {
+        core::ptr::write_bytes(low1_hpa as *mut u8, 0, 0x10_0000);
+        core::ptr::write_bytes(low2_hpa as *mut u8, 0, 0x10_0000);
+    }
+    for pg in 0..256u64 {
+        let gpa = pg * PAGE_SIZE;
+        if map_page_4k(&mut pool, npt1, gpa, low1_hpa + gpa, GUEST_RAM_FLAGS).is_err()
+            || map_page_4k(&mut pool, npt2, gpa, low2_hpa + gpa, GUEST_RAM_FLAGS).is_err()
+        {
+            let _ = writeln!(uart, "[HV] ERROR: failed to map private low 1 MiB NPT");
+            return;
+        }
+    }
+    if map_identity_range(&mut pool, npt1, slot1.base, slot1.size, GUEST_RAM_FLAGS).is_err()
         || map_identity_range(&mut pool, npt2, slot2.base, slot2.size, GUEST_RAM_FLAGS).is_err()
     {
         let _ = writeln!(uart, "[HV] ERROR: failed to map Linux slot NPTs");
         return;
     }
+
+    // Build HV-02 protected range list (never mapped into guest NPT on #NPF).
+    let mut hv_protected = ProtectedRanges::new();
+    hv_protected.add(pages.per_cpu_base_pa, pages.per_cpu_bytes);
+    hv_protected.add(pages.iopm_pa, 3 * PAGE_SIZE);
+    hv_protected.add(pages.msrpm_pa, 2 * PAGE_SIZE);
+    hv_protected.add(pages.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
+    hv_protected.add(pages.hv_stack_base_pa, pages.hv_stack_bytes);
+    hv_protected.add(0xFED8_0000, 0x2000); // AMD FCH reset/PM MMIO
 
     // Configure IOPM: PM1a + all x86 reset ports (0xCF9, 0x64, 0x92) +
     // COM1 0x3F8..0x3FF (virtualized so bare-metal AM5 boards without a
@@ -1643,9 +1670,10 @@ fn run_two_linux_demo(
             }
             exit_codes::NPF => {
                 let fault_pa = vmcb.exitinfo2();
-                // Enforce strict cross-slot RAM isolation and block raw AMD FCH
-                // reset/PM MMIO (`0xFED8_0000..0xFED8_2000`) or >48-bit GPAs.
-                if fault_pa >= (1u64 << 48) || (0xFED8_0000..0xFED8_2000).contains(&fault_pa) {
+                let is_write = (vmcb.exitinfo1() & 0x2) != 0; // HV-18: decode read vs write
+                // HV-02: enforce strict cross-slot RAM isolation, block all HV
+                // backing ranges, AMD FCH reset MMIO, and >48-bit GPAs.
+                if fault_pa >= (1u64 << 48) || hv_protected.contains(fault_pa) {
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if fault_pa >= other_slot.base
                     && fault_pa < other_slot.base + other_slot.size
@@ -1656,24 +1684,33 @@ fn run_two_linux_demo(
                     );
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if active_slot == 2
-                    && matches!(
-                        slot2_pcie.decide_ecam_access(ecam_base, fault_pa, false),
-                        EcamAction::SpoofRead(_)
-                    )
+                    && PcieFilter::is_in_ecam(ecam_base, fault_pa)
+                    && slot2_pcie.decide_ecam_access(ecam_base, fault_pa, is_write)
+                        != EcamAction::Passthrough
                 {
-                    vmcb.set_rax(0xFFFF_FFFF);
+                    if !is_write {
+                        vmcb.set_rax(0xFFFF_FFFF);
+                    }
                     vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
                 } else {
-                    // Lazy identity-map legitimate platform MMIO/ACPI 2 MiB region.
+                    // HV-06 & HV-02: never 2 MiB-map inside ECAM or across any
+                    // protected HV/foreign-slot range; use 4 KiB NX pages for ECAM/edges.
                     let page_2m = fault_pa & !0x1F_FFFF;
                     let page_4k = fault_pa & !0xFFF;
                     let overlaps_other = page_2m < other_slot.base + other_slot.size
                         && page_2m + 0x20_0000 > other_slot.base;
-                    let overlaps_fch = page_2m <= 0xFED8_0000 && page_2m + 0x20_0000 > 0xFED8_0000;
-                    let res = if overlaps_other || overlaps_fch {
-                        map_identity_range(&mut pool, my_npt, page_4k, PAGE_SIZE, GUEST_RAM_FLAGS)
+                    let in_ecam = PcieFilter::is_in_ecam(ecam_base, fault_pa);
+                    let must_4k =
+                        overlaps_other || in_ecam || hv_protected.overlaps(page_2m, 0x20_0000);
+                    let flags = if in_ecam {
+                        GUEST_RAM_FLAGS | npt_pte::NO_EXECUTE
                     } else {
-                        map_identity_range(&mut pool, my_npt, page_2m, 0x20_0000, GUEST_RAM_FLAGS)
+                        GUEST_RAM_FLAGS
+                    };
+                    let res = if must_4k {
+                        map_identity_range(&mut pool, my_npt, page_4k, PAGE_SIZE, flags)
+                    } else {
+                        map_identity_range(&mut pool, my_npt, page_2m, 0x20_0000, flags)
                     };
                     if res.is_err() {
                         let _ = writeln!(
@@ -2108,10 +2145,23 @@ fn chainload_fallback_os<'a>(
         r"EFI\ubuntu\grubx64.efi",
         r"EFI\BOOT\BOOTx64.efi.opencore.bak",
     ];
+    // BOOT-05: cap chainloaded image at 16 MiB and block self-recursion.
+    const MAX_CHAINLOAD_EFI_BYTES: usize = 16 * 1024 * 1024;
     let handles =
         uefi::boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()).ok()?;
 
     let mut try_path = |rel_path: &str| -> bool {
+        let mut lower_buf = [0u8; 128];
+        let lower_len = rel_path.len().min(lower_buf.len());
+        for (i, b) in rel_path.bytes().take(lower_len).enumerate() {
+            lower_buf[i] = b.to_ascii_lowercase();
+        }
+        if core::str::from_utf8(&lower_buf[..lower_len])
+            .map(|s| s.contains("bareswap"))
+            .unwrap_or(true)
+        {
+            return false;
+        }
         let mut path_buf = [0u16; 128];
         let Ok(cpath) = CStr16::from_str_with_buf(rel_path, &mut path_buf) else {
             return false;
@@ -2134,7 +2184,13 @@ fn chainload_fallback_os<'a>(
             loop {
                 match reg.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => image_bytes.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if image_bytes.len().saturating_add(n) > MAX_CHAINLOAD_EFI_BYTES {
+                            image_bytes.clear();
+                            break;
+                        }
+                        image_bytes.extend_from_slice(&chunk[..n]);
+                    }
                     Err(_) => {
                         image_bytes.clear();
                         break;
@@ -2337,7 +2393,12 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                 }
             }
             exit_codes::VMMCALL => {
-                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+                // HV-16: reject VMMCALL from guest ring 3 (CPL != 0).
+                if vmcb.cpl() != 0 {
+                    vmcb.inject_exception(6, None);
+                } else {
+                    vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+                }
             }
             exit_codes::HLT => {
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 1 });
@@ -2643,11 +2704,17 @@ fn load_esp_config_overrides() -> bootguard::EspConfigOverrides {
     let Some(mut file) = handle.into_regular_file() else {
         return empty;
     };
-    let mut buf = [0u8; 4096];
-    let Ok(n) = file.read(&mut buf) else {
-        return empty;
-    };
-    let Ok(text) = core::str::from_utf8(&buf[..n]) else {
+    // BOOT-07: read up to 16 KiB so long profile lists never truncate protection settings.
+    let mut buf = [0u8; 16384];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return empty,
+        }
+    }
+    let Ok(text) = core::str::from_utf8(&buf[..total]) else {
         return empty;
     };
     bootguard::parse_esp_config_json(text)
@@ -2731,11 +2798,14 @@ fn write_esp_boot_log(log_bytes: &[u8]) {
     let Ok(path) = CStr16::from_str_with_buf(r"EFI\BARESWAP\BOOT.LOG", &mut path_buf) else {
         return;
     };
+    // BOOT-09: remove any existing BOOT.LOG first so stale trailing bytes never remain.
+    if let Ok(old_handle) = root.open(path, FileMode::ReadWrite, FileAttribute::empty()) {
+        let _ = old_handle.delete();
+    }
     let Ok(handle) = root.open(path, FileMode::CreateReadWrite, FileAttribute::empty()) else {
         return;
     };
     if let Some(mut file) = handle.into_regular_file() {
-        let _ = file.set_position(0);
         let _ = file.write(log_bytes);
         let _ = file.flush();
     }
