@@ -329,10 +329,16 @@ fn main() -> Status {
     ));
     log_line("");
 
-    // 2.5) Anti-brick Boot Guard: check Esc safe-key and NVRAM fail counter.
+    // 2.5) Optional ESP config.json overrides + Anti-brick Boot Guard.
+    let esp_cfg = load_esp_config_overrides();
+    let esp_logging_enabled = esp_cfg.esp_boot_logging.unwrap_or(true);
     let safe_key = poll_safe_key();
-    let guard_decision = evaluate_nvram_boot_guard(safe_key);
-    let _ = writeln!(boot_log, "boot_guard={guard_decision:?}");
+    let guard_decision = evaluate_nvram_boot_guard(safe_key, esp_cfg.boot_guard_max_failures);
+    let _ = writeln!(
+        boot_log,
+        "boot_guard={guard_decision:?} cfg_watchdog_s={:?} cfg_max_fail={:?}",
+        esp_cfg.watchdog_timeout_secs, esp_cfg.boot_guard_max_failures
+    );
     match guard_decision {
         BootDecision::LaunchHv => {}
         BootDecision::BypassSafeKey
@@ -341,7 +347,9 @@ fn main() -> Status {
             log_line(&alloc::format!(
                 "[GUARD] {guard_decision:?} -> bypassing hypervisor and returning to firmware boot chain"
             ));
-            write_esp_boot_log(boot_log.as_bytes());
+            if esp_logging_enabled {
+                write_esp_boot_log(boot_log.as_bytes());
+            }
             return Status::SUCCESS;
         }
     }
@@ -469,7 +477,9 @@ fn main() -> Status {
         linux_initrd.is_some(),
         smp_cpus
     );
-    write_esp_boot_log(boot_log.as_bytes());
+    if esp_logging_enabled {
+        write_esp_boot_log(boot_log.as_bytes());
+    }
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
 
@@ -2021,11 +2031,47 @@ fn poll_safe_key() -> bool {
     })
 }
 
+/// Read optional `\EFI\BARESWAP\config.json` (up to 4 KiB) for protection overrides.
+fn load_esp_config_overrides() -> bootguard::EspConfigOverrides {
+    let empty = bootguard::EspConfigOverrides {
+        watchdog_timeout_secs: None,
+        boot_guard_max_failures: None,
+        esp_boot_logging: None,
+    };
+    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+        return empty;
+    };
+    let Ok(mut root) = fs.open_volume() else {
+        return empty;
+    };
+    let mut path_buf = [0u16; 48];
+    let Ok(path) = CStr16::from_str_with_buf(r"EFI\BARESWAP\config.json", &mut path_buf) else {
+        return empty;
+    };
+    let Ok(handle) = root.open(path, FileMode::Read, FileAttribute::empty()) else {
+        return empty;
+    };
+    let Some(mut file) = handle.into_regular_file() else {
+        return empty;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return empty;
+    };
+    let Ok(text) = core::str::from_utf8(&buf[..n]) else {
+        return empty;
+    };
+    bootguard::parse_esp_config_json(text)
+}
+
 /// Evaluate the NVRAM `BareSwapBootState` anti-brick guard.
 ///
 /// Only writes NVRAM when `BareSwapBootState` is already present (installed
 /// mode) so non-destructive USB tests never touch host motherboard NVRAM.
-fn evaluate_nvram_boot_guard(safe_key_held: bool) -> BootDecision {
+fn evaluate_nvram_boot_guard(
+    safe_key_held: bool,
+    max_failures_override: Option<u8>,
+) -> BootDecision {
     if safe_key_held {
         return BootDecision::BypassSafeKey;
     }
@@ -2039,6 +2085,9 @@ fn evaluate_nvram_boot_guard(safe_key_held: bool) -> BootDecision {
         return BootDecision::LaunchHv;
     };
     let mut state = BootGuardState::decode(data).unwrap_or_default();
+    if let Some(limit) = max_failures_override {
+        state.max_failures = limit.clamp(1, 5);
+    }
     let decision = bootguard::evaluate_boot(&mut state, false);
     let encoded = state.encode();
     let attrs = VariableAttributes::NON_VOLATILE

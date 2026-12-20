@@ -209,6 +209,68 @@ impl fmt::Write for BootLogBuffer {
     }
 }
 
+/// Protection settings parsed from an optional `\EFI\BARESWAP\config.json`
+/// mirror (zero-dependency `no_std` scanner, safe against malformed JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EspConfigOverrides {
+    /// Hardware PM Timer watchdog timeout in seconds (`5..=60`).
+    pub watchdog_timeout_secs: Option<u32>,
+    /// Consecutive unconfirmed boots before Boot Guard bypasses HV (`1..=5`).
+    pub boot_guard_max_failures: Option<u8>,
+    /// Whether `\EFI\BARESWAP\BOOT.LOG` writing is enabled.
+    pub esp_boot_logging: Option<bool>,
+}
+
+fn find_json_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
+    let mut pos = 0;
+    while let Some(idx) = src[pos..].find(key) {
+        let abs = pos + idx;
+        let after = &src[abs + key.len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            return Some(rest.trim_start());
+        }
+        pos = abs + key.len();
+    }
+    None
+}
+
+fn parse_u32_prefix(s: &str) -> Option<u32> {
+    let digits_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    s[..digits_len].parse::<u32>().ok()
+}
+
+fn parse_bool_prefix(s: &str) -> Option<bool> {
+    if s.starts_with("true") {
+        Some(true)
+    } else if s.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extract supported protection overrides from an optional ESP `config.json`.
+#[must_use]
+pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
+    let watchdog_timeout_secs = find_json_value(json, "\"watchdog_timeout_secs\"")
+        .and_then(parse_u32_prefix)
+        .map(|v| v.clamp(5, 60));
+    let boot_guard_max_failures = find_json_value(json, "\"boot_guard_max_failures\"")
+        .and_then(parse_u32_prefix)
+        .map(|v| v.clamp(1, 5) as u8);
+    let esp_boot_logging =
+        find_json_value(json, "\"esp_boot_logging\"").and_then(parse_bool_prefix);
+    EspConfigOverrides {
+        watchdog_timeout_secs,
+        boot_guard_max_failures,
+        esp_boot_logging,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +343,27 @@ mod tests {
         let mut log = BootLogBuffer::new();
         writeln!(log, "[HV] boot test").unwrap();
         assert_eq!(log.as_bytes(), b"[HV] boot test\n");
+    }
+
+    #[test]
+    fn parses_esp_config_json_overrides_and_clamps_bounds() {
+        let json = r#"{
+            "version": 1,
+            "protection": {
+                "watchdog_timeout_secs": 30,
+                "boot_guard_max_failures": 3,
+                "esp_boot_logging": false
+            }
+        }"#;
+        let ov = parse_esp_config_json(json);
+        assert_eq!(ov.watchdog_timeout_secs, Some(30));
+        assert_eq!(ov.boot_guard_max_failures, Some(3));
+        assert_eq!(ov.esp_boot_logging, Some(false));
+
+        let extreme = r#"{"watchdog_timeout_secs": 999, "boot_guard_max_failures": 0}"#;
+        let clamped = parse_esp_config_json(extreme);
+        assert_eq!(clamped.watchdog_timeout_secs, Some(60));
+        assert_eq!(clamped.boot_guard_max_failures, Some(1));
+        assert_eq!(clamped.esp_boot_logging, None);
     }
 }

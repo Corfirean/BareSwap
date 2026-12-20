@@ -49,6 +49,26 @@ pub trait PlatformOps {
 
     /// Pre-swap filesystem sync (spec §3: "forced sync of filesystems").
     fn sync_filesystems(&self) -> Result<(), PlatformError>;
+
+    /// Whether Windows Hibernation (`hiberfil.sys`) is enabled (`None` on Linux).
+    fn hibernation_enabled(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether Windows BitLocker is active on the OS volume (`None` if unknown/Linux).
+    fn bitlocker_active(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether the platform exposes ACPI S3 sleep (`Standby (S3)` / `deep`).
+    fn s3_sleep_supported(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether Linux currently has `/boot/efi` or `/efi` mounted read-write.
+    fn esp_mounted_rw_in_linux(&self) -> bool {
+        false
+    }
 }
 
 /// Linux `efivarfs` path for the UEFI `BootNext` variable (EFI_GLOBAL_VARIABLE).
@@ -77,15 +97,13 @@ pub const fn decode_efivarfs_boot_next(raw: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([raw[4], raw[5]]))
 }
 
-/// Parse the stdout of `reg query ...\Power /v HiberbootEnabled`.
-///
-/// Looks for a `HiberbootEnabled REG_DWORD 0x0|0x1` line (case-insensitive).
+/// Parse a `REG_DWORD` value from `reg.exe query` stdout for `value_name`.
 #[must_use]
-pub fn parse_hiberboot_reg_output(stdout: &str) -> Option<bool> {
+pub fn parse_reg_dword_bool(stdout: &str, value_name: &str) -> Option<bool> {
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let Some(name) = parts.next() else { continue };
-        if !name.eq_ignore_ascii_case("HiberbootEnabled") {
+        if !name.eq_ignore_ascii_case(value_name) {
             continue;
         }
         let Some(_kind) = parts.next() else { continue };
@@ -103,6 +121,87 @@ pub fn parse_hiberboot_reg_output(stdout: &str) -> Option<bool> {
         return parsed.map(|v| v != 0);
     }
     None
+}
+
+/// Parse the stdout of `reg query ...\Power /v HiberbootEnabled`.
+#[must_use]
+pub fn parse_hiberboot_reg_output(stdout: &str) -> Option<bool> {
+    parse_reg_dword_bool(stdout, "HiberbootEnabled")
+}
+
+/// Parse `powercfg /a` output to determine whether ACPI S3 (`Standby (S3)`)
+/// is listed in the available sleep states section.
+#[must_use]
+pub fn parse_powercfg_s3_available(stdout: &str) -> Option<bool> {
+    let mut in_available = false;
+    let mut saw_any_section = false;
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("available on this system") && !lower.contains("not available") {
+            in_available = true;
+            saw_any_section = true;
+            continue;
+        }
+        if lower.contains("not available on this system") {
+            in_available = false;
+            saw_any_section = true;
+            continue;
+        }
+        if in_available && lower.contains("(s3)") {
+            return Some(true);
+        }
+    }
+    if saw_any_section { Some(false) } else { None }
+}
+
+/// Parse `manage-bde -status` output to detect active BitLocker protection.
+#[must_use]
+pub fn parse_bitlocker_status(stdout: &str) -> Option<bool> {
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("protection status") {
+            if lower.contains("protection on") {
+                return Some(true);
+            }
+            if lower.contains("protection off") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Parse Linux `/sys/power/mem_sleep` (e.g. `"s2idle [deep]"`) for S3 support.
+#[must_use]
+pub fn parse_linux_mem_sleep_s3(contents: &str) -> Option<bool> {
+    if contents.trim().is_empty() {
+        return None;
+    }
+    let has_deep = contents
+        .split_whitespace()
+        .any(|tok| tok.trim_matches(|c| c == '[' || c == ']') == "deep");
+    Some(has_deep)
+}
+
+/// Parse Linux `/proc/mounts` to detect whether `/boot/efi` or `/efi` is mounted `rw`.
+#[must_use]
+pub fn parse_linux_esp_rw(proc_mounts: &str) -> bool {
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else { continue };
+        let Some(mountpoint) = parts.next() else {
+            continue;
+        };
+        let Some(_fstype) = parts.next() else {
+            continue;
+        };
+        let Some(opts) = parts.next() else { continue };
+        if (mountpoint == "/boot/efi" || mountpoint == "/efi") && opts.split(',').any(|o| o == "rw")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Windows implementation (stage 3).
@@ -149,6 +248,65 @@ impl PlatformOps for Windows {
         // TODO(stage-3): FlushFileBuffers on volumes + `sync` equivalent.
         Err(PlatformError::NotImplemented)
     }
+
+    fn hibernation_enabled(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("reg.exe")
+                .args([
+                    "query",
+                    r"HKLM\SYSTEM\CurrentControlSet\Control\Power",
+                    "/v",
+                    "HibernateEnabled",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            parse_reg_dword_bool(&String::from_utf8_lossy(&output.stdout), "HibernateEnabled")
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn bitlocker_active(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("manage-bde.exe")
+                .args(["-status", "C:"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            parse_bitlocker_status(&String::from_utf8_lossy(&output.stdout))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn s3_sleep_supported(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("powercfg.exe")
+                .arg("/a")
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            parse_powercfg_s3_available(&String::from_utf8_lossy(&output.stdout))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
 }
 
 /// Linux implementation (stage 4).
@@ -175,6 +333,31 @@ impl PlatformOps for Linux {
     fn sync_filesystems(&self) -> Result<(), PlatformError> {
         // TODO(stage-4): sync(2) via libc.
         Err(PlatformError::NotImplemented)
+    }
+
+    fn s3_sleep_supported(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let raw = std::fs::read_to_string("/sys/power/mem_sleep").ok()?;
+            parse_linux_mem_sleep_s3(&raw)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn esp_mounted_rw_in_linux(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/mounts")
+                .map(|m| parse_linux_esp_rw(&m))
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 }
 
@@ -233,6 +416,34 @@ mod tests {
         assert_eq!(parse_hiberboot_reg_output(disabled), Some(false));
 
         assert_eq!(parse_hiberboot_reg_output("ERROR: not found"), None);
+    }
+
+    #[test]
+    fn parses_powercfg_bitlocker_and_linux_probes() {
+        let s3_ok = "The following sleep states are available on this system:\n    Standby (S3)\n    Hibernate\nThe following sleep states are not available on this system:\n    Standby (S0 Low Power Idle)\n";
+        assert_eq!(parse_powercfg_s3_available(s3_ok), Some(true));
+
+        let s0ix_only = "The following sleep states are available on this system:\n    Standby (S0 Low Power Idle) Network Connected\nThe following sleep states are not available on this system:\n    Standby (S3)\n";
+        assert_eq!(parse_powercfg_s3_available(s0ix_only), Some(false));
+
+        assert_eq!(
+            parse_bitlocker_status("    Protection Status:    Protection On\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_bitlocker_status("    Protection Status:    Protection Off\n"),
+            Some(false)
+        );
+
+        assert_eq!(parse_linux_mem_sleep_s3("s2idle [deep]\n"), Some(true));
+        assert_eq!(parse_linux_mem_sleep_s3("[s2idle]\n"), Some(false));
+
+        assert!(parse_linux_esp_rw(
+            "/dev/nvme0n1p1 /boot/efi vfat rw,relatime 0 0\n"
+        ));
+        assert!(!parse_linux_esp_rw(
+            "/dev/nvme0n1p1 /boot/efi vfat ro,relatime 0 0\n"
+        ));
     }
 
     #[test]
