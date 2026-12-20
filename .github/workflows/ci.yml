@@ -14,12 +14,17 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     name: fmt / clippy / test / build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Show toolchain
         run: rustup show
@@ -28,33 +33,38 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy (host, all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy (hypervisor amdsvm)
-        run: cargo clippy -p bareswap-hv --features amdsvm -- -D warnings
+        run: cargo clippy --locked -p bareswap-hv --features amdsvm -- -D warnings
 
       - name: Clippy (UEFI target)
-        run: cargo clippy -p bareswap-uefi --target x86_64-unknown-uefi -- -D warnings
+        run: cargo clippy --locked -p bareswap-uefi --target x86_64-unknown-uefi -- -D warnings
 
       - name: Tests (host crates)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build hypervisor with amdsvm feature
-        run: cargo build -p bareswap-hv --features amdsvm
+        run: cargo build --locked -p bareswap-hv --features amdsvm
 
       - name: Build UEFI application
-        run: cargo build -p bareswap-uefi --target x86_64-unknown-uefi
+        run: cargo build --locked -p bareswap-uefi --target x86_64-unknown-uefi
 
       - name: Build tray application
-        run: cargo build -p bareswap-app
+        run: cargo build --locked -p bareswap-app
 
   linux-driver-abi:
-    name: Linux driver UAPI ABI test
+    name: Linux driver UAPI ABI & agent tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Compile and run C11 UAPI ABI assertions
         run: |
           gcc -std=c11 -Wall -Wextra -Werror drivers/linux/test_uapi.c -o /tmp/test_uapi
           /tmp/test_uapi
+
+      - name: Tests (agent & protocol on Linux)
+        run: cargo test --locked -p bareswap-protocol -p bareswap-agent

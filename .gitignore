@@ -23,5 +23,8 @@ proto/stage1/work/
 *.efi.raw
 ovmf/
 
+# Local audit / agent notes (never commit)
+.claude/
+
 # Logs
 *.log
