@@ -327,10 +327,10 @@
     </div>
 
     <div class="tabs">
-      <button id="tab-swap" class="tab active" onclick="openTab('swap')">Swap</button>
-      <button id="tab-slots" class="tab" onclick="openTab('slots')">Slots</button>
-      <button id="tab-protection" class="tab" onclick="openTab('protection')">Protection</button>
-      <button id="tab-safety" class="tab" onclick="openTab('safety')">Safety &amp; Logs</button>
+      <button id="tab-swap" class="tab active" data-tab="swap">Swap</button>
+      <button id="tab-slots" class="tab" data-tab="slots">Slots</button>
+      <button id="tab-protection" class="tab" data-tab="protection">Protection</button>
+      <button id="tab-safety" class="tab" data-tab="safety">Safety &amp; Logs</button>
     </div>
 
     <div id="warn" class="banner-warn"></div>
@@ -341,9 +341,9 @@
       <div class="card">
         <div class="section-title">Quick Power &amp; Recovery</div>
         <div class="quick-row">
-          <button class="secondary" onclick="showHint('Real Sleep: requires installed hypervisor driver (Stage 3).')">Real Sleep</button>
-          <button class="secondary" onclick="showHint('Reboot to UEFI (BootNext): dry-run safe mode active.')">Reboot to UEFI</button>
-          <button class="secondary" onclick="openTab('safety')">Run Safety Check</button>
+          <button id="btn-real-sleep" class="secondary">Real Sleep</button>
+          <button id="btn-uefi" class="secondary">Reboot to UEFI</button>
+          <button id="btn-safety-check" class="secondary">Run Safety Check</button>
         </div>
       </div>
     </div>
@@ -352,8 +352,8 @@
     <div id="panel-slots" class="panel">
       <div id="settings-form"></div>
       <div class="actions">
-        <button class="secondary" onclick="loadSettings()">Reset</button>
-        <button class="primary" onclick="saveSettings()">Save Profiles</button>
+        <button id="btn-reset-slots" class="secondary">Reset</button>
+        <button id="btn-save-slots" class="primary">Save Profiles</button>
       </div>
     </div>
 
@@ -370,14 +370,12 @@
         </div>
         <div class="field-row">
           <label for="opt-watchdog">Watchdog Timeout</label>
-          <input type="range" id="opt-watchdog" min="5" max="60" step="1" value="15"
-            oninput="document.getElementById('val-watchdog').textContent = this.value + ' s'" />
+          <input type="range" id="opt-watchdog" min="5" max="60" step="1" value="15" />
           <span id="val-watchdog" class="val-pill">15 s</span>
         </div>
         <div class="field-row">
           <label for="opt-maxfail">Boot Guard Limit</label>
-          <input type="range" id="opt-maxfail" min="1" max="5" step="1" value="2"
-            oninput="document.getElementById('val-maxfail').textContent = this.value + ' fails'" />
+          <input type="range" id="opt-maxfail" min="1" max="5" step="1" value="2" />
           <span id="val-maxfail" class="val-pill">2 fails</span>
         </div>
         <div class="field-row">
@@ -411,8 +409,8 @@
       </div>
 
       <div class="actions">
-        <button class="secondary" onclick="previewInstall()">Preview Install Plan</button>
-        <button class="primary" onclick="saveProtectionPrefs()">Apply Protection Settings</button>
+        <button id="btn-preview-install" class="secondary">Preview Install Plan</button>
+        <button id="btn-apply-protection" class="primary">Apply Protection Settings</button>
       </div>
     </div>
 
@@ -429,8 +427,8 @@
       <div class="section-title" style="margin-top:10px">Recent Swap &amp; Boot Events</div>
       <div id="event-log" class="log-box">No swap or boot events recorded yet.</div>
       <div class="actions">
-        <button class="secondary" onclick="loadSafety()">Refresh</button>
-        <button class="secondary" onclick="copyDiagnostics()">Copy Diagnostics JSON</button>
+        <button id="btn-refresh-safety" class="secondary">Refresh</button>
+        <button id="btn-copy-diag" class="secondary">Copy Diagnostics JSON</button>
       </div>
     </div>
 
@@ -672,6 +670,32 @@
           showHint(String(e));
         }
       }
+
+      // Wire all DOM listeners cleanly (Tauri 2 CSP nonces disallow inline onclick/oninput).
+      document.querySelectorAll('.tab[data-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => window.openTab(btn.dataset.tab));
+      });
+      document.getElementById('btn-real-sleep').addEventListener('click', () => {
+        showHint('Real Sleep: requires installed hypervisor driver (Stage 3).');
+      });
+      document.getElementById('btn-uefi').addEventListener('click', () => {
+        showHint('Reboot to UEFI (BootNext): dry-run safe mode active.');
+      });
+      document.getElementById('btn-safety-check').addEventListener('click', () => {
+        window.openTab('safety');
+      });
+      document.getElementById('btn-reset-slots').addEventListener('click', loadSettings);
+      document.getElementById('btn-save-slots').addEventListener('click', saveSettings);
+      document.getElementById('opt-watchdog').addEventListener('input', (e) => {
+        document.getElementById('val-watchdog').textContent = e.target.value + ' s';
+      });
+      document.getElementById('opt-maxfail').addEventListener('input', (e) => {
+        document.getElementById('val-maxfail').textContent = e.target.value + ' fails';
+      });
+      document.getElementById('btn-preview-install').addEventListener('click', previewInstall);
+      document.getElementById('btn-apply-protection').addEventListener('click', saveProtectionPrefs);
+      document.getElementById('btn-refresh-safety').addEventListener('click', loadSafety);
+      document.getElementById('btn-copy-diag').addEventListener('click', copyDiagnostics);
 
       refresh();
     </script>
