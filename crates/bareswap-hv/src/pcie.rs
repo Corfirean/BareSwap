@@ -105,6 +105,15 @@ pub struct PcieFilter {
     len: usize,
 }
 
+/// Error returned when a PCIe BDF cannot be added to [`PcieFilter`] (HV-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcieFilterError {
+    /// String is not a valid `"BB:DD.F"` or `"DDDD:BB:DD.F"` address.
+    InvalidBdf,
+    /// Filter reached [`MAX_HIDDEN_DEVICES`] capacity.
+    FilterFull,
+}
+
 impl Default for PcieFilter {
     fn default() -> Self {
         Self::new()
@@ -155,17 +164,23 @@ impl PcieFilter {
     /// Parse and hide every valid `"BB:DD.F"` (or `"DDDD:BB:DD.F"`) address
     /// in `bdfs` (used for both GPU and dedicated NVMe controller isolation).
     ///
-    /// Returns the number of valid addresses hidden.
-    pub fn hide_bdf_strings(&mut self, bdfs: &[&str]) -> usize {
+    /// Fails closed on any invalid BDF or filter overflow (HV-07).
+    pub fn hide_bdf_strings(&mut self, bdfs: &[&str]) -> Result<usize, PcieFilterError> {
         let mut count = 0;
         for raw in bdfs {
-            if let Some(bdf) = Bdf::parse(raw)
-                && self.hide_device(bdf)
-            {
-                count += 1;
+            let bdf = Bdf::parse(raw).ok_or(PcieFilterError::InvalidBdf)?;
+            if !self.hide_device(bdf) {
+                return Err(PcieFilterError::FilterFull);
             }
+            count += 1;
         }
-        count
+        Ok(count)
+    }
+
+    /// `true` if `fault_pa` lies within the 256 MiB ECAM window `[ecam_base, ecam_base + 256 MiB)`.
+    #[must_use]
+    pub const fn is_in_ecam(ecam_base: u64, fault_pa: u64) -> bool {
+        fault_pa >= ecam_base && fault_pa < ecam_base.saturating_add(256 * 1024 * 1024)
     }
 
     /// `true` if `bdf` is hidden from the guest.
@@ -249,9 +264,10 @@ mod tests {
     #[test]
     fn hides_dedicated_nvme_and_gpu_bdfs_from_strings() {
         let mut filter = PcieFilter::new();
+        assert_eq!(filter.hide_bdf_strings(&["01:00.0", "0000:02:00.0"]), Ok(2));
         assert_eq!(
-            filter.hide_bdf_strings(&["01:00.0", "0000:02:00.0", "invalid"]),
-            2
+            filter.hide_bdf_strings(&["invalid"]),
+            Err(PcieFilterError::InvalidBdf)
         );
         let ecam = 0xE000_0000;
         let nvme_pa = ecam + Bdf::new(2, 0, 0).unwrap().ecam_offset(0);
@@ -263,5 +279,7 @@ mod tests {
             filter.decide_ecam_access(ecam, nvme_pa, true),
             EcamAction::DropWrite
         );
+        assert!(PcieFilter::is_in_ecam(ecam, nvme_pa));
+        assert!(!PcieFilter::is_in_ecam(ecam, 0x1000_0000));
     }
 }

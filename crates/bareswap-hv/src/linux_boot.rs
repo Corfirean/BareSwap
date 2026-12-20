@@ -111,6 +111,8 @@ pub enum BzImageError {
     UnsupportedVersion(u16),
     /// Kernel lacks `XLF_KERNEL_64` (cannot enter directly in 64-bit long mode).
     Not64BitCapable,
+    /// Kernel, cmdline, or initrd physical address exceeds 4 GiB (`u32::MAX`) (HV-21).
+    AddressAbove4Gib,
 }
 
 fn read_u16(buf: &[u8], off: usize) -> u16 {
@@ -210,25 +212,33 @@ impl BootParams {
         slot_extents: &[SlotExtent],
     ) -> Result<BzImageInfo, BzImageError> {
         let info = parse_bzimage(bzimage)?;
+        // HV-21: reject >4 GiB addresses instead of silently truncating to u32.
+        let k32 = u32::try_from(kernel_load_pa).map_err(|_| BzImageError::AddressAbove4Gib)?;
+        let c32 = u32::try_from(cmdline_pa).map_err(|_| BzImageError::AddressAbove4Gib)?;
+        let rd32 = match initrd {
+            Some((pa, sz)) => Some((
+                u32::try_from(pa).map_err(|_| BzImageError::AddressAbove4Gib)?,
+                sz,
+            )),
+            None => None,
+        };
         self.bytes.fill(0);
 
         // Copy the setup header (`0x01F1..0x0268`) verbatim as required by boot.rst.
         let hdr_end = 0x0268usize.min(bzimage.len());
         self.bytes[offsets::SETUP_SECTS..hdr_end]
             .copy_from_slice(&bzimage[offsets::SETUP_SECTS..hdr_end]);
+        // BOOT-08: clear untrusted `setup_data` pointer (`0x250..0x258`) from header.
+        write_u64(&mut self.bytes, 0x0250, 0);
 
         self.bytes[offsets::TYPE_OF_LOADER] = LOADER_TYPE_CUSTOM;
         self.bytes[offsets::LOADFLAGS] |= LOADED_HIGH | CAN_USE_HEAP;
         write_u16(&mut self.bytes, offsets::HEAP_END_PTR, 0xFE00);
-        write_u32(
-            &mut self.bytes,
-            offsets::CODE32_START,
-            kernel_load_pa as u32,
-        );
-        write_u32(&mut self.bytes, offsets::CMD_LINE_PTR, cmdline_pa as u32);
+        write_u32(&mut self.bytes, offsets::CODE32_START, k32);
+        write_u32(&mut self.bytes, offsets::CMD_LINE_PTR, c32);
 
-        if let Some((rd_pa, rd_size)) = initrd {
-            write_u32(&mut self.bytes, offsets::RAMDISK_IMAGE, rd_pa as u32);
+        if let Some((rd_pa, rd_size)) = rd32 {
+            write_u32(&mut self.bytes, offsets::RAMDISK_IMAGE, rd_pa);
             write_u32(&mut self.bytes, offsets::RAMDISK_SIZE, rd_size);
         }
 

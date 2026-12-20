@@ -85,6 +85,13 @@ pub const fn filter_cpuid(
             ecx: host.ecx & !ext_cpuid_ecx::SVM,
             ..host
         },
+        // HV-21: hide AMD SVM capability leaf 0x8000_000A from guests.
+        CPUID_LEAF_SVM => CpuidResult {
+            eax: 0,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
         _ => host,
     }
 }
@@ -539,6 +546,12 @@ impl Vmcb {
         self.write_u16(off + 2, attrib);
         self.write_u32(off + 4, limit);
         self.write_u64(off + 8, base);
+    }
+
+    /// Read guest CPL (`0..=3`) from VMCB state-save area (HV-16).
+    #[must_use]
+    pub const fn cpl(&self) -> u8 {
+        self.bytes[(VMCB_STATE_SAVE_OFFSET + vmcb_state::CPL) as usize] & 0x03
     }
 
     /// Read the 64-bit `EXITCODE` field.

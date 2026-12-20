@@ -61,7 +61,9 @@ Fallback path (no hypervisor / broken swap): plain UEFI boot via the
 - RAM slotting: carve each OS slot out of the E820 usable map according
   to its quota; overlapping reservations are rejected.
 - Nested page tables (AMD NPT): each guest sees only its own RAM slice
-  plus allowed MMIO.
+  plus allowed MMIO. Note: AMD-Vi (IOMMU) DMA isolation is `TODO(stage-4)`;
+  until implemented, guests with direct PCIe bus-mastering devices are
+  trusted cooperative OSes rather than adversarial tenants (HV-05).
 - ACPI interception: PM1a `SLP_EN` handling as described in §2.
 - PCIe filtering: hide the non-active GPU from the guest (ECAM
   config-space virtualization), assign GPUs per profile.

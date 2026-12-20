@@ -174,6 +174,72 @@ pub enum MapError {
     NotMapped,
     /// Encountered a 2 MiB leaf entry while expecting a 4 KiB page table.
     LargePageConflict,
+    /// Encountered a 4 KiB page table while attempting to install a 2 MiB leaf (HV-21).
+    SmallPageConflict,
+}
+
+/// Fixed-capacity list of host-protected physical address ranges `[start, end)`
+/// that MUST NEVER be mapped into any guest NPT (HV-02).
+#[derive(Debug, Clone, Copy)]
+pub struct ProtectedRanges {
+    ranges: [(u64, u64); 16],
+    len: usize,
+}
+
+impl Default for ProtectedRanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProtectedRanges {
+    /// Create an empty protected-range list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); 16],
+            len: 0,
+        }
+    }
+
+    /// Record a protected physical range `[base, base + size)`.
+    pub fn add(&mut self, base: u64, size: u64) -> bool {
+        if size == 0 || self.len >= self.ranges.len() {
+            return false;
+        }
+        self.ranges[self.len] = (base, base.saturating_add(size));
+        self.len += 1;
+        true
+    }
+
+    /// `true` if `pa` falls inside any protected hypervisor/foreign range.
+    #[must_use]
+    pub fn contains(&self, pa: u64) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            let (start, end) = self.ranges[i];
+            if pa >= start && pa < end {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// `true` if `[base, base + size)` overlaps any protected range.
+    #[must_use]
+    pub fn overlaps(&self, base: u64, size: u64) -> bool {
+        let req_end = base.saturating_add(size);
+        let mut i = 0;
+        while i < self.len {
+            let (start, end) = self.ranges[i];
+            if base < end && req_end > start {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
 }
 
 /// Extract 9-bit page-table indices `(pml4, pdpt, pd, pt)` for `addr`.
@@ -256,6 +322,12 @@ pub fn map_page_2m(
     let pdpt = ensure_next_table(pool, root.phys, i4)?;
     let pd = ensure_next_table(pool, pdpt, i3)?;
     let table = pool.table_mut(pd).ok_or(MapError::InvalidTableAddress)?;
+    // HV-21: never silently clobber an existing 4 KiB page table directory entry.
+    if (table.entries[i2] & npt_pte::VALID) != 0
+        && (table.entries[i2] & npt_pte::PAGE_SIZE_BIT) == 0
+    {
+        return Err(MapError::SmallPageConflict);
+    }
     let aligned_pa = host_pa & !(LARGE_PAGE_SIZE - 1) & npt_pte::PA_MASK;
     table.entries[i2] =
         aligned_pa | (flags | npt_pte::VALID | npt_pte::USER | npt_pte::PAGE_SIZE_BIT);
