@@ -24,6 +24,9 @@ $EfiDst   = Join-Path $WorkDir "BOOTX64.EFI"
 $EspImg   = Join-Path $WorkDir "esp.img"
 $MkEspExe = Join-Path $WorkDir "mkesp.exe"
 $MkEspSrc = Join-Path $PSScriptRoot "mkesp.rs"
+$MkInitrdExe = Join-Path $WorkDir "mkinitrd.exe"
+$MkInitrdSrc = Join-Path $PSScriptRoot "mkinitrd.rs"
+$InitrdPath = Join-Path $WorkDir "initrd"
 $SerialLog = Join-Path $WorkDir "serial_e2e_test.log"
 
 if (-not (Test-Path $QemuBin)) {
@@ -57,7 +60,13 @@ if ($Linux) {
     if (-not (Test-Path $VmlinuzPath)) {
         throw "Linux bzImage not found at $VmlinuzPath (download Alpine vmlinuz-virt first)"
     }
-    & $MkEspExe $EspImg $EfiDst $VmlinuzPath
+    if (-not (Test-Path $MkInitrdExe)) {
+        rustc -O $MkInitrdSrc -o $MkInitrdExe
+        if ($LASTEXITCODE -ne 0) { throw "rustc mkinitrd failed" }
+    }
+    & $MkInitrdExe $InitrdPath
+    if ($LASTEXITCODE -ne 0) { throw "mkinitrd failed" }
+    & $MkEspExe $EspImg $EfiDst $VmlinuzPath $InitrdPath
 } else {
     & $MkEspExe $EspImg $EfiDst
 }
@@ -104,12 +113,13 @@ Write-Host "[4/4] Checking required milestones..."
 $required = if ($Linux) {
     @(
         "\[ESP\] loaded Linux bzImage",
+        "\[ESP\] loaded EFI\\BARESWAP\\INITRD",
         "\[HV\] TWO-LINUX MODE:",
         "Linux version 6\.",
-        "bareswap_slot=1",
-        "bareswap_slot=2",
-        "Linux Slot 1 booted & yielded \((0xCF9|SHUTDOWN|HLT)\) -> switching to Linux Slot 2",
-        "TWO-LINUX DEMO OK \(Slot 1 \+ Slot 2 both booted & swapped under BareSwap AMD-V\)!"
+        "\[USERSPACE\] Linux Slot 1 PID 1 ALIVE",
+        "\[USERSPACE\] Linux Slot 2 PID 1 ALIVE",
+        "\[USERSPACE\] Linux Slot 1 PID 1 RESUMED LIVE FROM RAM",
+        "TWO-LINUX DEMO OK"
     )
 } else {
     @(

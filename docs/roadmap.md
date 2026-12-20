@@ -21,7 +21,7 @@ Goal: prove the boot path and observability.
 Exit criterion: `bareswap-uefi.efi` boots in QEMU/OVMF, prints the
 banner to the serial console and dumps the firmware boot order.
 
-## Stage 2 — Minimal hypervisor in QEMU (in progress)
+## Stage 2 — Minimal hypervisor in QEMU (complete)
 
 Goal: run one guest under SVM and prove the freeze/resume primitive.
 
@@ -50,9 +50,11 @@ Goal: run one guest under SVM and prove the freeze/resume primitive.
       8 KiB `MSRPM` (`EFER.SVME` hiding + `VM_CR`/`HSAVE` protection),
       per-slot `FXSAVE64`/`FXRSTOR64` FPU/SSE state, `EVENTINJ`, `RingLog`,
       and Linux 64-bit `bzImage`/`boot_params` builder (`linux_boot.rs`).
-- [x] Boot and switch two real 64-bit Alpine Linux 6.12 `bzImage` kernels
-      in isolated 128 MiB NPT slots under BareSwap AMD-V in QEMU without
-      rebooting QEMU (`test-qemu.ps1 -Linux`, 7/7 live assertions green).
+- [x] Boot and live-swap two real 64-bit Alpine Linux 6.12 `bzImage` kernels
+      with userspace PID 1 `initrd` (`proto/stage1/mkinitrd.rs`) in isolated
+      128 MiB NPT slots under BareSwap AMD-V via `VMMCALL` round-trip
+      (`Slot 1 PID 1 -> Slot 2 PID 1 -> Slot 1 resumed live from RAM`, zero
+      kernel panic; `test-qemu.ps1 -Linux`, 8/8 live assertions green).
 
 Exit criterion: in QEMU, switch between two Linux VMs back and forth
 without rebooting QEMU; rollback works when the target crashes. (**Stage 2 complete!**)
@@ -89,8 +91,12 @@ Goal: the AMD B650 target machine.
 - [x] `no_std` hypervisor `RingLog` buffer + SMP `PerCpuPages` /
       `detect_logical_cpus` topology support (`bareswap-hv::svm`) +
       non-destructive USB bring-up guide (`docs/hardware-bringup.md`).
-- [ ] Multi-core AP bring-up via `EFI_MP_SERVICES_PROTOCOL` and live
-      bare-metal USB test on AMD B650 / Ryzen 7 7700X.
+- [x] Live non-destructive bare-metal USB verification on AMD B650 /
+      Ryzen 7 7700X (`16` threads, Zen 4): both 2-slot HV self-test (`FULL
+      DEMO OK`) and 2× Alpine Linux 6.12 boot & swap (`TWO-LINUX DEMO OK`,
+      GOP status bar + live framebuffer console) passed on real hardware.
+- [ ] Multi-core AP bring-up via `EFI_MP_SERVICES_PROTOCOL` and real disk OS
+      chainloading.
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

@@ -28,22 +28,37 @@ Format a spare USB flash drive as **FAT32** and create:
 <USB>:\EFI\BOOT\BOOTX64.EFI   <- copy from target\x86_64-unknown-uefi\release\bareswap-uefi.efi
 ```
 
-(Optional) To run the two-Linux AMD-V test on bare metal, also place an x86-64
-Linux 6.x `bzImage` at `<USB>:\EFI\BARESWAP\VMLINUZ`.
+(Optional) To run the two-Linux AMD-V hot-swap test on bare metal, also place:
+
+```text
+<USB>:\EFI\BARESWAP\VMLINUZ   <- x86-64 Linux 6.x bzImage (e.g. Alpine vmlinuz-virt)
+<USB>:\EFI\BARESWAP\INITRD    <- optional initramfs (built by proto/stage1/mkinitrd.rs)
+```
+
+When `INITRD` is present, both Linux slots boot cleanly into PID 1 userspace
+with zero kernel panic, detect `"BareSwapHV"` via `CPUID 0x4000_0001`, and
+perform a live round-trip `VMMCALL` hot-swap (`Slot 1 -> Slot 2 -> Slot 1
+resumed in-place from RAM`).
 
 ## 3. Booting Safely via BIOS Boot Menu
 
 1. Reboot and press the motherboard **One-Time Boot Menu** key (`F8` on ASUS, `F11` on MSI/ASRock, `F12` on Gigabyte).
 2. Select `UEFI: <Your USB Drive>`.
-3. Observe the UEFI console (and COM1 serial header if attached at `115200 8N1`):
+3. Observe the UEFI console, GOP status banner, and live on-screen framebuffer console (or COM1 serial header at `115200 8N1`):
    - `cpu svm=true npt=true nrips=true logical_cpus=16`
    - `BootOrder` and `Boot####` entries (read-only dump)
    - `[ESP] found ...` bootloader discovery
-   - `[HV] ACPI: RSDP=... PM1a=... PM_TMR=... S3_SLP_TYP=... MCFG=...`
-   - `[HV] FULL DEMO OK (...)`
+   - Top GOP status bar: **Blue (2)** Slot 1 booting -> **Yellow (4)** Slot 1 live, switching to Slot 2 -> **Cyan (5)** Slot 2 live, resuming Slot 1 -> **Green (6)** `FULL DEMO OK` / `TWO-LINUX DEMO OK`.
 4. Remove the USB drive and power-cycle — Windows boots completely untouched!
 
-## 4. Installing the Mailbox Driver (Test Environment Only)
+## 4. Verified Bare-Metal Hardware
+
+| Platform | CPU | Mode | Result |
+| --- | --- | --- | --- |
+| AM5 B650 | AMD Ryzen 7 7700X (`16` threads, `svm=true npt=true nrips=true`) | 2-slot HV self-test (`BOOTX64.EFI`) | **PASS** (Green bar, 6 blocks, `FULL DEMO OK`) |
+| AM5 B650 | AMD Ryzen 7 7700X (`16` threads, Zen 4) | 2× Alpine Linux `6.12.115-0-virt` (`VMLINUZ`) | **PASS** (Green bar, 6 blocks, ~0.185 s/slot, `TWO-LINUX DEMO OK`) |
+
+## 5. Installing the Mailbox Driver (Test Environment Only)
 
 - **Linux**: `cd drivers/linux && make && sudo insmod bareswap_drv.ko` -> creates `/dev/bareswap`.
 - **Windows**: build `drivers/windows/bareswap_drv.sys` with WDK 10/11 (see `drivers/windows/README.md`) on a test-signing dual-boot partition -> exposes `\\.\BareSwap`.

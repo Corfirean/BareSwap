@@ -1608,6 +1608,64 @@ fn run_two_linux_demo(
                     vmcb.set_rax(rax & !0xFF);
                 }
             }
+            exit_codes::VMMCALL => {
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+                if active_slot == 1 && !slot1_booted {
+                    slot1_booted = true;
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] === Linux Slot 1 PID 1 live VMMCALL -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
+                        vmcb2.rip()
+                    );
+                    fb_con.set_fg(0x00FA_CC15);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] === Linux Slot 1 PID 1 VMMCALL -> switching to Slot 2 ==="
+                    );
+                    fb_con.set_fg(0x00E2_E8F0);
+                    draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 live in RAM -> Slot 2 booting
+                    // SAFETY: ring 0, OSFXSR active.
+                    unsafe {
+                        svm::fxsave(&mut fpu1);
+                        svm::fxrstor(&fpu2);
+                    }
+                    active_slot = 2;
+                    vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                } else if active_slot == 2 && !slot2_booted {
+                    slot2_booted = true;
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] === Linux Slot 2 PID 1 live VMMCALL -> resuming LIVE Linux Slot 1 (RIP=0x{:x}) ===",
+                        vmcb1.rip()
+                    );
+                    fb_con.set_fg(0x0038_BDF8);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] === Linux Slot 2 PID 1 VMMCALL -> resuming LIVE Slot 1 ==="
+                    );
+                    fb_con.set_fg(0x00E2_E8F0);
+                    draw_status_bar(pages.gop_fb, 0x0006_B6D4, 5); // Cyan (5): Slot 2 live in RAM -> resuming Slot 1
+                    // SAFETY: ring 0, OSFXSR active.
+                    unsafe {
+                        svm::fxsave(&mut fpu2);
+                        svm::fxrstor(&fpu1);
+                    }
+                    active_slot = 1;
+                    vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
+                } else if slot1_booted && slot2_booted {
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & live-swapped under BareSwap AMD-V)!"
+                    );
+                    fb_con.set_fg(0x004A_DE80);
+                    let _ = writeln!(
+                        fb_con,
+                        "\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 live round-trip swap)!"
+                    );
+                    draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green (6): TWO-LINUX LIVE SWAP OK!
+                    return;
+                }
+            }
             exit_codes::SHUTDOWN => {
                 if active_slot == 1 && !slot1_booted {
                     slot1_booted = true;
