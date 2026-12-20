@@ -219,6 +219,9 @@ pub struct EspConfigOverrides {
     pub boot_guard_max_failures: Option<u8>,
     /// Whether `\EFI\BARESWAP\BOOT.LOG` writing is enabled.
     pub esp_boot_logging: Option<bool>,
+    /// When `true`, hook `ExitBootServices` and chainload `fallback_efi_path`
+    /// directly inside AMD-V Slot 1 (real OS Blue-Pill boot).
+    pub chainload_under_hv: bool,
     /// Optional fallback/primary `.efi` loader path (e.g. `EFI\Microsoft\Boot\bootmgfw.efi`).
     pub fallback_efi_len: usize,
     /// UTF-8 bytes of `fallback_efi_path` (`0..fallback_efi_len`).
@@ -233,6 +236,7 @@ impl EspConfigOverrides {
             watchdog_timeout_secs: None,
             boot_guard_max_failures: None,
             esp_boot_logging: None,
+            chainload_under_hv: false,
             fallback_efi_len: 0,
             fallback_efi_buf: [0; 128],
         }
@@ -318,6 +322,9 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
         .map(|v| v.clamp(1, 5) as u8);
     let esp_boot_logging =
         find_json_value(json, "\"esp_boot_logging\"").and_then(parse_bool_prefix);
+    let chainload_under_hv = find_json_value(json, "\"chainload_under_hv\"")
+        .and_then(parse_bool_prefix)
+        .unwrap_or(false);
     let mut fallback_efi_buf = [0u8; 128];
     let fallback_efi_len = find_json_value(json, "\"efi_path\"")
         .map_or(0, |v| parse_json_string_into(v, &mut fallback_efi_buf));
@@ -325,6 +332,7 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
         watchdog_timeout_secs,
         boot_guard_max_failures,
         esp_boot_logging,
+        chainload_under_hv,
         fallback_efi_len,
         fallback_efi_buf,
     }
@@ -414,13 +422,15 @@ mod tests {
             "protection": {
                 "watchdog_timeout_secs": 30,
                 "boot_guard_max_failures": 3,
-                "esp_boot_logging": false
+                "esp_boot_logging": false,
+                "chainload_under_hv": true
             }
         }"#;
         let ov = parse_esp_config_json(json);
         assert_eq!(ov.watchdog_timeout_secs, Some(30));
         assert_eq!(ov.boot_guard_max_failures, Some(3));
         assert_eq!(ov.esp_boot_logging, Some(false));
+        assert!(ov.chainload_under_hv);
         assert_eq!(
             ov.fallback_efi_path(),
             Some(r"EFI\Microsoft\Boot\bootmgfw.efi")

@@ -23,7 +23,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use uefi::boot::{AllocateType, LoadImageSource, MemoryType, SearchType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
@@ -494,6 +494,37 @@ fn main() -> Status {
     );
     if esp_logging_enabled {
         write_esp_boot_log(boot_log.as_bytes());
+    }
+
+    // Optional real-OS Blue-Pill chainload mode (enabled via `\EFI\BARESWAP\config.json`
+    // `"chainload_under_hv": true` + `"efi_path"`): hooks `ExitBootServices` and
+    // transitions the unmodified UEFI OS loader into AMD-V Slot 1 on the fly.
+    if esp_cfg.chainload_under_hv
+        && let Some(target_efi) = esp_cfg.fallback_efi_path()
+    {
+        // SAFETY: ring 0, valid dedicated BSP HSAVE page.
+        if unsafe { svm::enable_svm(bsp.hsave_pa) }.is_ok() {
+            // SAFETY: valid zeroed IOPM/MSRPM pages owned by hypervisor.
+            let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
+            iopm.zero();
+            let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
+            msrpm.zero();
+            msrpm.set_intercept(msr::EFER, true, true);
+            msrpm.set_intercept(msr::VM_CR, true, true);
+            msrpm.set_intercept(msr::VM_HSAVE_PA, true, true);
+
+            if install_exit_boot_services_hook(&pages) {
+                log_line(&alloc::format!(
+                    "[HV] ExitBootServices Blue-Pill hook armed -> chainloading {target_efi}"
+                ));
+                let _ = writeln!(boot_log, "bluepill_chainload={target_efi}");
+                if esp_logging_enabled {
+                    write_esp_boot_log(boot_log.as_bytes());
+                }
+                let _ = chainload_fallback_os(Some(target_efi), &mut boot_log);
+                return Status::SUCCESS;
+            }
+        }
     }
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
@@ -2122,6 +2153,233 @@ fn poll_safe_key() -> bool {
         }
         saw_esc
     })
+}
+
+/// Resident backing pointers for `bareswap_exit_boot_services_hook`.
+#[derive(Clone, Copy)]
+struct ExitBsHookState {
+    hsave_pa: u64,
+    host_vmcb_pa: u64,
+    vmcb1_pa: u64,
+    iopm_pa: u64,
+    msrpm_pa: u64,
+    npt_pool_pa: u64,
+    hv_stack_top_pa: u64,
+    gop_fb: Option<GopFb>,
+}
+
+type RawExitBootServicesFn =
+    unsafe extern "efiapi" fn(*mut core::ffi::c_void, usize) -> uefi::Status;
+
+static ORIG_EXIT_BOOT_SERVICES: AtomicPtr<core::ffi::c_void> =
+    AtomicPtr::new(core::ptr::null_mut());
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static mut EXIT_BS_HOOK_STATE: ExitBsHookState = ExitBsHookState {
+    hsave_pa: 0,
+    host_vmcb_pa: 0,
+    vmcb1_pa: 0,
+    iopm_pa: 0,
+    msrpm_pa: 0,
+    npt_pool_pa: 0,
+    hv_stack_top_pa: 0,
+    gop_fb: None,
+};
+static mut RESIDENT_BP_CTX: BluepillContext = BluepillContext {
+    guest_vmcb_pa: 0,
+    host_vmcb_pa: 0,
+    regs: GuestRegs {
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        rbp: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    },
+    resume_rip: 0,
+    resume_rsp: 0,
+    resume_rflags: 0,
+    user_data: 0,
+};
+
+/// Resident hypervisor VMEXIT loop for a Blue-Pilled real UEFI OS (Slot 1).
+extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
+    // SAFETY: `ctx_ptr` and `EXIT_BS_HOOK_STATE` are static backing memory.
+    let ctx = unsafe { &mut *ctx_ptr };
+    let st = unsafe { core::ptr::read(&raw const EXIT_BS_HOOK_STATE) };
+
+    // Build a 4 GiB identity NPT (2 MiB huge pages) and lazily expand >4 GiB on #NPF.
+    let npt_frames = unsafe {
+        core::slice::from_raw_parts_mut(st.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
+    };
+    let mut pool = NptPool::new(npt_frames, st.npt_pool_pa);
+    let Ok(npt_root) = create_root(&mut pool) else {
+        draw_status_bar(st.gop_fb, 0x00EF_4444, 5);
+        loop {
+            unsafe { svm::hlt() };
+        }
+    };
+    let _ = map_identity_range(&mut pool, npt_root, 0, 0x1_0000_0000, GUEST_RAM_FLAGS);
+
+    let host = unsafe { svm::capture_host_state() };
+    let vmcb = unsafe { &mut *(ctx.guest_vmcb_pa as *mut Vmcb) };
+    bluepill::init_bluepill_vmcb(
+        vmcb,
+        &host,
+        ctx.resume_rip,
+        ctx.resume_rsp,
+        ctx.resume_rflags,
+        npt_root.phys,
+        1,
+        st.iopm_pa,
+        st.msrpm_pa,
+    );
+    unsafe { svm::vmsave(ctx.guest_vmcb_pa) };
+    draw_status_bar(st.gop_fb, 0x0022_C55E, 6); // Green: real OS running inside AMD-V Slot 1
+
+    loop {
+        // SAFETY: ring 0, IF=0, SVM enabled, distinct guest/host VMCBs.
+        unsafe { svm::vmrun_full(ctx.guest_vmcb_pa, ctx.host_vmcb_pa, &mut ctx.regs) };
+        let code = vmcb.exitcode();
+        let rip = vmcb.rip();
+        let nrip = vmcb.nrip();
+        let rax = vmcb.rax();
+
+        match code {
+            exit_codes::CPUID => {
+                let leaf = rax as u32;
+                let subleaf = ctx.regs.rcx as u32;
+                let host_cpuid = svm::cpuid_count(leaf, subleaf);
+                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, 1, 0);
+                vmcb.set_rax(u64::from(filtered.eax));
+                ctx.regs.rbx = u64::from(filtered.ebx);
+                ctx.regs.rcx = u64::from(filtered.ecx);
+                ctx.regs.rdx = u64::from(filtered.edx);
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::MSR => {
+                let is_write = vmcb.exitinfo1() != 0;
+                let msr_id = ctx.regs.rcx as u32;
+                let write_val = (ctx.regs.rdx << 32) | (rax & 0xFFFF_FFFF);
+                match svm::emulate_msr(msr_id, is_write, write_val, vmcb.efer()) {
+                    MsrAction::ReturnValue(val) => {
+                        vmcb.set_rax(val & 0xFFFF_FFFF);
+                        ctx.regs.rdx = val >> 32;
+                    }
+                    MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                }
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::NPF => {
+                let fault_pa = vmcb.exitinfo2();
+                if fault_pa >= (1u64 << 48) {
+                    vmcb.inject_exception(13, Some(0));
+                } else {
+                    let page_2m = fault_pa & !0x1F_FFFF;
+                    let _ = map_identity_range(
+                        &mut pool,
+                        npt_root,
+                        page_2m,
+                        0x20_0000,
+                        GUEST_RAM_FLAGS,
+                    );
+                }
+            }
+            exit_codes::VMMCALL => {
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
+            }
+            exit_codes::HLT => {
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 1 });
+            }
+            _ => {
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+        }
+    }
+}
+
+/// Intercepted `EFI_BOOT_SERVICES.ExitBootServices` entry point.
+///
+/// Forwards directly to firmware first; once firmware returns `EFI_SUCCESS`,
+/// transparently transitions the calling OS into AMD-V Slot 1 via
+/// [`bluepill::bluepill_enter`] and returns `EFI_SUCCESS` inside guest mode.
+unsafe extern "efiapi" fn bareswap_exit_boot_services_hook(
+    image_handle: *mut core::ffi::c_void,
+    map_key: usize,
+) -> uefi::Status {
+    let orig_ptr = ORIG_EXIT_BOOT_SERVICES.load(Ordering::Acquire);
+    if orig_ptr.is_null() {
+        return uefi::Status::UNSUPPORTED;
+    }
+    // SAFETY: `orig_ptr` was saved from `BootServices.exit_boot_services`.
+    let orig: RawExitBootServicesFn = unsafe { core::mem::transmute(orig_ptr) };
+    let status = unsafe { orig(image_handle, map_key) };
+    if status != uefi::Status::SUCCESS {
+        // Firmware rejected stale map_key (normal retry path for Windows/Linux).
+        return status;
+    }
+    if HOOK_ACTIVE.swap(false, Ordering::AcqRel) {
+        // SAFETY: ring 0, BootServices exited, BSP owns static hook state.
+        unsafe {
+            svm::cli();
+            let st = core::ptr::read(&raw const EXIT_BS_HOOK_STATE);
+            if svm::enable_svm(st.hsave_pa).is_ok() {
+                let ctx_ptr = &raw mut RESIDENT_BP_CTX;
+                (*ctx_ptr).guest_vmcb_pa = st.vmcb1_pa;
+                (*ctx_ptr).host_vmcb_pa = st.host_vmcb_pa;
+                let _ = bluepill::bluepill_enter(
+                    &mut *ctx_ptr,
+                    st.hv_stack_top_pa,
+                    resident_os_host_loop,
+                );
+            }
+        }
+    }
+    uefi::Status::SUCCESS
+}
+
+/// Patch `EFI_BOOT_SERVICES.ExitBootServices` in the UEFI System Table and
+/// recompute `BootServices.header.crc32`.
+fn install_exit_boot_services_hook(pages: &BackingPages) -> bool {
+    let Some(st_ptr) = uefi::table::system_table_raw() else {
+        return false;
+    };
+    // SAFETY: called on BSP before `ExitBootServices` with valid UEFI System Table.
+    unsafe {
+        let bs = (*st_ptr.as_ptr()).boot_services;
+        if bs.is_null() {
+            return false;
+        }
+        EXIT_BS_HOOK_STATE = ExitBsHookState {
+            hsave_pa: pages.hsave_pa,
+            host_vmcb_pa: pages.host_vmcb_pa,
+            vmcb1_pa: pages.vmcb1_pa,
+            iopm_pa: pages.iopm_pa,
+            msrpm_pa: pages.msrpm_pa,
+            npt_pool_pa: pages.npt_pool_pa,
+            hv_stack_top_pa: pages.hv_stack_top_pa,
+            gop_fb: pages.gop_fb,
+        };
+        let orig = (*bs).exit_boot_services as *mut core::ffi::c_void;
+        ORIG_EXIT_BOOT_SERVICES.store(orig, Ordering::Release);
+        (*bs).exit_boot_services = bareswap_exit_boot_services_hook;
+        (*bs).header.crc = 0;
+        let hdr_size = (*bs).header.size as usize;
+        if (24..=4096).contains(&hdr_size) {
+            let raw_bytes = core::slice::from_raw_parts(bs.cast::<u8>(), hdr_size);
+            (*bs).header.crc = bootguard::crc32(raw_bytes);
+        }
+        HOOK_ACTIVE.store(true, Ordering::Release);
+    }
+    true
 }
 
 /// Backing state passed to the Blue-Pill self-test host VMEXIT loop.
