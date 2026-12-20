@@ -79,13 +79,24 @@ static NTSTATUS BareswapDeviceControl(
 
 	case IOCTL_BARESWAP_CALL: {
 		struct bareswap_ioc_call *call = (struct bareswap_ioc_call *)sysBuf;
+		int i;
+		BOOLEAN badReserved = FALSE;
 		if (inLen < sizeof(struct bareswap_hv_request) ||
 		    outLen < sizeof(struct bareswap_ioc_call) || !call) {
 			status = STATUS_BUFFER_TOO_SMALL;
 			break;
 		}
+		/* DRV-02: validate hypercall id and zeroed reserved words. */
+		for (i = 0; i < 10; i++) {
+			if (call->req.reserved[i] != 0) {
+				badReserved = TRUE;
+				break;
+			}
+		}
 		if (call->req.magic != BARESWAP_MAGIC ||
-		    call->req.version != BARESWAP_PROTOCOL_VERSION) {
+		    call->req.version != BARESWAP_PROTOCOL_VERSION ||
+		    call->req.hypercall > 8U ||
+		    badReserved) {
 			status = STATUS_INVALID_PARAMETER;
 			break;
 		}
@@ -103,6 +114,13 @@ static NTSTATUS BareswapDeviceControl(
 			(PUCHAR)ext->SharedVa + SHARED_OFF_RESPONSE,
 			sizeof(call->resp));
 		ExReleaseFastMutex(&ext->Lock);
+
+		if (call->resp.magic != BARESWAP_MAGIC ||
+		    call->resp.version != BARESWAP_PROTOCOL_VERSION ||
+		    call->resp.seq != call->req.seq) {
+			status = STATUS_DEVICE_PROTOCOL_ERROR;
+			break;
+		}
 
 		status = STATUS_SUCCESS;
 		info = sizeof(struct bareswap_ioc_call);

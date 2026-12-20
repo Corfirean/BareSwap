@@ -55,12 +55,26 @@ static long bareswap_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 	case BARESWAP_IOC_CALL: {
 		struct bareswap_ioc_call call;
+		int i;
 
 		if (copy_from_user(&call.req, uarg, sizeof(call.req)))
 			return -EFAULT;
 		if (call.req.magic != BARESWAP_MAGIC ||
-		    call.req.version != BARESWAP_PROTOCOL_VERSION)
+		    call.req.version != BARESWAP_PROTOCOL_VERSION ||
+		    call.req.hypercall > BARESWAP_HC_READ_LOG)
 			return -EINVAL;
+		/* DRV-02: require zeroed reserved fields. */
+		for (i = 0; i < 10; i++) {
+			if (call.req.reserved[i] != 0)
+				return -EINVAL;
+		}
+		/* DRV-02: require CAP_SYS_ADMIN for privileged state-changing hypercalls. */
+		if ((call.req.hypercall == BARESWAP_HC_REQUEST_SWAP ||
+		     call.req.hypercall == BARESWAP_HC_FREEZE ||
+		     call.req.hypercall == BARESWAP_HC_THAW ||
+		     call.req.hypercall == BARESWAP_HC_ROLLBACK) &&
+		    !capable(CAP_SYS_ADMIN))
+			return -EPERM;
 
 		mutex_lock(&bareswap_lock);
 		memcpy((u8 *)bareswap_shared_va + SHARED_OFF_REQUEST,
@@ -72,6 +86,12 @@ static long bareswap_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		       sizeof(call.resp));
 		mutex_unlock(&bareswap_lock);
 
+		/* DRV-02: verify hypervisor response framing. */
+		if (call.resp.magic != BARESWAP_MAGIC ||
+		    call.resp.version != BARESWAP_PROTOCOL_VERSION ||
+		    call.resp.seq != call.req.seq)
+			return -EIO;
+
 		if (copy_to_user(uarg, &call, sizeof(call)))
 			return -EFAULT;
 		return 0;
@@ -81,8 +101,15 @@ static long bareswap_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 }
 
+static int bareswap_open(struct inode *inode, struct file *filp)
+{
+	return nonseekable_open(inode, filp);
+}
+
 static const struct file_operations bareswap_fops = {
 	.owner          = THIS_MODULE,
+	.open           = bareswap_open,
+	.llseek         = noop_llseek,
 	.unlocked_ioctl = bareswap_ioctl,
 	.compat_ioctl   = compat_ptr_ioctl,
 };
