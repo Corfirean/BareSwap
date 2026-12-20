@@ -91,7 +91,7 @@ $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
 ) -PassThru -NoNewWindow
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$doneMarker = if ($Linux) { "TWO-LINUX DEMO OK" } else { "FULL DEMO OK" }
+$doneMarker = if ($Linux) { "TWO-LINUX DEMO OK" } else { "BLUE-PILL LIVE TRANSITION OK" }
 while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 300
     if ((Test-Path $SerialLog) -and ((Get-Content $SerialLog -Raw -ErrorAction SilentlyContinue) -match $doneMarker)) {
@@ -136,7 +136,8 @@ $required = if ($Linux) {
         "PCIe ECAM filter OK: hid GPU 01:00\.0 at PA 0xe0100000 -> spoofed 0xffffffff",
         "sentinel=0x11112222 \(RAM preserved!\)",
         "WATCHDOG EXPIRED at real t=\d+ms \(slot 2 hung\) -> rolling back to slot 1!",
-        "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!"
+        "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!",
+        "BLUE-PILL LIVE TRANSITION OK \(CPUID=BareSwapHV, EFER\.SVME=0, seamless guest return\)!"
     )
 }
 

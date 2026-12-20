@@ -40,6 +40,7 @@ use bareswap_hv::acpi::{
     self, FadtInfo, McfgAllocation, PM_TIMER_FREQ_HZ, PmAction, PmTimerClock, decide_pm_action,
     pm1_cnt,
 };
+use bareswap_hv::bluepill::{self, BLUEPILL_STOP_MAGIC, BluepillContext};
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
 use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
@@ -165,6 +166,7 @@ struct BackingPages {
     iopm_pa: u64,
     msrpm_pa: u64,
     npt_pool_pa: u64,
+    hv_stack_top_pa: u64,
     linux_kernel: Option<LoadedKernel>,
     linux_initrd: Option<LoadedKernel>,
 }
@@ -406,8 +408,9 @@ fn main() -> Status {
     };
 
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices.
+    const HV_STACK_PAGES: usize = 16; // 64 KiB dedicated hypervisor host stack
     let svm_pages_total = smp_cpus * PAGES_PER_CPU;
-    let (Ok(per_cpu_ptr), Ok(iopm_ptr), Ok(msrpm_ptr), Ok(npt_ptr)) = (
+    let (Ok(per_cpu_ptr), Ok(iopm_ptr), Ok(msrpm_ptr), Ok(npt_ptr), Ok(hv_stack_ptr)) = (
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
             MemoryType::LOADER_DATA,
@@ -420,8 +423,13 @@ fn main() -> Status {
             MemoryType::LOADER_DATA,
             NPT_POOL_PAGES,
         ),
+        uefi::boot::allocate_pages(
+            AllocateType::AnyPages,
+            MemoryType::LOADER_DATA,
+            HV_STACK_PAGES,
+        ),
     ) else {
-        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM backing pages");
+        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack backing pages");
         return Status::OUT_OF_RESOURCES;
     };
 
@@ -472,6 +480,7 @@ fn main() -> Status {
         iopm_pa: iopm_ptr.as_ptr() as u64,
         msrpm_pa: msrpm_ptr.as_ptr() as u64,
         npt_pool_pa: npt_ptr.as_ptr() as u64,
+        hv_stack_top_pa: hv_stack_ptr.as_ptr() as u64 + (HV_STACK_PAGES as u64 * PAGE_SIZE),
         linux_kernel,
         linux_initrd,
     };
@@ -1105,6 +1114,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         "[HV] FULL DEMO OK (ACPI + CPUID + MSRPM/EFER + FPU + Mailbox + NPT + PCIe GPU Hide + Fake-S3 + PM Timer Rollback)!"
                     );
                     draw_status_bar(pages.gop_fb, 0x0022_C55E, 6); // Green: FULL DEMO OK!
+                    run_bluepill_self_test(uart, pages);
                     return;
                 } else {
                     let _ = writeln!(
@@ -2112,6 +2122,164 @@ fn poll_safe_key() -> bool {
         }
         saw_esc
     })
+}
+
+/// Backing state passed to the Blue-Pill self-test host VMEXIT loop.
+struct BluepillTestState {
+    uart_ptr: *mut bareswap_hv::com::Uart,
+    iopm_pa: u64,
+    msrpm_pa: u64,
+    npt_pool_pa: u64,
+    gop_fb: Option<GopFb>,
+}
+
+/// Resident host VMEXIT loop for the live Blue-Pill transition proof.
+extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
+    // SAFETY: `ctx_ptr` and `user_data` point to live stack/backing frames.
+    let ctx = unsafe { &mut *ctx_ptr };
+    let st = unsafe { &*(ctx.user_data as *const BluepillTestState) };
+    let uart = unsafe { &mut *st.uart_ptr };
+
+    // Build a 4 GiB identity NPT (2 MiB huge pages) for the live UEFI guest.
+    // SAFETY: `npt_pool_pa` owns `NPT_POOL_PAGES` contiguous 4 KiB frames.
+    let npt_frames = unsafe {
+        core::slice::from_raw_parts_mut(st.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
+    };
+    let mut pool = NptPool::new(npt_frames, st.npt_pool_pa);
+    let Ok(bp_npt) = create_root(&mut pool) else {
+        let _ = writeln!(uart, "[HV] ERROR: Blue-Pill NPT root alloc failed");
+        loop {
+            unsafe { svm::hlt() };
+        }
+    };
+    if map_identity_range(&mut pool, bp_npt, 0, 0x1_0000_0000, GUEST_RAM_FLAGS).is_err() {
+        let _ = writeln!(uart, "[HV] ERROR: Blue-Pill 4 GiB NPT map failed");
+        loop {
+            unsafe { svm::hlt() };
+        }
+    }
+
+    // SAFETY: ring 0 in 64-bit long mode, valid guest VMCB.
+    let host = unsafe { svm::capture_host_state() };
+    let vmcb = unsafe { &mut *(ctx.guest_vmcb_pa as *mut Vmcb) };
+    bluepill::init_bluepill_vmcb(
+        vmcb,
+        &host,
+        ctx.resume_rip,
+        ctx.resume_rsp,
+        ctx.resume_rflags,
+        bp_npt.phys,
+        3,
+        st.iopm_pa,
+        st.msrpm_pa,
+    );
+    unsafe { svm::vmsave(ctx.guest_vmcb_pa) };
+
+    for _ in 0..1024u32 {
+        // SAFETY: ring 0, IF=0, SVM enabled, distinct guest/host VMCBs.
+        unsafe { svm::vmrun_full(ctx.guest_vmcb_pa, ctx.host_vmcb_pa, &mut ctx.regs) };
+        let code = vmcb.exitcode();
+        let rip = vmcb.rip();
+        let nrip = vmcb.nrip();
+        let rax = vmcb.rax();
+
+        match code {
+            exit_codes::CPUID => {
+                let leaf = rax as u32;
+                let subleaf = ctx.regs.rcx as u32;
+                let host_cpuid = svm::cpuid_count(leaf, subleaf);
+                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, 1, 0);
+                vmcb.set_rax(u64::from(filtered.eax));
+                ctx.regs.rbx = u64::from(filtered.ebx);
+                ctx.regs.rcx = u64::from(filtered.ecx);
+                ctx.regs.rdx = u64::from(filtered.edx);
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::MSR => {
+                let is_write = vmcb.exitinfo1() != 0;
+                let msr_id = ctx.regs.rcx as u32;
+                let write_val = (ctx.regs.rdx << 32) | (rax & 0xFFFF_FFFF);
+                match svm::emulate_msr(msr_id, is_write, write_val, vmcb.efer()) {
+                    MsrAction::ReturnValue(val) => {
+                        vmcb.set_rax(val & 0xFFFF_FFFF);
+                        ctx.regs.rdx = val >> 32;
+                    }
+                    MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                }
+                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            exit_codes::NPF => {
+                let fault_pa = vmcb.exitinfo2();
+                let page_2m = fault_pa & !0x1F_FFFF;
+                let _ = map_identity_range(&mut pool, bp_npt, page_2m, 0x20_0000, GUEST_RAM_FLAGS);
+            }
+            exit_codes::VMMCALL if rax == BLUEPILL_STOP_MAGIC => {
+                let checks_ok = ctx.regs.rcx == 1;
+                if checks_ok {
+                    let _ = writeln!(
+                        uart,
+                        "[HV] BLUE-PILL LIVE TRANSITION OK (CPUID=BareSwapHV, EFER.SVME=0, seamless guest return)!"
+                    );
+                    draw_status_bar(st.gop_fb, 0x0022_C55E, 6);
+                } else {
+                    let _ = writeln!(uart, "[HV] ERROR: Blue-Pill guest verification failed");
+                    draw_status_bar(st.gop_fb, 0x00EF_4444, 7);
+                }
+                loop {
+                    unsafe { svm::hlt() };
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    uart,
+                    "[HV] ERROR: unexpected Blue-Pill VMEXIT code=0x{code:x} rip=0x{rip:x}"
+                );
+                draw_status_bar(st.gop_fb, 0x00EF_4444, 7);
+                loop {
+                    unsafe { svm::hlt() };
+                }
+            }
+        }
+    }
+    loop {
+        unsafe { svm::hlt() };
+    }
+}
+
+/// Prove live Blue-Pill transition: switches the currently executing CPU into
+/// AMD-V guest mode on the same stack, verifies `CPUID 0x4000_0000` returns
+/// `"BareSwapHV"` and `RDMSR EFER` hides `SVME`, then signals completion.
+fn run_bluepill_self_test(uart: &mut bareswap_hv::com::Uart, pages: &BackingPages) {
+    let mut test_state = BluepillTestState {
+        uart_ptr: uart as *mut _,
+        iopm_pa: pages.iopm_pa,
+        msrpm_pa: pages.msrpm_pa,
+        npt_pool_pa: pages.npt_pool_pa,
+        gop_fb: pages.gop_fb,
+    };
+    let mut ctx = BluepillContext {
+        guest_vmcb_pa: pages.vmcb1_pa,
+        host_vmcb_pa: pages.host_vmcb_pa,
+        regs: GuestRegs::default(),
+        resume_rip: 0,
+        resume_rsp: 0,
+        resume_rflags: 0,
+        user_data: (&raw mut test_state) as u64,
+    };
+
+    // SAFETY: ring 0, IF=0, SVM enabled, dedicated 64 KiB hypervisor stack.
+    let rc = unsafe {
+        bluepill::bluepill_enter(&mut ctx, pages.hv_stack_top_pa, bluepill_test_host_loop)
+    };
+
+    // --- NOW EXECUTING IN AMD-V GUEST MODE ON THE EXACT SAME STACK! ---
+    let (_, hv_ebx, _, _) = svm::cpuid(0x4000_0000);
+    // SAFETY: running in ring 0 inside guest mode; MSRPM intercepts EFER.
+    let guest_efer = unsafe { svm::rdmsr(msr::EFER) };
+    let ok = rc == 0 && hv_ebx == HV_VENDOR_EBX && (guest_efer & msr::EFER_SVME) == 0;
+    // SAFETY: guest mode with VMMCALL intercept active.
+    unsafe { bluepill::vmmcall_with_args(BLUEPILL_STOP_MAGIC, u64::from(ok)) };
 }
 
 /// Read optional `\EFI\BARESWAP\config.json` (up to 4 KiB) for protection overrides.

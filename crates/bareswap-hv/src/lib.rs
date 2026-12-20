@@ -25,6 +25,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod acpi;
+pub mod bluepill;
 pub mod com;
 pub mod e820;
 pub mod linux_boot;
