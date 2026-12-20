@@ -204,6 +204,13 @@ pub fn parse_linux_esp_rw(proc_mounts: &str) -> bool {
     false
 }
 
+/// Resolve a Windows system executable inside `%SystemRoot%\System32` (APP-09).
+#[cfg(windows)]
+fn win_system32(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::PathBuf::from(root).join("System32").join(exe)
+}
+
 /// Pure command specification for Windows S3 sleep entry (`SetSuspendState`).
 #[must_use]
 pub const fn windows_s3_sleep_command() -> (&'static str, &'static [&'static str]) {
@@ -227,7 +234,7 @@ impl PlatformOps for Windows {
     fn fast_startup_enabled(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("reg.exe")
+            let output = std::process::Command::new(win_system32("reg.exe"))
                 .args([
                     "query",
                     r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
@@ -252,7 +259,7 @@ impl PlatformOps for Windows {
         #[cfg(windows)]
         {
             let (bin, args) = windows_s3_sleep_command();
-            let status = std::process::Command::new(bin)
+            let status = std::process::Command::new(win_system32(bin))
                 .args(args)
                 .status()
                 .map_err(|_| PlatformError::Io)?;
@@ -272,7 +279,7 @@ impl PlatformOps for Windows {
         #[cfg(windows)]
         {
             let (bin, args) = windows_reboot_fw_command();
-            let status = std::process::Command::new(bin)
+            let status = std::process::Command::new(win_system32(bin))
                 .args(args)
                 .status()
                 .map_err(|_| PlatformError::Io)?;
@@ -316,7 +323,7 @@ impl PlatformOps for Windows {
     fn hibernation_enabled(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("reg.exe")
+            let output = std::process::Command::new(win_system32("reg.exe"))
                 .args([
                     "query",
                     r"HKLM\SYSTEM\CurrentControlSet\Control\Power",
@@ -339,7 +346,7 @@ impl PlatformOps for Windows {
     fn bitlocker_active(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("manage-bde.exe")
+            let output = std::process::Command::new(win_system32("manage-bde.exe"))
                 .args(["-status", "C:"])
                 .output()
                 .ok()?;
@@ -357,7 +364,7 @@ impl PlatformOps for Windows {
     fn s3_sleep_supported(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("powercfg.exe")
+            let output = std::process::Command::new(win_system32("powercfg.exe"))
                 .arg("/a")
                 .output()
                 .ok()?;

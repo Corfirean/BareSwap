@@ -80,6 +80,7 @@ fn build_status(
 }
 
 /// Validate and store a new [`ProfileConfig`], returning its [`ConflictReport`].
+#[cfg(test)]
 fn apply_config(store: &mut ProfileConfig, next: ProfileConfig) -> Result<ConflictReport, String> {
     let report = next.validate_all().map_err(|e| e.to_string())?;
     *store = next;
@@ -131,22 +132,24 @@ fn save_config(
     state: tauri::State<AppState>,
     config: ProfileConfig,
 ) -> Result<ConflictReport, String> {
-    let mut store = state.config.lock().map_err(|e| e.to_string())?;
-    let report = apply_config(&mut store, config)?;
+    let report = config.validate_all().map_err(|e| e.to_string())?;
+    // APP-14: persist to disk BEFORE mutating in-memory state.
     if let Ok(path_guard) = state.config_path.lock()
         && let Some(path) = path_guard.as_deref()
     {
-        store
+        config
             .save_to_file_atomic(path)
             .map_err(|e| format!("failed to persist config: {e}"))?;
     }
-    if let Some(mirror) = store.protection.esp_mirror_path.as_deref()
+    if let Some(mirror) = config.protection.esp_mirror_path.as_deref()
         && !mirror.trim().is_empty()
     {
-        store
+        config
             .save_to_file_atomic(std::path::Path::new(mirror))
             .map_err(|e| format!("failed to mirror config to ESP: {e}"))?;
     }
+    let mut store = state.config.lock().map_err(|e| e.to_string())?;
+    *store = config;
     Ok(report)
 }
 
@@ -266,8 +269,17 @@ fn get_swap_events(state: tauri::State<AppState>) -> Result<Vec<SwapEvent>, Stri
     log.read_recent(25).map_err(|e| e.to_string())
 }
 
+/// Read at most 64 KiB of a UTF-8 log file (APP-12).
+fn read_capped_log(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(65_536).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Locate and read `\EFI\BARESWAP\BOOT.LOG` from a mounted ESP/USB volume
-/// (read-only) so the Safety & Logs tab can display bare-metal UEFI logs.
+/// (read-only, capped at 64 KiB) so the Safety & Logs tab can display bare-metal UEFI logs.
 #[tauri::command]
 fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, String> {
     if let Ok(cfg) = state.config.lock()
@@ -275,7 +287,7 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
         && let Some(parent) = std::path::Path::new(mirror).parent()
     {
         let candidate = parent.join("BOOT.LOG");
-        if let Ok(text) = std::fs::read_to_string(&candidate) {
+        if let Some(text) = read_capped_log(&candidate) {
             return Ok(Some(format!("[{}]\n{}", candidate.display(), text)));
         }
     }
@@ -285,7 +297,7 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
             "/boot/efi/EFI/BARESWAP/BOOT.LOG",
             "/efi/EFI/BARESWAP/BOOT.LOG",
         ] {
-            if let Ok(text) = std::fs::read_to_string(p) {
+            if let Some(text) = read_capped_log(std::path::Path::new(p)) {
                 return Ok(Some(format!("[{p}]\n{text}")));
             }
         }
@@ -294,7 +306,7 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
     {
         for letter in b'D'..=b'Z' {
             let p = format!("{}:\\EFI\\BARESWAP\\BOOT.LOG", letter as char);
-            if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Some(text) = read_capped_log(std::path::Path::new(&p)) {
                 return Ok(Some(format!("[{p}]\n{text}")));
             }
         }

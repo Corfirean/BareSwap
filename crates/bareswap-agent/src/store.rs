@@ -246,7 +246,12 @@ impl ProfileConfig {
             .to_json()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?; // APP-14: ensure durability before atomic rename.
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }

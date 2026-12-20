@@ -274,14 +274,16 @@ impl MailboxTransport for WindowsDeviceTransport {
             resp: HvResponse::new(),
         };
         let mut returned = 0u32;
-        // SAFETY: `buf` is 128 bytes `#[repr(C)]` matching `struct bareswap_ioc_call`.
+        let buf_ptr: *mut core::ffi::c_void = (&raw mut buf).cast();
+        // SAFETY: `buf` is 128 bytes `#[repr(C)]` matching `struct bareswap_ioc_call`;
+        // using a single raw `*mut` pointer avoids simultaneous shared/mut aliasing (APP-14).
         let ok = unsafe {
             win_ffi::DeviceIoControl(
                 self.handle,
                 IOCTL_WIN_CALL,
-                core::ptr::from_ref(&buf).cast(),
+                buf_ptr.cast_const(),
                 core::mem::size_of::<IocCallBuffer>() as u32,
-                core::ptr::from_mut(&mut buf).cast(),
+                buf_ptr,
                 core::mem::size_of::<IocCallBuffer>() as u32,
                 &mut returned,
                 core::ptr::null_mut(),

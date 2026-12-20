@@ -47,7 +47,7 @@ try {
     Pop-Location
 }
 
-if (-not (Test-Path $MkEspExe)) {
+if (-not (Test-Path $MkEspExe) -or ((Get-Item $MkEspSrc).LastWriteTimeUtc -gt (Get-Item $MkEspExe).LastWriteTimeUtc)) {
     Write-Host "[2/4] Building mkesp helper..."
     rustc -O $MkEspSrc -o $MkEspExe
     if ($LASTEXITCODE -ne 0) { throw "rustc mkesp failed" }
@@ -60,7 +60,7 @@ if ($Linux) {
     if (-not (Test-Path $VmlinuzPath)) {
         throw "Linux bzImage not found at $VmlinuzPath (download Alpine vmlinuz-virt first)"
     }
-    if (-not (Test-Path $MkInitrdExe)) {
+    if (-not (Test-Path $MkInitrdExe) -or ((Get-Item $MkInitrdSrc).LastWriteTimeUtc -gt (Get-Item $MkInitrdExe).LastWriteTimeUtc)) {
         rustc -O $MkInitrdSrc -o $MkInitrdExe
         if ($LASTEXITCODE -ne 0) { throw "rustc mkinitrd failed" }
     }
@@ -81,6 +81,7 @@ $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
     "-smp", "4",
     "-m", $MemArg,
     "-cpu", "EPYC",
+    "-net", "none",
     "-nographic",
     "-no-reboot",
     "-drive", "if=pflash,format=raw,readonly=on,file=$OvmfCode",
