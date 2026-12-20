@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod bootguard;
 pub mod bootvars;
 pub mod fb_console;
 

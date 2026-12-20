@@ -13,7 +13,7 @@
 //! | `0xC0` | ...  | reserved      |
 
 use bareswap_protocol::abi::{
-    HYPERCALL_HEARTBEAT, HYPERCALL_LOG, HYPERCALL_NOP, HYPERCALL_QUERY_STATUS,
+    HYPERCALL_HEARTBEAT, HYPERCALL_LOG, HYPERCALL_NOP, HYPERCALL_QUERY_STATUS, HYPERCALL_READ_LOG,
     HYPERCALL_REQUEST_SWAP, HYPERCALL_ROLLBACK, HvRequest, HvResponse,
 };
 use bareswap_protocol::shared::{SharedHeader, shared_flags};
@@ -74,6 +74,17 @@ pub enum MailboxAction {
     RollbackRequested,
     /// Agent appended a log entry for export.
     LogSubmitted,
+    /// Agent requested a snapshot of the hypervisor ring log into `SharedPage::reserved`.
+    ReadLogRequested,
+}
+
+/// Copy the newest bytes of `log` into `page.reserved` (4-byte little-endian
+/// length header followed by UTF-8 log bytes) and return the byte count copied.
+pub fn copy_ringlog_to_shared_page(page: &mut SharedPage, log: &crate::ringlog::RingLog) -> usize {
+    let max_payload = page.reserved.len().saturating_sub(4);
+    let copied = log.copy_out(&mut page.reserved[4..4 + max_payload]);
+    page.reserved[0..4].copy_from_slice(&(copied as u32).to_le_bytes());
+    copied
 }
 
 /// Process `page.request` against `active_slot` and `watchdog`, writing the
@@ -120,6 +131,10 @@ pub fn dispatch_hypercall(
             }
             HYPERCALL_LOG => {
                 action = MailboxAction::LogSubmitted;
+                HvStatus::Ok
+            }
+            HYPERCALL_READ_LOG => {
+                action = MailboxAction::ReadLogRequested;
                 HvStatus::Ok
             }
             _ => HvStatus::NotSupported,
@@ -240,5 +255,27 @@ mod tests {
             MailboxAction::None
         );
         assert_eq!(page.response.status, HvStatus::NotSupported.as_code());
+    }
+
+    #[test]
+    fn read_log_hypercall_copies_ringlog_into_shared_page() {
+        use core::fmt::Write as _;
+        let mut page = SharedPage::new();
+        let mut wd = Watchdog::new(15_000);
+        let mut log = crate::ringlog::RingLog::new();
+        log.write_str("[HV] swap 1->2 ok\n").unwrap();
+
+        page.request.hypercall = HYPERCALL_READ_LOG;
+        page.request.seq = 9;
+        let action = dispatch_hypercall(&mut page, 1, 500, &mut wd);
+        assert_eq!(action, MailboxAction::ReadLogRequested);
+        assert_eq!(page.response.status, HvStatus::Ok as u32);
+        assert_eq!(page.response.seq, 9);
+
+        let copied = copy_ringlog_to_shared_page(&mut page, &log);
+        assert_eq!(copied, b"[HV] swap 1->2 ok\n".len());
+        let len = u32::from_le_bytes(page.reserved[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len, copied);
+        assert_eq!(&page.reserved[4..4 + len], b"[HV] swap 1->2 ok\n");
     }
 }

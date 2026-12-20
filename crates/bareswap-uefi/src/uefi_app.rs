@@ -27,9 +27,10 @@ use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
-use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode};
+use uefi::proto::console::text::{Key, ScanCode};
+use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode, FileSystemInfo};
 use uefi::proto::pi::mp::MpServices;
-use uefi::runtime::VariableVendor;
+use uefi::runtime::{VariableAttributes, VariableVendor};
 use uefi::table::cfg::ConfigTableEntry;
 
 use bareswap_hv::acpi::{
@@ -56,11 +57,17 @@ use bareswap_hv::svm::{
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
 
+use crate::bootguard::{
+    self, BOOT_GUARD_SIZE, BootDecision, BootGuardState, BootLogBuffer, MIN_ESP_FREE_BYTES_FOR_LOG,
+};
 use crate::bootvars;
 use crate::fb_console::{FbConsole, GopFb};
 
 /// Firmware variable namespace for `BootOrder` / `Boot####`.
 const EFI_GLOBAL: VariableVendor = VariableVendor::GLOBAL_VARIABLE;
+/// Private UEFI NVRAM vendor GUID for `BareSwapBootState`.
+const BARESWAP_VENDOR: VariableVendor =
+    VariableVendor(uefi::guid!("8b4a1e20-7c3f-4d9a-9e11-524153574150"));
 
 /// Stage-2 test quota per guest slot (64 MiB fits comfortably in QEMU's 256 MiB).
 const STAGE2_SLOT_QUOTA: u64 = 64 * 1024 * 1024;
@@ -295,6 +302,10 @@ fn main() -> Status {
     uart.init();
     uart.write_str("[COM1] 16550 UART initialized (115200 8N1)\r\n");
 
+    let mut boot_log = BootLogBuffer::new();
+    let _ = writeln!(boot_log, "=== BareSwap UEFI boot log ===");
+    let _ = writeln!(boot_log, "hv_version={}", bareswap_hv::HV_VERSION);
+
     // 1) Banner (UEFI stdout; OVMF mirrors ConOut to COM1 automatically).
     log_line("");
     log_line("=== BareSwap UEFI stage-1 prototype ===");
@@ -303,6 +314,11 @@ fn main() -> Status {
     // 2) SVM + NPT + SMP capability probe (CPUID only; safe on any x86_64 CPU).
     let svm_caps = svm::svm_supported();
     let logical_cpus = svm::detect_logical_cpus();
+    let _ = writeln!(
+        boot_log,
+        "cpu svm={} npt={} nrips={} logical_cpus={}",
+        svm_caps.svm, svm_caps.npt, svm_caps.nrips, logical_cpus
+    );
     log_line(&alloc::format!(
         "cpu svm={} npt={} nrips={} logical_cpus={}",
         svm_caps.svm,
@@ -311,6 +327,23 @@ fn main() -> Status {
         logical_cpus
     ));
     log_line("");
+
+    // 2.5) Anti-brick Boot Guard: check Esc safe-key and NVRAM fail counter.
+    let safe_key = poll_safe_key();
+    let guard_decision = evaluate_nvram_boot_guard(safe_key);
+    let _ = writeln!(boot_log, "boot_guard={guard_decision:?}");
+    match guard_decision {
+        BootDecision::LaunchHv => {}
+        BootDecision::BypassSafeKey
+        | BootDecision::BypassOnceFlag
+        | BootDecision::BypassFailLimit { .. } => {
+            log_line(&alloc::format!(
+                "[GUARD] {guard_decision:?} -> bypassing hypervisor and returning to firmware boot chain"
+            ));
+            write_esp_boot_log(boot_log.as_bytes());
+            return Status::SUCCESS;
+        }
+    }
 
     // 3) BootOrder dump.
     let mut order_ids = [0u16; bootvars::MAX_BOOT_ENTRIES];
@@ -409,6 +442,15 @@ fn main() -> Status {
         linux_kernel,
         linux_initrd,
     };
+
+    let _ = writeln!(
+        boot_log,
+        "linux_kernel={} linux_initrd={} smp_cpus={}",
+        linux_kernel.is_some(),
+        linux_initrd.is_some(),
+        smp_cpus
+    );
+    write_esp_boot_log(boot_log.as_bytes());
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
 
@@ -1884,6 +1926,80 @@ fn load_esp_linux_kernel() -> Option<LoadedKernel> {
             ));
             None
         }
+    }
+}
+
+/// Non-blocking poll of UEFI `SimpleTextInput` for the `Esc` safe-key escape hatch.
+fn poll_safe_key() -> bool {
+    uefi::system::with_stdin(|stdin| {
+        let mut saw_esc = false;
+        for _ in 0..8 {
+            match stdin.read_key() {
+                Ok(Some(Key::Special(ScanCode::ESCAPE))) => saw_esc = true,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        saw_esc
+    })
+}
+
+/// Evaluate the NVRAM `BareSwapBootState` anti-brick guard.
+///
+/// Only writes NVRAM when `BareSwapBootState` is already present (installed
+/// mode) so non-destructive USB tests never touch host motherboard NVRAM.
+fn evaluate_nvram_boot_guard(safe_key_held: bool) -> BootDecision {
+    if safe_key_held {
+        return BootDecision::BypassSafeKey;
+    }
+    let mut name_buf = [0u16; 32];
+    let Ok(name) = CStr16::from_str_with_buf("BareSwapBootState", &mut name_buf) else {
+        return BootDecision::LaunchHv;
+    };
+    let mut raw = [0u8; BOOT_GUARD_SIZE];
+    let Ok((data, _attrs)) = uefi::runtime::get_variable(name, &BARESWAP_VENDOR, &mut raw) else {
+        // Variable not installed -> USB/portable test mode; do not touch host NVRAM.
+        return BootDecision::LaunchHv;
+    };
+    let mut state = BootGuardState::decode(data).unwrap_or_default();
+    let decision = bootguard::evaluate_boot(&mut state, false);
+    let encoded = state.encode();
+    let attrs = VariableAttributes::NON_VOLATILE
+        | VariableAttributes::BOOTSERVICE_ACCESS
+        | VariableAttributes::RUNTIME_ACCESS;
+    let _ = uefi::runtime::set_variable(name, &BARESWAP_VENDOR, attrs, &encoded);
+    decision
+}
+
+/// Persist the pre-`ExitBootServices` boot log to `\EFI\BARESWAP\BOOT.LOG`
+/// when `\EFI\BARESWAP` exists and the ESP has at least 4 MiB free space.
+fn write_esp_boot_log(log_bytes: &[u8]) {
+    if log_bytes.is_empty() {
+        return;
+    }
+    let Ok(mut fs) = uefi::boot::get_image_file_system(uefi::boot::image_handle()) else {
+        return;
+    };
+    let Ok(mut root) = fs.open_volume() else {
+        return;
+    };
+    let mut info_buf = [0u8; 256];
+    if let Ok(fs_info) = root.get_info::<FileSystemInfo>(&mut info_buf)
+        && fs_info.free_space() < MIN_ESP_FREE_BYTES_FOR_LOG
+    {
+        return;
+    }
+    let mut path_buf = [0u16; 48];
+    let Ok(path) = CStr16::from_str_with_buf(r"EFI\BARESWAP\BOOT.LOG", &mut path_buf) else {
+        return;
+    };
+    let Ok(handle) = root.open(path, FileMode::CreateReadWrite, FileAttribute::empty()) else {
+        return;
+    };
+    if let Some(mut file) = handle.into_regular_file() {
+        let _ = file.set_position(0);
+        let _ = file.write(log_bytes);
+        let _ = file.flush();
     }
 }
 

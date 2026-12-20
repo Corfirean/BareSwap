@@ -14,8 +14,10 @@ use std::sync::Mutex;
 use bareswap_agent::{
     client::{ClientError, HvClient, auto_client},
     dto::{AgentStatus, ConfigSnapshot, DiagnosticsBundle, OsStatus},
+    eventlog::{SwapEvent, SwapEventKind, SwapEventLog},
     installer::{InstallPlan, plan_install},
     platform::{CurrentPlatform, PlatformOps},
+    safety::{DiskIsolationMode, HostSafetySnapshot, OsFamily, SafetyReport, audit_safety},
     store::{ConflictReport, ProfileConfig},
 };
 use tauri::{
@@ -177,9 +179,128 @@ fn preview_install_plan(state: tauri::State<AppState>) -> Result<InstallPlan, St
     .map_err(|e| e.to_string())
 }
 
-/// Request a swap to `target_os` (stub until the stage-2 driver exists).
+/// Infer OS family from a profile's name or EFI loader path.
+fn infer_os_family(name: &str, efi_path: &str) -> OsFamily {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_path = efi_path.to_ascii_lowercase();
+    if lower_name.contains("windows")
+        || lower_path.contains("microsoft")
+        || lower_path.contains("bootmgfw")
+    {
+        OsFamily::Windows
+    } else {
+        OsFamily::Linux
+    }
+}
+
+/// Build a live [`SafetyReport`] from the active config and host probes.
+fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> SafetyReport {
+    let conflicts = config.validate_all().unwrap_or_default();
+    let slot1_os = config
+        .profiles
+        .first()
+        .map_or(OsFamily::Windows, |p| infer_os_family(&p.name, &p.efi_path));
+    let slot2_os = config
+        .profiles
+        .get(1)
+        .map_or(OsFamily::Linux, |p| infer_os_family(&p.name, &p.efi_path));
+    let disk_mode = if config.profiles.iter().all(|p| p.partitions.is_empty()) {
+        DiskIsolationMode::DedicatedPcieNvme
+    } else {
+        DiskIsolationMode::SharedDiskPartitions
+    };
+    let snap = HostSafetySnapshot {
+        slot1_os,
+        slot2_os,
+        disk_mode,
+        windows_fast_startup: platform.fast_startup_enabled(),
+        windows_hibernation: None,
+        windows_bitlocker_active: None,
+        bitlocker_recovery_key_backed_up: false,
+        s3_sleep_supported: None,
+        shared_writable_partitions: conflicts.shared_partitions,
+        shared_linux_swap: false,
+        esp_mounted_rw_in_linux: false,
+        shared_gpu_bdf: conflicts.shared_gpu,
+        shared_nvme_bdf: None,
+        boot_guard_fail_count: 0,
+        boot_guard_max_failures: 2,
+        esp_free_bytes: None,
+    };
+    audit_safety(&snap)
+}
+
+/// Resolve the rotating JSONL swap event log path next to `profiles.json`.
+fn resolve_event_log(state: &AppState) -> Option<SwapEventLog> {
+    state
+        .config_path
+        .lock()
+        .ok()
+        .and_then(|p| {
+            p.as_ref()
+                .and_then(|pb| pb.parent().map(|d| d.join("swap-events.jsonl")))
+        })
+        .map(SwapEventLog::new)
+}
+
+/// Run the live cross-OS anti-brick safety audit.
+#[tauri::command]
+fn get_safety_audit(state: tauri::State<AppState>) -> Result<SafetyReport, String> {
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    let platform = CurrentPlatform::default();
+    Ok(build_safety_report(&platform, &config))
+}
+
+/// Return recent swap/boot events from `swap-events.jsonl`.
+#[tauri::command]
+fn get_swap_events(state: tauri::State<AppState>) -> Result<Vec<SwapEvent>, String> {
+    let Some(log) = resolve_event_log(&state) else {
+        return Ok(Vec::new());
+    };
+    log.read_recent(25).map_err(|e| e.to_string())
+}
+
+/// Request a swap to `target_os` after verifying the pre-swap safety audit.
 #[tauri::command]
 fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String, String> {
+    let report = {
+        let config = state.config.lock().map_err(|e| e.to_string())?;
+        let platform = CurrentPlatform::default();
+        build_safety_report(&platform, &config)
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if !report.can_swap {
+        let blockers: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == bareswap_agent::safety::SafetySeverity::Blocker)
+            .map(|f| f.code.as_str())
+            .collect();
+        let msg = format!("Swap blocked by safety audit: {}", blockers.join(", "));
+        if let Some(log) = resolve_event_log(&state) {
+            let _ = log.append(&SwapEvent {
+                timestamp_ms: now_ms,
+                kind: SwapEventKind::PreSwapBlocked,
+                slot_from: 0,
+                slot_to: target_os,
+                summary: msg.clone(),
+                details: None,
+            });
+        }
+        return Err(msg);
+    }
+    if let Some(log) = resolve_event_log(&state) {
+        let _ = log.append(&SwapEvent {
+            timestamp_ms: now_ms,
+            kind: SwapEventKind::SwapRequested,
+            slot_from: 0,
+            slot_to: target_os,
+            summary: format!("Swap requested to slot {target_os}"),
+            details: None,
+        });
+    }
     let mut client = state.client.lock().map_err(|e| e.to_string())?;
     client
         .request_swap(target_os)
@@ -209,6 +330,8 @@ pub fn run() {
             save_config,
             export_diagnostics,
             preview_install_plan,
+            get_safety_audit,
+            get_swap_events,
             request_swap
         ])
         .on_window_event(|window, event| {

@@ -65,6 +65,25 @@
       }
       .panel { display: none; }
       .panel.active { display: block; }
+      .badge {
+        display: inline-block; font-size: 10px; font-weight: 600;
+        padding: 2px 6px; border-radius: 999px;
+      }
+      .badge.ok { background: #14532d; color: #86efac; }
+      .badge.blocked { background: #7f1d1d; color: #fca5a5; }
+      .finding {
+        background: #1f2937; border-left: 3px solid #6b7280;
+        border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; font-size: 11px;
+      }
+      .finding.blocker { border-left-color: #ef4444; }
+      .finding.warning { border-left-color: #eab308; }
+      .finding.info { border-left-color: #38bdf8; }
+      .finding .rem { color: #9ca3af; font-size: 10px; margin-top: 2px; }
+      .log-box {
+        background: #0b1120; border: 1px solid #1f2937; border-radius: 6px;
+        padding: 6px 8px; max-height: 96px; overflow-y: auto;
+        font-family: ui-monospace, monospace; font-size: 10px; color: #cbd5e1;
+      }
     </style>
   </head>
   <body>
@@ -73,6 +92,7 @@
       <div class="tabs">
         <button id="tab-swap" class="tab active" onclick="openTab('swap')">Swap</button>
         <button id="tab-settings" class="tab" onclick="openTab('settings')">Settings</button>
+        <button id="tab-safety" class="tab" onclick="openTab('safety')">Safety</button>
       </div>
     </div>
     <div id="warn"></div>
@@ -90,6 +110,20 @@
       </div>
     </div>
 
+    <div id="panel-safety" class="panel">
+      <div class="header" style="margin-bottom:6px">
+        <span id="safety-combo" style="font-size:11px;color:#9ca3af">Checking…</span>
+        <span id="safety-badge" class="badge ok">READY</span>
+      </div>
+      <div id="safety-findings"></div>
+      <div style="font-size:11px;color:#9ca3af;margin:6px 0 4px">Recent Swap / Boot Events</div>
+      <div id="event-log" class="log-box">No events recorded yet.</div>
+      <div class="actions">
+        <button class="secondary" onclick="loadSafety()">Refresh</button>
+        <button class="secondary" onclick="copyDiagnostics()">Export Logs</button>
+      </div>
+    </div>
+
     <div id="hint">Loading…</div>
     <script>
       const invoke = window.__TAURI__?.core?.invoke;
@@ -101,11 +135,12 @@
       };
 
       window.openTab = function (name) {
-        for (const t of ['swap', 'settings']) {
+        for (const t of ['swap', 'settings', 'safety']) {
           document.getElementById('tab-' + t).classList.toggle('active', t === name);
           document.getElementById('panel-' + t).classList.toggle('active', t === name);
         }
         if (name === 'settings') loadSettings();
+        if (name === 'safety') loadSafety();
       };
 
       function showWarnings(fastStartup, conflicts) {
@@ -254,6 +289,46 @@
           } else {
             document.getElementById('hint').textContent =
               'Diagnostics ready (' + json.length + ' bytes).';
+          }
+        } catch (e) {
+          document.getElementById('hint').textContent = String(e);
+        }
+      }
+
+      async function loadSafety() {
+        if (!invoke) return;
+        try {
+          const [report, events] = await Promise.all([
+            invoke('get_safety_audit'),
+            invoke('get_swap_events'),
+          ]);
+          document.getElementById('safety-combo').textContent = 'Pair: ' + report.combination;
+          const badge = document.getElementById('safety-badge');
+          badge.textContent = report.can_swap ? 'SAFE TO SWAP' : 'BLOCKED';
+          badge.className = 'badge ' + (report.can_swap ? 'ok' : 'blocked');
+
+          const box = document.getElementById('safety-findings');
+          box.innerHTML = '';
+          if (report.findings.length === 0) {
+            box.innerHTML = '<div class="finding info">All anti-brick & disk isolation checks passed.</div>';
+          } else {
+            for (const f of report.findings) {
+              const el = document.createElement('div');
+              el.className = 'finding ' + f.severity;
+              el.innerHTML = '<div></div><div class="rem"></div>';
+              el.children[0].textContent = '[' + f.code + '] ' + f.title;
+              el.children[1].textContent = f.remediation;
+              box.appendChild(el);
+            }
+          }
+
+          const logEl = document.getElementById('event-log');
+          if (!events || events.length === 0) {
+            logEl.textContent = 'No swap or boot events recorded yet.';
+          } else {
+            logEl.textContent = events
+              .map((ev) => new Date(ev.timestamp_ms).toISOString().slice(11, 19) + ' [' + ev.kind + '] ' + ev.summary)
+              .join('\n');
           }
         } catch (e) {
           document.getElementById('hint').textContent = String(e);

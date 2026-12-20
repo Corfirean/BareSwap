@@ -29,6 +29,8 @@ pub const HYPERCALL_THAW: u32 = 5;
 pub const HYPERCALL_ROLLBACK: u32 = 6;
 /// Append a log line to the hypervisor ring buffer (for log export).
 pub const HYPERCALL_LOG: u32 = 7;
+/// Copy the hypervisor ring-log tail into the shared-page log window.
+pub const HYPERCALL_READ_LOG: u32 = 8;
 
 /// Agent -> hypervisor request frame.
 ///

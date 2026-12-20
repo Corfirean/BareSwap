@@ -152,6 +152,22 @@ impl PcieFilter {
         true
     }
 
+    /// Parse and hide every valid `"BB:DD.F"` (or `"DDDD:BB:DD.F"`) address
+    /// in `bdfs` (used for both GPU and dedicated NVMe controller isolation).
+    ///
+    /// Returns the number of valid addresses hidden.
+    pub fn hide_bdf_strings(&mut self, bdfs: &[&str]) -> usize {
+        let mut count = 0;
+        for raw in bdfs {
+            if let Some(bdf) = Bdf::parse(raw)
+                && self.hide_device(bdf)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// `true` if `bdf` is hidden from the guest.
     #[must_use]
     pub fn is_hidden(&self, bdf: Bdf) -> bool {
@@ -227,6 +243,25 @@ mod tests {
         assert_eq!(
             filter.decide_ecam_access(ecam, ecam + (300 * 1024 * 1024), false),
             EcamAction::Passthrough
+        );
+    }
+
+    #[test]
+    fn hides_dedicated_nvme_and_gpu_bdfs_from_strings() {
+        let mut filter = PcieFilter::new();
+        assert_eq!(
+            filter.hide_bdf_strings(&["01:00.0", "0000:02:00.0", "invalid"]),
+            2
+        );
+        let ecam = 0xE000_0000;
+        let nvme_pa = ecam + Bdf::new(2, 0, 0).unwrap().ecam_offset(0);
+        assert_eq!(
+            filter.decide_ecam_access(ecam, nvme_pa, false),
+            EcamAction::SpoofRead(PcieFilter::HIDDEN_READ_VALUE)
+        );
+        assert_eq!(
+            filter.decide_ecam_access(ecam, nvme_pa, true),
+            EcamAction::DropWrite
         );
     }
 }
