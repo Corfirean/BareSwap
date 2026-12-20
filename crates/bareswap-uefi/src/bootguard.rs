@@ -30,6 +30,9 @@ pub mod boot_guard_flags {
     pub const BYPASS_ONCE: u32 = 1 << 1;
     /// Last boot triggered automatic fail-limit bypass.
     pub const LAST_ROLLBACK: u32 = 1 << 2;
+    /// Latched bypass after reaching `max_failures`; stays bypassed until
+    /// explicitly cleared by a confirmed healthy boot or user reset (BOOT-03).
+    pub const BYPASS_LOCKED: u32 = 1 << 3;
 }
 
 /// Persistent anti-brick guard state stored in UEFI NVRAM.
@@ -136,7 +139,9 @@ impl BootGuardState {
     /// Confirm a healthy OS boot (called by the guest agent after reaching desktop).
     pub fn confirm_healthy_boot(&mut self) {
         self.fail_count = 0;
-        self.flags &= !(boot_guard_flags::TRIAL_BOOT | boot_guard_flags::LAST_ROLLBACK);
+        self.flags &= !(boot_guard_flags::TRIAL_BOOT
+            | boot_guard_flags::LAST_ROLLBACK
+            | boot_guard_flags::BYPASS_LOCKED);
     }
 }
 
@@ -151,10 +156,15 @@ pub fn evaluate_boot(state: &mut BootGuardState, safe_key_held: bool) -> BootDec
         return BootDecision::BypassOnceFlag;
     }
     let limit = state.max_failures.max(1);
+    if state.flags & boot_guard_flags::BYPASS_LOCKED != 0 {
+        return BootDecision::BypassFailLimit {
+            fail_count: limit,
+            max_failures: limit,
+        };
+    }
     if state.fail_count >= limit {
         let observed = state.fail_count;
-        state.fail_count = 0;
-        state.flags |= boot_guard_flags::LAST_ROLLBACK;
+        state.flags |= boot_guard_flags::LAST_ROLLBACK | boot_guard_flags::BYPASS_LOCKED;
         return BootDecision::BypassFailLimit {
             fail_count: observed,
             max_failures: limit,
@@ -368,7 +378,7 @@ mod tests {
         assert_eq!(evaluate_boot(&mut st, false), BootDecision::LaunchHv);
         assert_eq!(st.fail_count, 2);
 
-        // 3rd attempt hits max_failures=2 -> automatic recovery bypass!
+        // 3rd attempt hits max_failures=2 -> automatic recovery bypass & latch (BOOT-03)!
         assert_eq!(
             evaluate_boot(&mut st, false),
             BootDecision::BypassFailLimit {
@@ -376,8 +386,20 @@ mod tests {
                 max_failures: 2,
             }
         );
-        assert_eq!(st.fail_count, 0);
         assert_ne!(st.flags & boot_guard_flags::LAST_ROLLBACK, 0);
+        assert_ne!(st.flags & boot_guard_flags::BYPASS_LOCKED, 0);
+
+        // 4th attempt MUST stay bypassed until explicitly cleared.
+        assert_eq!(
+            evaluate_boot(&mut st, false),
+            BootDecision::BypassFailLimit {
+                fail_count: 2,
+                max_failures: 2,
+            }
+        );
+
+        st.confirm_healthy_boot();
+        assert_eq!(evaluate_boot(&mut st, false), BootDecision::LaunchHv);
     }
 
     #[test]

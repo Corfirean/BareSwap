@@ -358,7 +358,8 @@ fn main() -> Status {
             if esp_logging_enabled {
                 write_esp_boot_log(boot_log.as_bytes());
             }
-            return Status::SUCCESS;
+            // BOOT-02: return error status so firmware continues walking BootOrder.
+            return Status::ABORTED;
         }
     }
 
@@ -502,6 +503,18 @@ fn main() -> Status {
     if esp_cfg.chainload_under_hv
         && let Some(target_efi) = esp_cfg.fallback_efi_path()
     {
+        // HV-04: refuse real-OS Blue-Pill mode on multi-CPU systems until AP
+        // guest virtualization is implemented (TODO(stage-4)).
+        if smp_cpus > 1 {
+            log_err(
+                "[HV] BLOCKED (HV-04): chainload_under_hv requires 1 CPU until AP guest transition is implemented",
+            );
+            let _ = writeln!(boot_log, "bluepill_blocked=smp_cpus_{smp_cpus}");
+            if esp_logging_enabled {
+                write_esp_boot_log(boot_log.as_bytes());
+            }
+            return Status::UNSUPPORTED;
+        }
         // SAFETY: ring 0, valid dedicated BSP HSAVE page.
         if unsafe { svm::enable_svm(bsp.hsave_pa) }.is_ok() {
             // SAFETY: valid zeroed IOPM/MSRPM pages owned by hypervisor.
@@ -521,10 +534,17 @@ fn main() -> Status {
                 if esp_logging_enabled {
                     write_esp_boot_log(boot_log.as_bytes());
                 }
-                let _ = chainload_fallback_os(Some(target_efi), &mut boot_log);
-                return Status::SUCCESS;
+                let ok = chainload_fallback_os(Some(target_efi), &mut boot_log).is_some();
+                // BOOT-01: always restore BootServices.ExitBootServices before returning!
+                uninstall_exit_boot_services_hook();
+                return if ok {
+                    Status::SUCCESS
+                } else {
+                    Status::LOAD_ERROR
+                };
             }
         }
+        return Status::LOAD_ERROR;
     }
 
     log_line("[HV] exiting UEFI boot services -> switching to COM1 only");
@@ -922,6 +942,10 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         vmcb.set_efer(new_efer);
                     }
                     MsrAction::IgnoreWrite => {}
+                    MsrAction::InjectGp => {
+                        vmcb.inject_exception(13, Some(0));
+                        continue;
+                    }
                     MsrAction::Passthrough => {
                         let _ = writeln!(
                             uart,
@@ -1605,9 +1629,17 @@ fn run_two_linux_demo(
                         regs.rdx = val >> 32;
                     }
                     MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::InjectGp => {
+                        vmcb.inject_exception(13, Some(0));
+                        continue;
+                    }
                     MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            c if exit_codes::is_forbidden_svm_instr(c) => {
+                // HV-03: inject #UD on nested SVM instructions.
+                vmcb.inject_exception(6, None);
             }
             exit_codes::NPF => {
                 let fault_pa = vmcb.exitinfo2();
@@ -2126,8 +2158,9 @@ fn chainload_fallback_os<'a>(
             ) else {
                 continue;
             };
-            let _ = uefi::boot::start_image(child);
-            return true;
+            if uefi::boot::start_image(child).is_ok() {
+                return true;
+            }
         }
         false
     };
@@ -2274,9 +2307,17 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                         ctx.regs.rdx = val >> 32;
                     }
                     MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::InjectGp => {
+                        vmcb.inject_exception(13, Some(0));
+                        continue;
+                    }
                     MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            c if exit_codes::is_forbidden_svm_instr(c) => {
+                // HV-03: inject #UD on nested SVM instructions.
+                vmcb.inject_exception(6, None);
             }
             exit_codes::NPF => {
                 let fault_pa = vmcb.exitinfo2();
@@ -2284,13 +2325,15 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                     vmcb.inject_exception(13, Some(0));
                 } else {
                     let page_2m = fault_pa & !0x1F_FFFF;
-                    let _ = map_identity_range(
-                        &mut pool,
-                        npt_root,
-                        page_2m,
-                        0x20_0000,
-                        GUEST_RAM_FLAGS,
-                    );
+                    if map_identity_range(&mut pool, npt_root, page_2m, 0x20_0000, GUEST_RAM_FLAGS)
+                        .is_err()
+                    {
+                        // HV-12: fail closed on NPT pool exhaustion instead of looping.
+                        draw_status_bar(st.gop_fb, 0x00EF_4444, 5);
+                        loop {
+                            unsafe { svm::hlt() };
+                        }
+                    }
                 }
             }
             exit_codes::VMMCALL => {
@@ -2300,7 +2343,11 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 1 });
             }
             _ => {
-                vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+                // HV-12: never silently skip SHUTDOWN, INVALID, or unknown VMEXITs.
+                draw_status_bar(st.gop_fb, 0x00EF_4444, 7);
+                loop {
+                    unsafe { svm::hlt() };
+                }
             }
         }
     }
@@ -2380,6 +2427,35 @@ fn install_exit_boot_services_hook(pages: &BackingPages) -> bool {
         HOOK_ACTIVE.store(true, Ordering::Release);
     }
     true
+}
+
+/// Restore `EFI_BOOT_SERVICES.ExitBootServices` and recompute CRC32 (BOOT-01).
+fn uninstall_exit_boot_services_hook() {
+    if !HOOK_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let orig_ptr = ORIG_EXIT_BOOT_SERVICES.load(Ordering::Acquire);
+    let Some(st_ptr) = uefi::table::system_table_raw() else {
+        return;
+    };
+    if orig_ptr.is_null() {
+        return;
+    }
+    // SAFETY: called on BSP before ExitBootServices with saved original pointer.
+    unsafe {
+        let bs = (*st_ptr.as_ptr()).boot_services;
+        if bs.is_null() {
+            return;
+        }
+        let orig: RawExitBootServicesFn = core::mem::transmute(orig_ptr);
+        (*bs).exit_boot_services = orig;
+        (*bs).header.crc = 0;
+        let hdr_size = (*bs).header.size as usize;
+        if (24..=4096).contains(&hdr_size) {
+            let raw_bytes = core::slice::from_raw_parts(bs.cast::<u8>(), hdr_size);
+            (*bs).header.crc = bootguard::crc32(raw_bytes);
+        }
+    }
 }
 
 /// Backing state passed to the Blue-Pill self-test host VMEXIT loop.
@@ -2463,9 +2539,17 @@ extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                         ctx.regs.rdx = val >> 32;
                     }
                     MsrAction::UpdateEfer(new_efer) => vmcb.set_efer(new_efer),
+                    MsrAction::InjectGp => {
+                        vmcb.inject_exception(13, Some(0));
+                        continue;
+                    }
                     MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+            }
+            c if exit_codes::is_forbidden_svm_instr(c) => {
+                // HV-03: inject #UD on nested SVM instructions.
+                vmcb.inject_exception(6, None);
             }
             exit_codes::NPF => {
                 let fault_pa = vmcb.exitinfo2();
@@ -2569,10 +2653,11 @@ fn load_esp_config_overrides() -> bootguard::EspConfigOverrides {
     bootguard::parse_esp_config_json(text)
 }
 
-/// Evaluate the NVRAM `BareSwapBootState` anti-brick guard.
+/// Evaluate the NVRAM `BareSwapBootState` anti-brick guard (BOOT-04 fail-closed).
 ///
-/// Only writes NVRAM when `BareSwapBootState` is already present (installed
-/// mode) so non-destructive USB tests never touch host motherboard NVRAM.
+/// Treats ONLY `Status::NOT_FOUND` as uninstalled (USB test mode). Any read
+/// error (e.g. `BUFFER_TOO_SMALL`), corrupted CRC32, or failed NVRAM write
+/// fails closed by bypassing the hypervisor.
 fn evaluate_nvram_boot_guard(
     safe_key_held: bool,
     max_failures_override: Option<u8>,
@@ -2582,14 +2667,31 @@ fn evaluate_nvram_boot_guard(
     }
     let mut name_buf = [0u16; 32];
     let Ok(name) = CStr16::from_str_with_buf("BareSwapBootState", &mut name_buf) else {
-        return BootDecision::LaunchHv;
+        return BootDecision::BypassFailLimit {
+            fail_count: 1,
+            max_failures: 1,
+        };
     };
     let mut raw = [0u8; BOOT_GUARD_SIZE];
-    let Ok((data, _attrs)) = uefi::runtime::get_variable(name, &BARESWAP_VENDOR, &mut raw) else {
-        // Variable not installed -> USB/portable test mode; do not touch host NVRAM.
-        return BootDecision::LaunchHv;
+    let data = match uefi::runtime::get_variable(name, &BARESWAP_VENDOR, &mut raw) {
+        Ok((data, _attrs)) => data,
+        Err(err) if err.status() == Status::NOT_FOUND => {
+            // Variable not installed -> portable USB test mode; do not touch host NVRAM.
+            return BootDecision::LaunchHv;
+        }
+        Err(_) => {
+            return BootDecision::BypassFailLimit {
+                fail_count: 1,
+                max_failures: 1,
+            };
+        }
     };
-    let mut state = BootGuardState::decode(data).unwrap_or_default();
+    let Some(mut state) = BootGuardState::decode(data) else {
+        return BootDecision::BypassFailLimit {
+            fail_count: 1,
+            max_failures: 1,
+        };
+    };
     if let Some(limit) = max_failures_override {
         state.max_failures = limit.clamp(1, 5);
     }
@@ -2598,7 +2700,12 @@ fn evaluate_nvram_boot_guard(
     let attrs = VariableAttributes::NON_VOLATILE
         | VariableAttributes::BOOTSERVICE_ACCESS
         | VariableAttributes::RUNTIME_ACCESS;
-    let _ = uefi::runtime::set_variable(name, &BARESWAP_VENDOR, attrs, &encoded);
+    if uefi::runtime::set_variable(name, &BARESWAP_VENDOR, attrs, &encoded).is_err() {
+        return BootDecision::BypassFailLimit {
+            fail_count: 1,
+            max_failures: 1,
+        };
+    }
     decision
 }
 
