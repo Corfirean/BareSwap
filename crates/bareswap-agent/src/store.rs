@@ -17,17 +17,42 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Maximum OS slots supported in v1 (spec §1).
 pub const MAX_PROFILES_V1: usize = 2;
 
+/// Preset or custom resource allocation policy across the two OS slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceSplitMode {
+    /// Split RAM evenly (50% / 50%) between Slot 1 and Slot 2.
+    #[default]
+    Balanced,
+    /// Favor Slot 1 (75% RAM) with a lean Slot 2 (25% RAM).
+    PrimaryHeavy,
+    /// Favor Slot 2 (25% Slot 1 / 75% Slot 2).
+    SecondaryHeavy,
+    /// Manual per-slot RAM quotas and PCIe bindings configured in Slots.
+    Custom,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent anti-brick, watchdog, and logging settings synced across OSes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionConfig {
     /// Storage isolation strategy (`dedicated_pcie_nvme` or `shared_disk_partitions`).
     pub disk_mode: DiskIsolationMode,
+    /// Resource splitting preset across Slot 1 and Slot 2.
+    #[serde(default)]
+    pub resource_split_mode: ResourceSplitMode,
     /// Hardware PM Timer watchdog timeout in seconds (`5..=60`).
     pub watchdog_timeout_secs: u32,
     /// Consecutive unconfirmed boots before Boot Guard auto-bypasses HV (`1..=5`).
     pub boot_guard_max_failures: u8,
     /// Global swap hotkey string (e.g. `"Ctrl+Alt+S"`).
     pub hotkey: String,
+    /// Require an explicit confirmation click before triggering a hot-swap.
+    #[serde(default = "default_true")]
+    pub confirm_before_swap: bool,
     /// Write `\EFI\BARESWAP\BOOT.LOG` when ESP free space >= 4 MiB.
     pub esp_boot_logging: bool,
     /// Flush OS filesystem caches before triggering fake-S3 swap.
@@ -43,9 +68,11 @@ impl Default for ProtectionConfig {
     fn default() -> Self {
         Self {
             disk_mode: DiskIsolationMode::DedicatedPcieNvme,
+            resource_split_mode: ResourceSplitMode::Balanced,
             watchdog_timeout_secs: 15,
             boot_guard_max_failures: 2,
             hotkey: "Ctrl+Alt+S".into(),
+            confirm_before_swap: true,
             esp_boot_logging: true,
             pre_swap_sync: true,
             bitlocker_recovery_key_backed_up: false,

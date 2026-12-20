@@ -199,7 +199,7 @@
         font-size: 12px;
         margin-top: 8px;
       }
-      .field-row label { color: var(--muted); min-width: 115px; }
+      .field-row > label:not(.switch) { color: var(--muted); min-width: 115px; }
       .field-row input[type="text"],
       .field-row select {
         flex: 1;
@@ -227,7 +227,14 @@
       }
 
       /* Toggle switch */
-      .switch { position: relative; display: inline-block; width: 36px; height: 20px; }
+      .switch {
+        position: relative;
+        display: inline-block;
+        width: 38px;
+        min-width: 38px;
+        flex: 0 0 38px;
+        height: 20px;
+      }
       .switch input { opacity: 0; width: 0; height: 0; }
       .slider {
         position: absolute; inset: 0;
@@ -247,13 +254,48 @@
         transition: 0.16s;
       }
       .switch input:checked + .slider {
-        background: rgba(99, 102, 241, 0.35);
+        background: rgba(99, 102, 241, 0.45);
         border-color: var(--accent);
       }
       .switch input:checked + .slider::before {
-        transform: translateX(16px);
+        transform: translateX(18px);
         background: #fff;
       }
+      .hotkey-group {
+        display: flex;
+        flex: 1;
+        gap: 6px;
+        align-items: center;
+      }
+      .hotkey-box {
+        flex: 1;
+        background: var(--bg);
+        color: var(--cyan);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-family: "Cascadia Code", ui-monospace, monospace;
+        font-size: 12px;
+        text-align: center;
+      }
+      .hotkey-box.recording {
+        border-color: var(--yellow);
+        color: var(--yellow);
+        box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.2);
+      }
+      .confirm-bar {
+        display: none;
+        background: rgba(99, 102, 241, 0.14);
+        border: 1px solid var(--accent);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+        font-size: 12px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .confirm-bar.visible { display: flex; }
 
       .finding {
         background: var(--surface);
@@ -337,6 +379,13 @@
 
     <!-- 1) SWAP TAB -->
     <div id="panel-swap" class="panel active">
+      <div id="confirm-bar" class="confirm-bar">
+        <span id="confirm-text">Confirm swap?</span>
+        <div style="display:flex;gap:6px">
+          <button id="btn-confirm-cancel" class="secondary">Cancel</button>
+          <button id="btn-confirm-go" class="primary">Confirm Swap</button>
+        </div>
+      </div>
       <div id="cards"></div>
       <div class="card">
         <div class="section-title">Quick Power &amp; Recovery</div>
@@ -360,7 +409,16 @@
     <!-- 3) PROTECTION & TUNING TAB -->
     <div id="panel-protection" class="panel">
       <div class="card">
-        <div class="section-title">Anti-Brick &amp; Watchdog Tuning</div>
+        <div class="section-title">Resources, Anti-Brick &amp; Watchdog</div>
+        <div class="field-row">
+          <label for="opt-split-mode">Resource Split</label>
+          <select id="opt-split-mode">
+            <option value="balanced">Balanced (50% / 50% RAM)</option>
+            <option value="primary_heavy">Primary-Heavy (75% Slot 1 / 25% Slot 2)</option>
+            <option value="secondary_heavy">Secondary-Heavy (25% Slot 1 / 75% Slot 2)</option>
+            <option value="custom">Custom (Manual per-slot quotas)</option>
+          </select>
+        </div>
         <div class="field-row">
           <label for="opt-disk-mode">Disk Isolation</label>
           <select id="opt-disk-mode">
@@ -379,17 +437,21 @@
           <span id="val-maxfail" class="val-pill">2 fails</span>
         </div>
         <div class="field-row">
-          <label for="opt-hotkey">Global Swap Hotkey</label>
-          <select id="opt-hotkey">
-            <option value="Ctrl+Alt+S">Ctrl + Alt + S</option>
-            <option value="Ctrl+Shift+F12">Ctrl + Shift + F12</option>
-            <option value="Win+Alt+S">Win + Alt + S</option>
-          </select>
+          <label>Swap Hotkey</label>
+          <div class="hotkey-group">
+            <div id="hotkey-box" class="hotkey-box">Ctrl+Alt+S</div>
+            <button id="btn-record-hotkey" class="secondary">Record</button>
+            <button id="btn-reset-hotkey" class="secondary">Reset</button>
+          </div>
         </div>
       </div>
 
       <div class="card">
         <div class="section-title">Safety Switches</div>
+        <div class="field-row">
+          <label>Confirm Before Swap (Prevent Accidental Swap)</label>
+          <label class="switch"><input type="checkbox" id="sw-confirm" checked /><span class="slider"></span></label>
+        </div>
         <div class="field-row">
           <label>ESP Boot Logging (\EFI\BARESWAP\BOOT.LOG)</label>
           <label class="switch"><input type="checkbox" id="sw-esplog" checked /><span class="slider"></span></label>
@@ -443,6 +505,9 @@
       const invoke = window.__TAURI__?.core?.invoke;
       const GIB = 1024 * 1024 * 1024;
       let cachedConfig = null;
+      let pendingSwapTarget = null;
+      let recordingHotkey = false;
+      let currentHotkey = 'Ctrl+Alt+S';
 
       window.showHint = function (msg) {
         document.getElementById('hint').textContent = msg;
@@ -518,15 +583,15 @@
             btn.textContent = os.state === 'active' ? 'Running' : 'Swap';
             btn.disabled = !status.hv_ready || os.state === 'active';
             btn.onclick = async () => {
-              btn.disabled = true;
-              try {
-                const r = await invoke('request_swap', { targetOs: os.id });
-                showHint('Swap: ' + r);
-              } catch (e) {
-                showHint(String(e));
-              } finally {
-                btn.disabled = !status.hv_ready || os.state === 'active';
+              const needConfirm = cachedConfig?.protection?.confirm_before_swap !== false;
+              if (needConfirm) {
+                pendingSwapTarget = { id: os.id, name: os.name };
+                document.getElementById('confirm-text').textContent =
+                  'Swap to ' + os.name + ' (Slot ' + os.id + ')? Active OS will pause in RAM.';
+                document.getElementById('confirm-bar').classList.add('visible');
+                return;
               }
+              await executeSwap(os.id);
             };
             card.appendChild(left);
             card.appendChild(btn);
@@ -597,16 +662,45 @@
         }
       }
 
+      async function executeSwap(targetId) {
+        try {
+          const r = await invoke('request_swap', { targetOs: targetId });
+          showHint('Swap: ' + r);
+        } catch (e) {
+          showHint(String(e));
+        } finally {
+          pendingSwapTarget = null;
+          document.getElementById('confirm-bar').classList.remove('visible');
+        }
+      }
+
+      function applySplitModeToProfiles(next, mode) {
+        if (!next.profiles || next.profiles.length < 2 || mode === 'custom') return;
+        const totalGib = Math.max(
+          8,
+          Math.round((next.profiles[0].ram_quota + next.profiles[1].ram_quota) / GIB)
+        );
+        let s1 = Math.max(4, Math.round(totalGib / 2));
+        if (mode === 'primary_heavy') s1 = Math.max(4, Math.round(totalGib * 0.75));
+        if (mode === 'secondary_heavy') s1 = Math.max(4, Math.round(totalGib * 0.25));
+        const s2 = Math.max(4, totalGib - s1);
+        next.profiles[0].ram_quota = s1 * GIB;
+        next.profiles[1].ram_quota = s2 * GIB;
+      }
+
       function loadProtectionPrefs() {
         if (!cachedConfig || !cachedConfig.protection) return;
         const p = cachedConfig.protection;
+        document.getElementById('opt-split-mode').value = p.resource_split_mode || 'balanced';
         document.getElementById('opt-disk-mode').value = p.disk_mode || 'dedicated_pcie_nvme';
         document.getElementById('opt-watchdog').value = p.watchdog_timeout_secs || 15;
         document.getElementById('val-watchdog').textContent = (p.watchdog_timeout_secs || 15) + ' s';
         document.getElementById('opt-maxfail').value = p.boot_guard_max_failures || 2;
         document.getElementById('val-maxfail').textContent = (p.boot_guard_max_failures || 2) + ' fails';
-        document.getElementById('opt-hotkey').value = p.hotkey || 'Ctrl+Alt+S';
-        document.getElementById('hotkey-footer').textContent = p.hotkey || 'Ctrl+Alt+S';
+        currentHotkey = p.hotkey || 'Ctrl+Alt+S';
+        document.getElementById('hotkey-box').textContent = currentHotkey;
+        document.getElementById('hotkey-footer').textContent = currentHotkey;
+        document.getElementById('sw-confirm').checked = p.confirm_before_swap !== false;
         document.getElementById('sw-esplog').checked = p.esp_boot_logging !== false;
         document.getElementById('sw-sync').checked = p.pre_swap_sync !== false;
         document.getElementById('sw-bitlocker').checked = Boolean(p.bitlocker_recovery_key_backed_up);
@@ -615,11 +709,15 @@
       async function saveProtectionPrefs() {
         if (!invoke || !cachedConfig) return;
         const next = structuredClone(cachedConfig);
+        const splitMode = document.getElementById('opt-split-mode').value;
+        applySplitModeToProfiles(next, splitMode);
         next.protection = {
           disk_mode: document.getElementById('opt-disk-mode').value,
+          resource_split_mode: splitMode,
           watchdog_timeout_secs: Number(document.getElementById('opt-watchdog').value),
           boot_guard_max_failures: Number(document.getElementById('opt-maxfail').value),
-          hotkey: document.getElementById('opt-hotkey').value,
+          hotkey: currentHotkey,
+          confirm_before_swap: document.getElementById('sw-confirm').checked,
           esp_boot_logging: document.getElementById('sw-esplog').checked,
           pre_swap_sync: document.getElementById('sw-sync').checked,
           bitlocker_recovery_key_backed_up: document.getElementById('sw-bitlocker').checked,
@@ -629,7 +727,7 @@
           await invoke('save_config', { config: next });
           cachedConfig = next;
           document.getElementById('hotkey-footer').textContent = next.protection.hotkey;
-          showHint('Protection settings persisted to profiles.json.');
+          showHint('Protection & resource split (' + splitMode + ') saved.');
           await refresh();
         } catch (e) {
           showHint(String(e));
@@ -729,6 +827,58 @@
       document.getElementById('opt-maxfail').addEventListener('input', (e) => {
         document.getElementById('val-maxfail').textContent = e.target.value + ' fails';
       });
+      document.getElementById('btn-confirm-cancel').addEventListener('click', () => {
+        pendingSwapTarget = null;
+        document.getElementById('confirm-bar').classList.remove('visible');
+        showHint('Swap cancelled.');
+      });
+      document.getElementById('btn-confirm-go').addEventListener('click', () => {
+        if (pendingSwapTarget) executeSwap(pendingSwapTarget.id);
+      });
+      document.getElementById('btn-record-hotkey').addEventListener('click', () => {
+        recordingHotkey = true;
+        const box = document.getElementById('hotkey-box');
+        box.classList.add('recording');
+        box.textContent = 'Press key combo…';
+        showHint('Press any key combination (e.g. Ctrl+Alt+S) or Esc to cancel.');
+      });
+      document.getElementById('btn-reset-hotkey').addEventListener('click', () => {
+        recordingHotkey = false;
+        currentHotkey = 'Ctrl+Alt+S';
+        const box = document.getElementById('hotkey-box');
+        box.classList.remove('recording');
+        box.textContent = currentHotkey;
+        document.getElementById('hotkey-footer').textContent = currentHotkey;
+        showHint('Hotkey reset to Ctrl+Alt+S.');
+      });
+      window.addEventListener('keydown', (e) => {
+        if (!recordingHotkey) return;
+        e.preventDefault();
+        if (e.key === 'Escape') {
+          recordingHotkey = false;
+          const box = document.getElementById('hotkey-box');
+          box.classList.remove('recording');
+          box.textContent = currentHotkey;
+          showHint('Hotkey recording cancelled.');
+          return;
+        }
+        if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return;
+        const parts = [];
+        if (e.ctrlKey) parts.push('Ctrl');
+        if (e.altKey) parts.push('Alt');
+        if (e.shiftKey) parts.push('Shift');
+        if (e.metaKey) parts.push('Win');
+        const keyLabel = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+        parts.push(keyLabel);
+        currentHotkey = parts.join('+');
+        recordingHotkey = false;
+        const box = document.getElementById('hotkey-box');
+        box.classList.remove('recording');
+        box.textContent = currentHotkey;
+        document.getElementById('hotkey-footer').textContent = currentHotkey;
+        showHint('Hotkey recorded: ' + currentHotkey + ' (click Apply to save).');
+      });
+
       document.getElementById('btn-preview-install').addEventListener('click', previewInstall);
       document.getElementById('btn-apply-protection').addEventListener('click', saveProtectionPrefs);
       document.getElementById('btn-refresh-safety').addEventListener('click', loadSafety);
