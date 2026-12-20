@@ -20,7 +20,10 @@ use bareswap_protocol::shared::{SharedHeader, shared_flags};
 use bareswap_protocol::status::HvStatus;
 use bareswap_protocol::{FRAME_SIZE, MAGIC, PROTOCOL_VERSION, SLOT_NONE};
 
-use crate::watchdog::Watchdog;
+use crate::watchdog::{Watchdog, WatchdogState};
+
+/// Maximum valid OS slot id in v1 (HV-14).
+pub const MAX_VALID_SLOT_ID: u32 = 2;
 
 /// 4 KiB-aligned shared mailbox page between the OS agent and hypervisor.
 #[repr(C, align(4096))]
@@ -104,13 +107,21 @@ pub fn dispatch_hypercall(
         match req.hypercall {
             HYPERCALL_NOP | HYPERCALL_QUERY_STATUS => HvStatus::Ok,
             HYPERCALL_HEARTBEAT => {
-                page.header.heartbeat_seq = req.seq;
-                page.header.last_heartbeat_ms = now_ms;
-                let _ = watchdog.heartbeat(active_slot, req.seq, now_ms);
-                HvStatus::Ok
+                let accepted = *watchdog.state() == WatchdogState::Disarmed
+                    || watchdog.heartbeat(active_slot, req.seq, now_ms);
+                if accepted {
+                    page.header.heartbeat_seq = req.seq;
+                    page.header.last_heartbeat_ms = now_ms;
+                    HvStatus::Ok
+                } else {
+                    HvStatus::ProtocolMismatch
+                }
             }
             HYPERCALL_REQUEST_SWAP => {
-                if req.target_os == SLOT_NONE || req.target_os == active_slot {
+                if req.target_os == SLOT_NONE
+                    || req.target_os > MAX_VALID_SLOT_ID
+                    || req.target_os == active_slot
+                {
                     HvStatus::BadTarget
                 } else if page.header.flags & shared_flags::SWAP_REQUESTED != 0 {
                     HvStatus::Busy
@@ -277,5 +288,34 @@ mod tests {
         let len = u32::from_le_bytes(page.reserved[0..4].try_into().unwrap()) as usize;
         assert_eq!(len, copied);
         assert_eq!(&page.reserved[4..4 + len], b"[HV] swap 1->2 ok\n");
+    }
+
+    #[test]
+    fn rejects_out_of_range_swap_target_and_stale_heartbeat_seq() {
+        let mut page = SharedPage::new();
+        let mut wd = Watchdog::new(15_000);
+
+        // HV-14: target_os 3, 7, u32::MAX must all fail with BadTarget.
+        for bad in [3u32, 7, u32::MAX] {
+            page.request.hypercall = HYPERCALL_REQUEST_SWAP;
+            page.request.target_os = bad;
+            page.request.seq = 1;
+            assert_eq!(
+                dispatch_hypercall(&mut page, 1, 100, &mut wd),
+                MailboxAction::None
+            );
+            assert_eq!(page.response.status, HvStatus::BadTarget.as_code());
+        }
+
+        // HV-15: stale/replayed heartbeat seq must return InvalidArg (not Ok).
+        wd.arm(2, 1, 100).unwrap();
+        page.request.hypercall = HYPERCALL_HEARTBEAT;
+        page.request.seq = 5;
+        dispatch_hypercall(&mut page, 2, 200, &mut wd);
+        assert_eq!(page.response.status, HvStatus::Ok.as_code());
+
+        page.request.seq = 1; // simulated agent restart without resync
+        dispatch_hypercall(&mut page, 2, 300, &mut wd);
+        assert_eq!(page.response.status, HvStatus::ProtocolMismatch.as_code());
     }
 }

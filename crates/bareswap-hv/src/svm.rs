@@ -344,6 +344,8 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_CPUID: u32 = 1 << 18;
     /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
     pub const INTERCEPT_HLT: u32 = 1 << 24;
+    /// `INTERCEPT_MISC1` bit 26: intercept `invlpga` (HV-03).
+    pub const INTERCEPT_INVLPGA: u32 = 1 << 26;
     /// `INTERCEPT_MISC1` bit 27: intercept port I/O via `IOPM`.
     pub const INTERCEPT_IOIO: u32 = 1 << 27;
     /// `INTERCEPT_MISC1` bit 28: intercept `rdmsr`/`wrmsr` via `MSRPM`.
@@ -354,6 +356,24 @@ pub mod vmcb_ctrl {
     pub const INTERCEPT_VMRUN: u32 = 1 << 0;
     /// `INTERCEPT_MISC2` bit 1: intercept `vmmcall`.
     pub const INTERCEPT_VMMCALL: u32 = 1 << 1;
+    /// `INTERCEPT_MISC2` bit 2: intercept `vmload` (HV-03 / CVE-2021-3656 class).
+    pub const INTERCEPT_VMLOAD: u32 = 1 << 2;
+    /// `INTERCEPT_MISC2` bit 3: intercept `vmsave` (HV-03 / CVE-2021-3656 class).
+    pub const INTERCEPT_VMSAVE: u32 = 1 << 3;
+    /// `INTERCEPT_MISC2` bit 4: intercept `stgi` (HV-03).
+    pub const INTERCEPT_STGI: u32 = 1 << 4;
+    /// `INTERCEPT_MISC2` bit 5: intercept `clgi` (HV-03).
+    pub const INTERCEPT_CLGI: u32 = 1 << 5;
+    /// `INTERCEPT_MISC2` bit 6: intercept `skinit` (HV-03).
+    pub const INTERCEPT_SKINIT: u32 = 1 << 6;
+    /// All privileged SVM instructions intercepted in `INTERCEPT_MISC2`.
+    pub const INTERCEPT_ALL_SVM_MISC2: u32 = INTERCEPT_VMRUN
+        | INTERCEPT_VMMCALL
+        | INTERCEPT_VMLOAD
+        | INTERCEPT_VMSAVE
+        | INTERCEPT_STGI
+        | INTERCEPT_CLGI
+        | INTERCEPT_SKINIT;
 
     /// `NP_ENABLE` bit 0: enable AMD Nested Paging (NPT).
     pub const NP_ENABLE_BIT: u64 = 1 << 0;
@@ -423,18 +443,42 @@ pub mod exit_codes {
     pub const CPUID: u64 = 0x72;
     /// Guest executed `hlt`.
     pub const HLT: u64 = 0x78;
+    /// Guest executed `invlpga`.
+    pub const INVLPGA: u64 = 0x7A;
     /// Guest executed an intercepted port I/O instruction (`in`/`out`/`ins`/`outs`).
     pub const IOIO: u64 = 0x7B;
     /// Guest executed `rdmsr`/`wrmsr`.
     pub const MSR: u64 = 0x7C;
     /// Guest triple fault / shutdown.
     pub const SHUTDOWN: u64 = 0x7F;
+    /// Guest executed `vmrun`.
+    pub const VMRUN: u64 = 0x80;
     /// Guest executed `vmmcall`.
     pub const VMMCALL: u64 = 0x81;
+    /// Guest executed `vmload`.
+    pub const VMLOAD: u64 = 0x82;
+    /// Guest executed `vmsave`.
+    pub const VMSAVE: u64 = 0x83;
+    /// Guest executed `stgi`.
+    pub const STGI: u64 = 0x84;
+    /// Guest executed `clgi`.
+    pub const CLGI: u64 = 0x85;
+    /// Guest executed `skinit`.
+    pub const SKINIT: u64 = 0x86;
     /// Nested page fault.
     pub const NPF: u64 = 0x400;
     /// Invalid guest state / VMCB consistency check failure (`-1i64`).
     pub const INVALID: u64 = u64::MAX;
+
+    /// Returns `true` if `code` is a forbidden nested-SVM instruction intercept
+    /// that must inject `#UD` into the guest (HV-03).
+    #[must_use]
+    pub const fn is_forbidden_svm_instr(code: u64) -> bool {
+        matches!(
+            code,
+            INVLPGA | VMRUN | VMLOAD | VMSAVE | STGI | CLGI | SKINIT
+        )
+    }
 }
 
 /// 4 KiB-aligned Virtual Machine Control Block (VMCB).
@@ -793,12 +837,22 @@ pub enum MsrAction {
     UpdateEfer(u64),
     /// Silently ignore a `WRMSR` to a host-owned SVM MSR.
     IgnoreWrite,
+    /// Inject `#GP(0)` into the guest (invalid/reserved MSR bits or disallowed write).
+    InjectGp,
     /// Not a virtualized SVM MSR; caller may pass through or inject `#GP`.
     Passthrough,
 }
 
+/// Mask of architecturally defined AMD64 `EFER` bits (SCE=0, LME=8, LMA=10,
+/// NXE=11, SVME=12, LMSLE=13, FFXSR=14, TCE=15). Writing any bit outside this
+/// mask raises `#GP(0)` (HV-10).
+const EFER_VALID_MASK: u64 = 0x0000_0000_0000_FD01;
+/// Read-only `EFER.LMA` (bit 10); guest writes to LMA are ignored.
+const EFER_LMA: u64 = 1 << 10;
+
 /// Virtualize `EFER`, `VM_CR`, and `VM_HSAVE_PA` so guests never observe
-/// `EFER.SVME = 1` and cannot clear `SVME` or clobber the host HSAVE page.
+/// `EFER.SVME = 1`, cannot clear `SVME`, cannot clobber the host HSAVE page,
+/// and cannot write reserved `EFER` bits (HV-10).
 #[must_use]
 pub const fn emulate_msr(
     msr_id: u32,
@@ -808,7 +862,14 @@ pub const fn emulate_msr(
 ) -> MsrAction {
     match (msr_id, is_write) {
         (msr::EFER, false) => MsrAction::ReturnValue(guest_efer & !msr::EFER_SVME),
-        (msr::EFER, true) => MsrAction::UpdateEfer(write_val | msr::EFER_SVME),
+        (msr::EFER, true) => {
+            if write_val & !EFER_VALID_MASK != 0 {
+                MsrAction::InjectGp
+            } else {
+                let sanitized = (write_val & !EFER_LMA) | (guest_efer & EFER_LMA) | msr::EFER_SVME;
+                MsrAction::UpdateEfer(sanitized)
+            }
+        }
         (msr::VM_CR, false) => MsrAction::ReturnValue(msr::VM_CR_SVMDIS),
         (msr::VM_HSAVE_PA, false) => MsrAction::ReturnValue(0),
         (msr::VM_CR | msr::VM_HSAVE_PA, true) => MsrAction::IgnoreWrite,
@@ -1050,14 +1111,17 @@ pub const SLOT2_MAILBOX_CODE: [u8; 62] = [
 pub fn init_long_mode_vmcb(vmcb: &mut Vmcb, host: &HostState, guest_rip: u64, guest_rsp: u64) {
     vmcb.zero();
 
-    // Control area.
+    // Control area: intercept all nested SVM instructions (HV-03).
     vmcb.write_u32(
         vmcb_ctrl::INTERCEPT_MISC1,
-        vmcb_ctrl::INTERCEPT_CPUID | vmcb_ctrl::INTERCEPT_HLT | vmcb_ctrl::INTERCEPT_SHUTDOWN,
+        vmcb_ctrl::INTERCEPT_CPUID
+            | vmcb_ctrl::INTERCEPT_HLT
+            | vmcb_ctrl::INTERCEPT_INVLPGA
+            | vmcb_ctrl::INTERCEPT_SHUTDOWN,
     );
     vmcb.write_u32(
         vmcb_ctrl::INTERCEPT_MISC2,
-        vmcb_ctrl::INTERCEPT_VMRUN | vmcb_ctrl::INTERCEPT_VMMCALL,
+        vmcb_ctrl::INTERCEPT_ALL_SVM_MISC2,
     );
     vmcb.write_u32(vmcb_ctrl::GUEST_ASID, 1);
 
@@ -1738,5 +1802,54 @@ mod tests {
         assert_eq!(cpus[3].vmcb2_pa, 0x1000_F000);
         assert_eq!(partition_per_cpu_pages(0x1000_0123, 2, &mut cpus), None);
         assert_eq!(partition_per_cpu_pages(0x1000_0000, 0, &mut cpus), None);
+    }
+
+    #[test]
+    fn intercepts_all_svm_instructions_and_validates_efer_writes() {
+        let host = HostState {
+            cr0: 0x8005_0033,
+            cr3: 0x1000,
+            cr4: 0x6F8,
+            efer: 0x1D01,
+            gdtr_base: 0,
+            gdtr_limit: 0,
+            idtr_base: 0,
+            idtr_limit: 0,
+            cs: 0x38,
+            ds: 0x30,
+            es: 0x30,
+            ss: 0x30,
+        };
+        let mut vmcb = Vmcb::zeroed();
+        init_long_mode_vmcb(&mut vmcb, &host, 0x2000, 0x3000);
+        let misc1 = u32::from_le_bytes(
+            vmcb.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let misc2 = u32::from_le_bytes(
+            vmcb.bytes[vmcb_ctrl::INTERCEPT_MISC2..vmcb_ctrl::INTERCEPT_MISC2 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        // HV-03: INVLPGA + VMLOAD/VMSAVE/STGI/CLGI/SKINIT must all be intercepted.
+        assert_ne!(misc1 & vmcb_ctrl::INTERCEPT_INVLPGA, 0);
+        assert_eq!(
+            misc2 & vmcb_ctrl::INTERCEPT_ALL_SVM_MISC2,
+            vmcb_ctrl::INTERCEPT_ALL_SVM_MISC2
+        );
+        assert!(exit_codes::is_forbidden_svm_instr(exit_codes::VMSAVE));
+        assert!(exit_codes::is_forbidden_svm_instr(exit_codes::CLGI));
+        assert!(!exit_codes::is_forbidden_svm_instr(exit_codes::VMMCALL));
+
+        // HV-10: reserved EFER bits must inject #GP(0); valid writes keep LMA/SVME.
+        assert_eq!(
+            emulate_msr(msr::EFER, true, 0xFFFF_FFFF_0000_0000, 0x1D01),
+            MsrAction::InjectGp
+        );
+        assert_eq!(
+            emulate_msr(msr::EFER, true, 0x0901, 0x1D01),
+            MsrAction::UpdateEfer(0x1D01)
+        );
     }
 }
