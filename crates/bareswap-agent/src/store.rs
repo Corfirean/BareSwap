@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{OsProfile, ProfileError};
+use crate::profile::{OsProfile, ProfileError, parse_pcie_bdf};
 use crate::safety::DiskIsolationMode;
 
 /// Current profile config schema version.
@@ -121,6 +121,8 @@ pub enum ConfigError {
     DuplicateSlotId,
     /// An individual profile failed validation.
     InvalidProfile(ProfileError),
+    /// A protection setting (timeout, fail limit, or mirror path) is out of bounds (APP-07/08).
+    InvalidProtectionConfig,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -130,6 +132,9 @@ impl core::fmt::Display for ConfigError {
             Self::TooManyProfiles => f.write_str("v1 supports at most two OS profiles"),
             Self::DuplicateSlotId => f.write_str("duplicate OS slot id"),
             Self::InvalidProfile(err) => write!(f, "invalid OS profile: {err}"),
+            Self::InvalidProtectionConfig => {
+                f.write_str("protection config out of bounds or unsafe mirror path")
+            }
         }
     }
 }
@@ -174,6 +179,17 @@ impl ProfileConfig {
         if self.profiles.len() > MAX_PROFILES_V1 {
             return Err(ConfigError::TooManyProfiles);
         }
+        if !(5..=60).contains(&self.protection.watchdog_timeout_secs)
+            || !(1..=5).contains(&self.protection.boot_guard_max_failures)
+        {
+            return Err(ConfigError::InvalidProtectionConfig);
+        }
+        if let Some(mirror) = self.protection.esp_mirror_path.as_deref() {
+            let trimmed = mirror.trim();
+            if trimmed.starts_with(r"\\") || trimmed.contains("..") || trimmed.contains('\0') {
+                return Err(ConfigError::InvalidProtectionConfig);
+            }
+        }
         for (i, p) in self.profiles.iter().enumerate() {
             p.validate().map_err(ConfigError::InvalidProfile)?;
             if self.profiles[..i].iter().any(|prev| prev.id == p.id) {
@@ -190,10 +206,14 @@ impl ProfileConfig {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            if let (Some(ga), Some(gb)) = (a.gpu_pcie.as_deref(), b.gpu_pcie.as_deref())
-                && ga.trim().eq_ignore_ascii_case(gb.trim())
+            // APP-04: compare normalized (domain, bus, device) so 01:00.0,
+            // 0000:01:00.0, 1:0.0, and 01:00.1 are all detected as the same GPU.
+            if let (Some(ga), Some(gb)) = (
+                a.gpu_pcie.as_deref().and_then(parse_pcie_bdf),
+                b.gpu_pcie.as_deref().and_then(parse_pcie_bdf),
+            ) && (ga.0, ga.1, ga.2) == (gb.0, gb.1, gb.2)
             {
-                report.shared_gpu = Some(ga.trim().to_owned());
+                report.shared_gpu = Some(format!("{:04x}:{:02x}:{:02x}", ga.0, ga.1, ga.2));
             }
         }
         Ok(report)
@@ -319,7 +339,41 @@ mod tests {
         let report = cfg.validate_all().unwrap();
         assert!(!report.is_clean());
         assert_eq!(report.shared_partitions.len(), 1);
-        assert_eq!(report.shared_gpu.as_deref(), Some("01:00.0"));
+        assert_eq!(report.shared_gpu.as_deref(), Some("0000:01:00"));
+
+        // APP-04: different notations and sibling functions of the same GPU must conflict.
+        for (a, b) in [
+            ("01:00.0", "0000:01:00.0"),
+            ("1:0.0", "01:00.0"),
+            ("01:00.0", "01:00.1"),
+        ] {
+            let c = ProfileConfig {
+                version: CONFIG_SCHEMA_VERSION,
+                profiles: vec![
+                    sample_profile(1, "Win", Some(a), "a"),
+                    sample_profile(2, "Lin", Some(b), "b"),
+                ],
+                protection: ProtectionConfig::default(),
+            };
+            assert!(
+                c.validate_all().unwrap().shared_gpu.is_some(),
+                "expected GPU conflict for {a} vs {b}"
+            );
+        }
+
+        // APP-07/08: invalid watchdog timeout and UNC mirror path rejected.
+        let mut bad = ProfileConfig::default_demo();
+        bad.protection.watchdog_timeout_secs = 0;
+        assert_eq!(
+            bad.validate_all(),
+            Err(ConfigError::InvalidProtectionConfig)
+        );
+        bad.protection.watchdog_timeout_secs = 15;
+        bad.protection.esp_mirror_path = Some(r"\\attacker\share\config.json".into());
+        assert_eq!(
+            bad.validate_all(),
+            Err(ConfigError::InvalidProtectionConfig)
+        );
     }
 
     #[test]

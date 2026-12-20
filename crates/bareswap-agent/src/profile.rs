@@ -39,33 +39,44 @@ fn canonical_partition_id(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Validate a PCIe BDF address string (`"BB:DD.F"` or `"DDDD:BB:DD.F"`).
-pub(crate) fn is_valid_pcie_bdf(s: &str) -> bool {
+fn parse_hex_strict(s: &str, max_digits: usize) -> Option<u16> {
+    if s.is_empty() || s.len() > max_digits || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(s, 16).ok()
+}
+
+/// Parse a PCIe BDF address (`"BB:DD.F"` or `"DDDD:BB:DD.F"`) into its
+/// normalized `(domain, bus, device, function)` tuple (APP-04).
+///
+/// Rejects leading signs (`+`/`-`) and out-of-range fields.
+pub(crate) fn parse_pcie_bdf(s: &str) -> Option<(u16, u8, u8, u8)> {
     let trimmed = s.trim();
-    let (bus_str, dev_fn) = match trimmed.split_once(':') {
+    let (domain, bus_str, dev_fn) = match trimmed.split_once(':') {
         Some((first, rest)) => {
             if let Some((bus, df)) = rest.split_once(':') {
-                if u16::from_str_radix(first, 16).is_err() {
-                    return false;
-                }
-                (bus, df)
+                let dom = parse_hex_strict(first, 4)?;
+                (dom, bus, df)
             } else {
-                (first, rest)
+                (0u16, first, rest)
             }
         }
-        None => return false,
+        None => return None,
     };
-    let Some((dev_str, fn_str)) = dev_fn.split_once('.') else {
-        return false;
-    };
-    let (Ok(_bus), Ok(dev), Ok(func)) = (
-        u8::from_str_radix(bus_str, 16),
-        u8::from_str_radix(dev_str, 16),
-        u8::from_str_radix(fn_str, 16),
-    ) else {
-        return false;
-    };
-    dev < 32 && func < 8
+    let (dev_str, fn_str) = dev_fn.split_once('.')?;
+    let bus = u8::try_from(parse_hex_strict(bus_str, 2)?).ok()?;
+    let dev = u8::try_from(parse_hex_strict(dev_str, 2)?).ok()?;
+    let func = u8::try_from(parse_hex_strict(fn_str, 1)?).ok()?;
+    if dev < 32 && func < 8 {
+        Some((domain, bus, dev, func))
+    } else {
+        None
+    }
+}
+
+/// Validate a PCIe BDF address string (`"BB:DD.F"` or `"DDDD:BB:DD.F"`).
+pub(crate) fn is_valid_pcie_bdf(s: &str) -> bool {
+    parse_pcie_bdf(s).is_some()
 }
 
 impl OsProfile {
@@ -83,7 +94,14 @@ impl OsProfile {
         if self.name.trim().is_empty() {
             return Err(ProfileError::EmptyName);
         }
-        if self.efi_path.trim().is_empty() {
+        let efi = self.efi_path.trim();
+        if efi.is_empty()
+            || efi.len() > 127
+            || efi.contains("..")
+            || efi.contains(':')
+            || efi.contains('\0')
+            || efi.starts_with(r"\\")
+        {
             return Err(ProfileError::EmptyEfiPath);
         }
         if self.ram_quota == 0 {

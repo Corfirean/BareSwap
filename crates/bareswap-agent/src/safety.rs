@@ -94,6 +94,9 @@ pub struct HostSafetySnapshot {
     pub boot_guard_max_failures: u8,
     /// Free bytes on the EFI System Partition, if known.
     pub esp_free_bytes: Option<u64>,
+    /// Profile/config validation error, if any (APP-03: never silently ignore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_validation_error: Option<String>,
 }
 
 impl Default for HostSafetySnapshot {
@@ -115,6 +118,7 @@ impl Default for HostSafetySnapshot {
             boot_guard_fail_count: 0,
             boot_guard_max_failures: 2,
             esp_free_bytes: Some(64 * 1024 * 1024),
+            config_validation_error: None,
         }
     }
 }
@@ -147,6 +151,17 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
     let both_linux = snap.slot1_os == OsFamily::Linux && snap.slot2_os == OsFamily::Linux;
     let has_linux = snap.slot1_os == OsFamily::Linux || snap.slot2_os == OsFamily::Linux;
     let both_windows = snap.slot1_os == OsFamily::Windows && snap.slot2_os == OsFamily::Windows;
+
+    // 0. Configuration validity (APP-03).
+    if let Some(err) = &snap.config_validation_error {
+        findings.push(SafetyFinding {
+            code: "CONFIG_INVALID".into(),
+            severity: SafetySeverity::Blocker,
+            title: format!("Configuration validation failed: {err}"),
+            remediation: "Fix invalid profile or protection settings in the Slots/Protection tabs."
+                .into(),
+        });
+    }
 
     // 1. Hardware PCIe exclusivity (GPU + dedicated NVMe).
     if let Some(gpu) = &snap.shared_gpu_bdf {
@@ -195,32 +210,57 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
     }
 
     // 3. Windows-specific guards (Windows + Linux or Windows + Windows).
+    // APP-02: unknown (`None`) probe results MUST fail closed as Blockers.
     if has_windows {
-        if snap.windows_fast_startup == Some(true) {
-            findings.push(SafetyFinding {
+        match snap.windows_fast_startup {
+            Some(true) => findings.push(SafetyFinding {
                 code: "WIN_FAST_STARTUP".into(),
                 severity: SafetySeverity::Blocker,
                 title: "Windows Fast Startup (Hiberboot) is enabled".into(),
                 remediation: "Disable Fast Startup in Power Options or run `powercfg /h off` as Administrator.".into(),
-            });
+            }),
+            None => findings.push(SafetyFinding {
+                code: "WIN_FAST_STARTUP_UNKNOWN".into(),
+                severity: SafetySeverity::Blocker,
+                title: "Unable to verify Windows Fast Startup state".into(),
+                remediation: "Run BareSwap with permissions to query HiberbootEnabled before swapping.".into(),
+            }),
+            Some(false) => {}
         }
-        if snap.windows_hibernation == Some(true) {
-            findings.push(SafetyFinding {
+        match snap.windows_hibernation {
+            Some(true) => findings.push(SafetyFinding {
                 code: "WIN_HIBERNATION".into(),
                 severity: SafetySeverity::Blocker,
                 title: "Windows Hibernation (hiberfil.sys) is enabled".into(),
                 remediation:
                     "Run `powercfg /h off` so Windows does not lock NTFS volumes across swaps."
                         .into(),
-            });
-        }
-        if snap.windows_bitlocker_active == Some(true) && !snap.bitlocker_recovery_key_backed_up {
-            findings.push(SafetyFinding {
-                code: "WIN_BITLOCKER_UNACKED".into(),
+            }),
+            None => findings.push(SafetyFinding {
+                code: "WIN_HIBERNATION_UNKNOWN".into(),
                 severity: SafetySeverity::Blocker,
-                title: "BitLocker is active without recovery-key backup confirmation".into(),
-                remediation: "Back up your 48-digit BitLocker recovery key (hypervisor chainload alters TPM PCR4/7) and confirm in Settings.".into(),
-            });
+                title: "Unable to verify Windows Hibernation state".into(),
+                remediation: "Verify HibernateEnabled is 0 (`powercfg /h off`) before swapping."
+                    .into(),
+            }),
+            Some(false) => {}
+        }
+        if !snap.bitlocker_recovery_key_backed_up {
+            match snap.windows_bitlocker_active {
+                Some(true) => findings.push(SafetyFinding {
+                    code: "WIN_BITLOCKER_UNACKED".into(),
+                    severity: SafetySeverity::Blocker,
+                    title: "BitLocker is active without recovery-key backup confirmation".into(),
+                    remediation: "Back up your 48-digit BitLocker recovery key (hypervisor chainload alters TPM PCR4/7) and confirm in Protection.".into(),
+                }),
+                None => findings.push(SafetyFinding {
+                    code: "WIN_BITLOCKER_UNKNOWN".into(),
+                    severity: SafetySeverity::Blocker,
+                    title: "Unable to verify Windows BitLocker status".into(),
+                    remediation: "Run as Administrator to check BitLocker or confirm recovery-key backup in Protection.".into(),
+                }),
+                Some(false) => {}
+            }
         }
         if both_windows && snap.disk_mode == DiskIsolationMode::SharedDiskPartitions {
             findings.push(SafetyFinding {
@@ -250,15 +290,24 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
         });
     }
 
-    // 5. Platform sleep & firmware guards.
-    if snap.s3_sleep_supported == Some(false) {
-        findings.push(SafetyFinding {
+    // 5. Platform sleep & firmware guards (APP-02: unknown S3 fails closed).
+    match snap.s3_sleep_supported {
+        Some(false) => findings.push(SafetyFinding {
             code: "NO_ACPI_S3".into(),
             severity: SafetySeverity::Blocker,
             title: "Platform does not expose ACPI S3 sleep (S0ix only)".into(),
             remediation:
                 "Enable S3 sleep in BIOS/UEFI; fake-S3 swap requires PM1a_CNT_BLK S3 entry.".into(),
-        });
+        }),
+        None => findings.push(SafetyFinding {
+            code: "ACPI_S3_UNKNOWN".into(),
+            severity: SafetySeverity::Blocker,
+            title: "Unable to verify ACPI S3 sleep availability".into(),
+            remediation:
+                "Verify `Standby (S3)` is available in `powercfg /a` (or `deep` in `/sys/power/mem_sleep`)."
+                    .into(),
+        }),
+        Some(true) => {}
     }
     if let Some(free) = snap.esp_free_bytes
         && free < MIN_SAFE_ESP_FREE_BYTES
@@ -367,5 +416,25 @@ mod tests {
                 .any(|f| f.code == "DUAL_WINDOWS_SHARED_DISK")
         );
         assert!(report.findings.iter().any(|f| f.code == "ESP_LOW_SPACE"));
+    }
+
+    #[test]
+    fn unknown_probes_fail_closed_as_blockers() {
+        // APP-02 PoC: all None probes MUST block swap and install.
+        let snap = HostSafetySnapshot {
+            windows_fast_startup: None,
+            windows_hibernation: None,
+            windows_bitlocker_active: None,
+            s3_sleep_supported: None,
+            ..HostSafetySnapshot::default()
+        };
+        let report = audit_safety(&snap);
+        assert!(!report.can_swap);
+        assert!(!report.can_install);
+        let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&"WIN_FAST_STARTUP_UNKNOWN"));
+        assert!(codes.contains(&"WIN_HIBERNATION_UNKNOWN"));
+        assert!(codes.contains(&"WIN_BITLOCKER_UNKNOWN"));
+        assert!(codes.contains(&"ACPI_S3_UNKNOWN"));
     }
 }

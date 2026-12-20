@@ -143,7 +143,9 @@ fn save_config(
     if let Some(mirror) = store.protection.esp_mirror_path.as_deref()
         && !mirror.trim().is_empty()
     {
-        let _ = store.save_to_file_atomic(std::path::Path::new(mirror));
+        store
+            .save_to_file_atomic(std::path::Path::new(mirror))
+            .map_err(|e| format!("failed to mirror config to ESP: {e}"))?;
     }
     Ok(report)
 }
@@ -200,7 +202,10 @@ fn infer_os_family(name: &str, efi_path: &str) -> OsFamily {
 
 /// Build a live [`SafetyReport`] from the active config and host probes.
 fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> SafetyReport {
-    let conflicts = config.validate_all().unwrap_or_default();
+    let (conflicts, config_validation_error) = match config.validate_all() {
+        Ok(c) => (c, None),
+        Err(e) => (ConflictReport::default(), Some(e.to_string())),
+    };
     let slot1_os = config
         .profiles
         .first()
@@ -226,6 +231,7 @@ fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> Sa
         boot_guard_fail_count: 0,
         boot_guard_max_failures: config.protection.boot_guard_max_failures,
         esp_free_bytes: None,
+        config_validation_error,
     };
     audit_safety(&snap)
 }
@@ -296,17 +302,26 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
     Ok(None)
 }
 
-/// Request a swap to `target_os` after verifying the pre-swap safety audit.
+/// Request a swap to `target_os` after verifying the pre-swap safety audit,
+/// target slot validity, and flushing filesystems (APP-05).
 #[tauri::command]
 fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String, String> {
-    let report = {
+    let platform = CurrentPlatform::default();
+    let (report, target_exists, pre_swap_sync) = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
-        let platform = CurrentPlatform::default();
-        build_safety_report(&platform, &config)
+        let exists = config.profiles.iter().any(|p| p.id == target_os);
+        (
+            build_safety_report(&platform, &config),
+            exists,
+            config.protection.pre_swap_sync,
+        )
     };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
+    if !target_exists {
+        return Err(format!("Unknown target OS slot {target_os}"));
+    }
     if !report.can_swap {
         let blockers: Vec<&str> = report
             .findings
@@ -315,6 +330,20 @@ fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String,
             .map(|f| f.code.as_str())
             .collect();
         let msg = format!("Swap blocked by safety audit: {}", blockers.join(", "));
+        if let Some(log) = resolve_event_log(&state) {
+            let _ = log.append(&SwapEvent {
+                timestamp_ms: now_ms,
+                kind: SwapEventKind::PreSwapBlocked,
+                slot_from: 0,
+                slot_to: target_os,
+                summary: msg.clone(),
+                details: None,
+            });
+        }
+        return Err(msg);
+    }
+    if pre_swap_sync && let Err(err) = platform.sync_filesystems() {
+        let msg = format!("Pre-swap filesystem sync failed: {err}");
         if let Some(log) = resolve_event_log(&state) {
             let _ = log.append(&SwapEvent {
                 timestamp_ms: now_ms,
@@ -338,10 +367,14 @@ fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String,
         });
     }
     let mut client = state.client.lock().map_err(|e| e.to_string())?;
-    client
+    let status = client
         .request_swap(target_os)
-        .map(|status| status.to_string())
-        .map_err(|err: ClientError| err.to_string())
+        .map_err(|err: ClientError| err.to_string())?;
+    if status == bareswap_agent::protocol::status::HvStatus::Ok {
+        Ok(status.to_string())
+    } else {
+        Err(format!("Hypervisor rejected swap: {status}"))
+    }
 }
 
 /// Run the desktop + tray application (blocking).
@@ -482,7 +515,7 @@ mod tests {
         next.profiles[1].gpu_pcie = Some("01:00.0".into());
 
         let report = apply_config(&mut store, next).expect("valid config with conflict warning");
-        assert_eq!(report.shared_gpu.as_deref(), Some("01:00.0"));
+        assert_eq!(report.shared_gpu.as_deref(), Some("0000:01:00"));
         assert_eq!(store.profiles[0].ram_quota, 24 * GIB);
 
         // Invalid BDF must be rejected without clobbering `store`.

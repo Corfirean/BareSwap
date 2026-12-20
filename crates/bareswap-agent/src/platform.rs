@@ -550,6 +550,8 @@ mod tests {
         ));
     }
 
+    // APP-01: never invoke real Linux sleep/reboot commands during `cargo test` on Linux.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn linux_stubs_report_not_implemented() {
         let l = Linux;
