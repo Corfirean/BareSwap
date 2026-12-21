@@ -42,6 +42,7 @@ use bareswap_hv::acpi::{
 };
 use bareswap_hv::bluepill::{self, BLUEPILL_STOP_MAGIC, BluepillContext};
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
+use bareswap_hv::iommu::{self, IOMMU_MMIO_WINDOW_BYTES, IvrsInfo};
 use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
@@ -55,8 +56,8 @@ use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
 use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, allocate_slots};
 use bareswap_hv::svm::{
-    self, FpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MAX_SMP_CPUS, MsrAction, Msrpm,
-    PAGES_PER_CPU, PerCpuPages, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE,
+    self, ExtendedCpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MAX_SMP_CPUS, MsrAction,
+    Msrpm, PAGES_PER_CPU, PerCpuPages, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE,
     SLOT1_SENTINEL, SLOT2_MAILBOX_CODE, Vmcb, exit_codes, msr, vmcb_ctrl,
 };
 use bareswap_hv::watchdog::{Watchdog, WatchdogEvent};
@@ -171,6 +172,7 @@ struct BackingPages {
     hv_stack_top_pa: u64,
     hv_stack_base_pa: u64,
     hv_stack_bytes: u64,
+    watchdog_timeout_ms: u64,
     linux_kernel: Option<LoadedKernel>,
     linux_initrd: Option<LoadedKernel>,
 }
@@ -182,6 +184,7 @@ struct AcpiPlatform {
     pm_tmr_32bit: bool,
     s3_slp_typ: u8,
     mcfg: Option<McfgAllocation>,
+    ivrs: Option<IvrsInfo>,
 }
 
 /// Locate the ACPI RSDP pointer from the UEFI Configuration Table.
@@ -229,6 +232,7 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
         pm_tmr_32bit: false,
         s3_slp_typ: QEMU_S3_SLP_TYP,
         mcfg: None,
+        ivrs: None,
     };
 
     let Some(rsdp_addr) = rsdp_pa.filter(|&a| a != 0) else {
@@ -257,6 +261,10 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
             && let Some(m) = acpi::parse_mcfg_first(table)
         {
             platform.mcfg = Some(m);
+        } else if platform.ivrs.is_none()
+            && let Ok(ivrs) = iommu::parse_ivrs(table)
+        {
+            platform.ivrs = Some(ivrs);
         }
     };
 
@@ -292,13 +300,23 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
 
     let _ = writeln!(
         uart,
-        "[HV] ACPI: RSDP=0x{rsdp_addr:x} PM1a=0x{:x} PM_TMR=0x{:x} ({}-bit) S3_SLP_TYP={} MCFG=0x{:x}",
+        "[HV] ACPI: RSDP=0x{rsdp_addr:x} PM1a=0x{:x} PM_TMR=0x{:x} ({}-bit) S3_SLP_TYP={} MCFG=0x{:x} IVRS={}",
         platform.pm1a_cnt_port,
         platform.pm_tmr_port.unwrap_or(0),
         if platform.pm_tmr_32bit { 32 } else { 24 },
         platform.s3_slp_typ,
         platform.mcfg.map_or(0, |m| m.base_address),
+        platform.ivrs.map_or(0, |i| i.count),
     );
+    if let Some(ivrs) = platform.ivrs {
+        for (idx, unit) in ivrs.units().iter().enumerate() {
+            let _ = writeln!(
+                uart,
+                "[HV] ACPI IVRS: IOMMU[{idx}] mmio=0x{:x} seg={} dev=0x{:04x} type=0x{:02x}",
+                unit.mmio_base, unit.pci_segment, unit.device_id, unit.ivhd_type
+            );
+        }
+    }
     platform
 }
 
@@ -483,6 +501,8 @@ fn main() -> Status {
         hv_stack_top_pa: hv_stack_ptr.as_ptr() as u64 + (HV_STACK_PAGES as u64 * PAGE_SIZE),
         hv_stack_base_pa: hv_stack_ptr.as_ptr() as u64,
         hv_stack_bytes: (HV_STACK_PAGES as u64) * PAGE_SIZE,
+        watchdog_timeout_ms: u64::from(esp_cfg.watchdog_timeout_secs.unwrap_or(15).clamp(5, 60))
+            * 1000,
         linux_kernel,
         linux_initrd,
     };
@@ -841,15 +861,15 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb2.enable_msrpm(pages.msrpm_pa);
 
     // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) and
-    // per-slot x87/SSE/XMM FPU state so slots are fully isolated.
-    let mut fpu1 = FpuState::zeroed();
-    let mut fpu2 = FpuState::zeroed();
+    // per-slot extended CPU state (XSAVE/FXSAVE + XCR0 + DR0..DR3, HV-13).
+    let mut ext1 = ExtendedCpuState::zeroed();
+    let mut ext2 = ExtendedCpuState::zeroed();
     // SAFETY: ring 0, SVM enabled, valid VMCBs, SSE/OSFXSR active in UEFI long mode.
     unsafe {
         svm::vmsave(pages.vmcb1_pa);
         svm::vmsave(pages.vmcb2_pa);
-        svm::fxsave(&mut fpu1);
-        svm::fxsave(&mut fpu2);
+        svm::save_extended_state(&mut ext1);
+        svm::save_extended_state(&mut ext2);
     }
 
     let mut regs1 = GuestRegs {
@@ -1084,16 +1104,17 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                     } else if prev == 2 && target == 1 {
                         swap_2_to_1_ok = true;
                     }
-                    // Swap per-slot x87/SSE/XMM FPU state across slots.
-                    // SAFETY: ring 0, OSFXSR enabled, both FpuStates seeded via `fxsave`.
+                    // Swap per-slot extended CPU state (XSAVE/XCR0/DR0-3) + IBPB barrier (HV-13).
+                    // SAFETY: ring 0, OSFXSR enabled, both states seeded via `save_extended_state`.
                     unsafe {
                         if prev == 1 && target == 2 {
-                            svm::fxsave(&mut fpu1);
-                            svm::fxrstor(&fpu2);
+                            svm::save_extended_state(&mut ext1);
+                            svm::restore_extended_state(&ext2);
                         } else if prev == 2 && target == 1 {
-                            svm::fxsave(&mut fpu2);
-                            svm::fxrstor(&fpu1);
+                            svm::save_extended_state(&mut ext2);
+                            svm::restore_extended_state(&ext1);
                         }
+                        svm::issue_ibpb();
                     }
                     active_slot = target;
                     let next_vmcb = if active_slot == 1 {
@@ -1145,10 +1166,11 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                             uart,
                             "[HV] step={step} WATCHDOG EXPIRED at real t={now_ms}ms (slot {failed_slot} hung) -> rolling back to slot {rollback_to}!"
                         );
-                        // SAFETY: ring 0, OSFXSR enabled, both FpuStates seeded via `fxsave`.
+                        // SAFETY: ring 0, OSFXSR enabled, both states seeded via `save_extended_state`.
                         unsafe {
-                            svm::fxsave(&mut fpu2);
-                            svm::fxrstor(&fpu1);
+                            svm::save_extended_state(&mut ext2);
+                            svm::restore_extended_state(&ext1);
+                            svm::issue_ibpb();
                         }
                         active_slot = rollback_to;
                         vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1490,6 +1512,12 @@ fn run_two_linux_demo(
     hv_protected.add(pages.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
     hv_protected.add(pages.hv_stack_base_pa, pages.hv_stack_bytes);
     hv_protected.add(0xFED8_0000, 0x2000); // AMD FCH reset/PM MMIO
+    // HV-05: protect every discovered AMD-Vi IOMMU MMIO aperture from guest tampering.
+    if let Some(ivrs) = acpi_plat.ivrs {
+        for unit in ivrs.units() {
+            hv_protected.add(unit.mmio_base, IOMMU_MMIO_WINDOW_BYTES);
+        }
+    }
 
     // Configure IOPM: PM1a + all x86 reset ports (0xCF9, 0x64, 0x92) +
     // COM1 0x3F8..0x3FF (virtualized so bare-metal AM5 boards without a
@@ -1572,14 +1600,14 @@ fn run_two_linux_demo(
         pages.msrpm_pa,
     );
 
-    let mut fpu1 = FpuState::zeroed();
-    let mut fpu2 = FpuState::zeroed();
+    let mut ext1 = ExtendedCpuState::zeroed();
+    let mut ext2 = ExtendedCpuState::zeroed();
     // SAFETY: ring 0, SVM enabled, OSFXSR active.
     unsafe {
         svm::vmsave(pages.vmcb1_pa);
         svm::vmsave(pages.vmcb2_pa);
-        svm::fxsave(&mut fpu1);
-        svm::fxsave(&mut fpu2);
+        svm::save_extended_state(&mut ext1);
+        svm::save_extended_state(&mut ext2);
     }
 
     let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
@@ -1604,8 +1632,17 @@ fn run_two_linux_demo(
     let mut active_slot = 1u32;
     let mut slot1_booted = false;
     let mut slot2_booted = false;
+    let mut linux_watchdog = Watchdog::new(pages.watchdog_timeout_ms);
+    let mut pm_clock = acpi_plat.pm_tmr_port.map(|port| {
+        // SAFETY: `port` came from validated FADT `PM_TMR_BLK`.
+        let initial = unsafe { acpi::read_pm_timer(port) };
+        PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
+    });
 
     for _exit_num in 0..500_000u32 {
+        // HV-11: advance hardware PM Timer watchdog on every VMEXIT.
+        let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, 0);
+        let _ = linux_watchdog.tick(now_ms);
         let (vmcb, vmcb_pa, regs, my_npt, other_slot, shared_pa) = if active_slot == 1 {
             (
                 &mut *vmcb1,
@@ -1773,8 +1810,9 @@ fn run_two_linux_demo(
                         draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 OK -> Slot 2 booting
                         // SAFETY: ring 0, OSFXSR active.
                         unsafe {
-                            svm::fxsave(&mut fpu1);
-                            svm::fxrstor(&fpu2);
+                            svm::save_extended_state(&mut ext1);
+                            svm::restore_extended_state(&ext2);
+                            svm::issue_ibpb();
                         }
                         active_slot = 2;
                         vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1813,8 +1851,9 @@ fn run_two_linux_demo(
                     draw_status_bar(pages.gop_fb, 0x00EA_B308, 4); // Yellow (4): Slot 1 live in RAM -> Slot 2 booting
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
-                        svm::fxsave(&mut fpu1);
-                        svm::fxrstor(&fpu2);
+                        svm::save_extended_state(&mut ext1);
+                        svm::restore_extended_state(&ext2);
+                        svm::issue_ibpb();
                     }
                     active_slot = 2;
                     vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1834,8 +1873,9 @@ fn run_two_linux_demo(
                     draw_status_bar(pages.gop_fb, 0x0006_B6D4, 5); // Cyan (5): Slot 2 live in RAM -> resuming Slot 1
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
-                        svm::fxsave(&mut fpu2);
-                        svm::fxrstor(&fpu1);
+                        svm::save_extended_state(&mut ext2);
+                        svm::restore_extended_state(&ext1);
+                        svm::issue_ibpb();
                     }
                     active_slot = 1;
                     vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1870,8 +1910,9 @@ fn run_two_linux_demo(
                     draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
-                        svm::fxsave(&mut fpu1);
-                        svm::fxrstor(&fpu2);
+                        svm::save_extended_state(&mut ext1);
+                        svm::restore_extended_state(&ext2);
+                        svm::issue_ibpb();
                     }
                     active_slot = 2;
                     vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1907,8 +1948,9 @@ fn run_two_linux_demo(
                     draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
-                        svm::fxsave(&mut fpu1);
-                        svm::fxrstor(&fpu2);
+                        svm::save_extended_state(&mut ext1);
+                        svm::restore_extended_state(&ext2);
+                        svm::issue_ibpb();
                     }
                     active_slot = 2;
                     vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
@@ -1926,8 +1968,9 @@ fn run_two_linux_demo(
                     fb_con.set_fg(0x00E2_E8F0);
                     // SAFETY: ring 0, OSFXSR active.
                     unsafe {
-                        svm::fxsave(&mut fpu2);
-                        svm::fxrstor(&fpu1);
+                        svm::save_extended_state(&mut ext2);
+                        svm::restore_extended_state(&ext1);
+                        svm::issue_ibpb();
                     }
                     active_slot = 1;
                     vmcb1.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
