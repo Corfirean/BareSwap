@@ -134,6 +134,9 @@ pub fn is_safe_esp_mirror_path(raw: &str) -> bool {
         return false;
     }
     let path = Path::new(trimmed);
+    if !path.is_absolute() && !trimmed.starts_with('/') {
+        return false;
+    }
     let mut normals: Vec<&str> = Vec::new();
     for comp in path.components() {
         match comp {

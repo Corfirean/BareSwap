@@ -111,11 +111,20 @@ pub fn plan_install(
     if config.profiles.is_empty() {
         warnings.push("No OS profiles configured.".into());
     }
-    if fast_startup_enabled == Some(true) {
-        warnings.push(
-            "Windows Fast Startup (HiberbootEnabled) is enabled; disable it before installing."
-                .into(),
-        );
+    match fast_startup_enabled {
+        Some(true) => {
+            warnings.push(
+                "Windows Fast Startup (HiberbootEnabled) is enabled; disable it before installing."
+                    .into(),
+            );
+        }
+        None => {
+            warnings.push(
+                "Windows Fast Startup state could not be verified; confirm HiberbootEnabled = 0 before installing."
+                    .into(),
+            );
+        }
+        Some(false) => {}
     }
     if let Some(gpu) = conflicts.shared_gpu {
         warnings.push(format!(

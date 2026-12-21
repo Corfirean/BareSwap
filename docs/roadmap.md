@@ -103,36 +103,41 @@ Goal: the AMD B650 target machine.
       cross-OS live read-only probes (Windows S3/Fast Startup/Hibernation/
       BitLocker, Linux `mem_sleep`/ESP RW), rotating `swap-events.jsonl`,
       real Windows/Linux pre-swap platform hooks, and 4-tab desktop UI.
-- [x] Stage 4 security & hypervisor hardening (wired & live-verified in QEMU):
+- [x] Stage 4 security & hypervisor hardening (wired & verified):
       - Dedicated 4 KiB-aligned hypervisor `GDT`/`TSS64`/`IDT` with `IST1`
         fault isolation and full `CS`/`DS`/`ES`/`SS`/`TR` reload (`host_env.rs`,
-        HV-01) plus HV `LoadedImage` protection in `ProtectedRanges` (HV-02).
+        HV-01) wired in DEMO, LINUX, and REAL modes, plus HV `LoadedImage`
+        and backing-page protection in `ProtectedRanges` (HV-02, enforced
+        before NPT mapping in REAL mode).
       - Extended CPU state isolation (`ExtendedCpuState`: host `CR4.OSXSAVE`
         + `CPUID 0xD` size check, 64-byte-aligned `XSAVE64`/`XRSTOR64` +
         `XCR0` + `DR0..=DR3` + `IBPB` on swap, HV-13).
       - Default-deny `MSRPM` (`Msrpm::allow_safe_guest_msrs()`) wired across
-        all 3 modes (DEMO, LINUX, REAL) + `emulate_msr_with_cr0` (HV-09/10).
-      - ACPI `IVRS` parser + dedicated 4-level AMD-Vi I/O Page Table builder
-        (`Next Level` + `IR` + `IW` on all levels, `iommu.rs`, HV-05/NEW-07),
-        512 KiB IOMMU MMIO aperture protection, zero-aliasing low-1 MiB shadow
-        (`NEW-01`), 4 KiB fallback on `SmallPageConflict` (`NEW-02`), and
-        per-slot shadow LAPIC.
-      - `SmpCoordinator` (HV-04), `enable_preemptive_intr_intercept` +
-        `exit_codes::INTR` + LAPIC timer math (HV-11), MCFG `start_bus..=end_bus`
-        bounds (HV-06), ESP `config.json` `gpu_pcie` -> `PcieFilter::hide_bdf_strings`
-        (HV-07), and armed PM Timer watchdog with rollback in 2-Linux mode.
-      - Direct Win32 `CallNtPowerInformation` + `SetSuspendState` FFI + CIM
-        `Win32_EncryptableVolume` probes (APP-02/11), `confirm_boot_healthy`
-        command (NEW-03), fail-closed `os_family` UI selector (APP-06),
-        Rust-side swap confirmation (APP-05), corrupt `profiles.json` blocking
-        (APP-14), and two-phase `BootNext` trial -> `BootOrder` install plan
-        (APP-10).
-- [ ] Remaining bare-metal-only hardware bring-up (`TODO(stage-4)`):
-      - Live multi-core real-OS Blue-Pill AP transition (real-OS
-        `chainload_under_hv` remains fail-closed gated to 1 CPU until
-        per-AP `INIT`/`SIPI` interception is tested on bare-metal AM5).
+        DEMO, LINUX, and REAL + `emulate_msr_with_cr0` (HV-09/10) +
+        consistent CPUID/MSR Spectre bit filtering (`NEW-10`).
+      - Zero-aliasing low-1 MiB shadow (`NEW-01`), 4 KiB fallback on
+        `SmallPageConflict` (`NEW-02`), dedicated `RESERVED` per-slot shadow
+        LAPIC pages (`NEW-08`), separate per-slot NPT pools (`NEW-11`),
+        MCFG `start_bus..=end_bus` bounds (HV-06), `PcieFilter::decode_ecam_mov_read`
+        in `#NPF` ECAM spoofing (HV-18), and HV-private `HvMailboxState` (HV-17).
+      - Direct Win32 `CallNtPowerInformation` + `SetSuspendState` FFI (with
+        `SeShutdownPrivilege` / `SeSystemEnvironmentPrivilege`), CIM
+        `Win32_EncryptableVolume` probes (APP-02/11), automatic healthy-boot
+        confirmation when running under live HV + Reset Boot Guard UI button
+        (NEW-03), fail-closed `os_family` UI selector (APP-06), Rust-side swap
+        confirmation (APP-05), corrupt `profiles.json` blocking (APP-14), and
+        two-phase `BootNext` trial -> `BootOrder` install plan (APP-10).
+- [ ] Remaining bare-metal & architectural items (`TODO(stage-4)`):
+      - Dedicated hypervisor host `CR3` page tables in `RESERVED` memory (HV-01).
+      - Live multi-core real-OS Blue-Pill AP transition (`smp.rs` tracks
+        bring-up; real-OS `chainload_under_hv` remains fail-closed gated to
+        1 CPU until per-AP `INIT`/`SIPI` interception is tested on AM5, HV-04).
       - Hardware AMD-Vi `DEVTAB_BASE`/`CONTROL.IommuEn` MMIO activation on
-        bare-metal AM5 (I/O page tables and `Dte`s are built and verified).
+        bare-metal AM5 (4-level I/O page tables + `Dte`s are built and
+        unit-tested in `iommu.rs`, not yet activated in hardware MMIO, HV-05).
+      - Hardware preemptive LAPIC timer interrupt source + non-resetting IDT
+        vector for hung busy-loop guests (currently cooperative PM Timer tick
+        on VMEXIT, HV-11).
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

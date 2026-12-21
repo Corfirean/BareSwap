@@ -136,15 +136,9 @@ fn save_config(
     config: ProfileConfig,
 ) -> Result<ConflictReport, String> {
     let report = config.validate_all().map_err(|e| e.to_string())?;
-    // NEW-06 & APP-14: write optional ESP mirror first so a mirror failure
-    // never leaves the primary config file and in-memory state out of sync.
-    if let Some(mirror) = config.protection.esp_mirror_path.as_deref()
-        && !mirror.trim().is_empty()
-    {
-        config
-            .save_to_file_atomic(std::path::Path::new(mirror))
-            .map_err(|e| format!("failed to mirror config to ESP: {e}"))?;
-    }
+    // NEW-06 & APP-14: write primary file first, then update in-memory state so
+    // local disk and memory are always consistent; optional ESP mirror is updated
+    // last and reports any failure clearly without desyncing local config.
     if let Ok(path_guard) = state.config_path.lock()
         && let Some(path) = path_guard.as_deref()
     {
@@ -152,10 +146,19 @@ fn save_config(
             .save_to_file_atomic(path)
             .map_err(|e| format!("failed to persist config: {e}"))?;
     }
-    let mut store = state.config.lock().map_err(|e| e.to_string())?;
-    *store = config;
+    {
+        let mut store = state.config.lock().map_err(|e| e.to_string())?;
+        *store = config.clone();
+    }
     if let Ok(mut load_err) = state.config_load_error.lock() {
         *load_err = None;
+    }
+    if let Some(mirror) = config.protection.esp_mirror_path.as_deref()
+        && !mirror.trim().is_empty()
+    {
+        config
+            .save_to_file_atomic(std::path::Path::new(mirror))
+            .map_err(|e| format!("saved local config, but ESP mirror failed: {e}"))?;
     }
     Ok(report)
 }
@@ -477,6 +480,13 @@ pub fn run() {
                 if let Ok(mut cp) = state.config_path.lock() {
                     *cp = Some(path);
                 }
+            }
+            // NEW-03: when actually running inside live BareSwap HV, automatically
+            // confirm healthy boot so Boot Guard resets `fail_count = 0`.
+            if let Ok(mut client) = app.state::<AppState>().client.lock()
+                && client.status().is_ok()
+            {
+                let _ = CurrentPlatform::default().confirm_healthy_boot();
             }
 
             let menu = Menu::with_items(

@@ -288,6 +288,108 @@ fn win_powershell() -> std::path::PathBuf {
     win_system32(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
+/// Enable a named Windows token privilege (e.g. `SeSystemEnvironmentPrivilege`
+/// for UEFI NVRAM APIs or `SeShutdownPrivilege` for `SetSuspendState`, NEW-03 / APP-11).
+#[cfg(windows)]
+fn enable_win_privilege(priv_name: &str) -> bool {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+    #[repr(C)]
+    struct LuidAndAttributes {
+        luid: Luid,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenPrivileges {
+        privilege_count: u32,
+        privileges: [LuidAndAttributes; 1],
+    }
+
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn LookupPrivilegeValueW(
+            lp_system_name: *const u16,
+            lp_name: *const u16,
+            lp_luid: *mut Luid,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token_handle: *mut c_void,
+            disable_all_privileges: i32,
+            new_state: *const TokenPrivileges,
+            buffer_length: u32,
+            previous_state: *mut c_void,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut token: *mut c_void = core::ptr::null_mut();
+    // SAFETY: standard Win32 process token query.
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    };
+    if opened == 0 || token.is_null() {
+        return false;
+    }
+    let name_w: Vec<u16> = priv_name
+        .encode_utf16()
+        .chain(core::iter::once(0))
+        .collect();
+    let mut luid = Luid {
+        low_part: 0,
+        high_part: 0,
+    };
+    // SAFETY: `name_w` is NUL-terminated UTF-16 and `luid` is writable.
+    let looked_up = unsafe { LookupPrivilegeValueW(core::ptr::null(), name_w.as_ptr(), &mut luid) };
+    let ok = if looked_up != 0 {
+        let tp = TokenPrivileges {
+            privilege_count: 1,
+            privileges: [LuidAndAttributes {
+                luid,
+                attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: `token` is a valid process token handle and `tp` is initialized.
+        unsafe {
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &tp,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ) != 0
+        }
+    } else {
+        false
+    };
+    // SAFETY: `token` was opened by `OpenProcessToken`.
+    unsafe { CloseHandle(token) };
+    ok
+}
+
 /// Query language-independent Windows `SYSTEM_POWER_CAPABILITIES` via
 /// `CallNtPowerInformation(SystemPowerCapabilities = 4)` (APP-02).
 ///
@@ -371,8 +473,9 @@ impl PlatformOps for Windows {
     fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
         #[cfg(windows)]
         {
-            // APP-11: call Win32 `SetSuspendState(Hibernate=0, Force=1, WakeupEventsDisabled=0)`
+            // APP-11: enable `SeShutdownPrivilege` and call Win32 `SetSuspendState`
             // directly via `powrprof.dll` FFI instead of spawning `rundll32.exe`.
+            let _ = enable_win_privilege("SeShutdownPrivilege");
             #[link(name = "powrprof")]
             unsafe extern "system" {
                 fn SetSuspendState(
@@ -531,6 +634,7 @@ impl PlatformOps for Windows {
     fn boot_guard_fail_count(&self) -> Option<u8> {
         #[cfg(windows)]
         {
+            let _ = enable_win_privilege("SeSystemEnvironmentPrivilege");
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn GetFirmwareEnvironmentVariableW(
@@ -569,6 +673,9 @@ impl PlatformOps for Windows {
     fn confirm_healthy_boot(&self) -> Result<(), PlatformError> {
         #[cfg(windows)]
         {
+            if !enable_win_privilege("SeSystemEnvironmentPrivilege") {
+                return Err(PlatformError::PermissionDenied);
+            }
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn GetFirmwareEnvironmentVariableW(
