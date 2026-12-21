@@ -28,12 +28,15 @@ pub mod acpi;
 pub mod bluepill;
 pub mod com;
 pub mod e820;
+pub mod host_env;
+pub mod iommu;
 pub mod linux_boot;
 pub mod mailbox;
 pub mod npt;
 pub mod pcie;
 pub mod ringlog;
 pub mod slot;
+pub mod smp;
 pub mod svm;
 pub mod watchdog;
 

@@ -96,10 +96,50 @@ pub const fn filter_cpuid(
     }
 }
 
-/// SVM-related MSR addresses and bit definitions (AMD APM Vol. 2 §15.30).
+/// SVM-related and architectural MSR addresses and bit definitions (AMD APM Vol. 2 §15.30).
 pub mod msr {
+    /// Time Stamp Counter.
+    pub const IA32_TSC: u32 = 0x0000_0010;
+    /// Local APIC base physical address and enable flags.
+    pub const IA32_APIC_BASE: u32 = 0x0000_001B;
+    /// Indirect Branch Prediction Command (IBPB = bit 0, HV-13).
+    pub const IA32_PRED_CMD: u32 = 0x0000_0049;
+    /// SYSENTER CS selector.
+    pub const IA32_SYSENTER_CS: u32 = 0x0000_0174;
+    /// SYSENTER ESP.
+    pub const IA32_SYSENTER_ESP: u32 = 0x0000_0175;
+    /// SYSENTER EIP.
+    pub const IA32_SYSENTER_EIP: u32 = 0x0000_0176;
+    /// Page Attribute Table.
+    pub const IA32_PAT: u32 = 0x0000_0277;
+
     /// Extended Feature Enable Register.
     pub const EFER: u32 = 0xC000_0080;
+    /// SYSCALL target CS/SS.
+    pub const STAR: u32 = 0xC000_0081;
+    /// SYSCALL 64-bit target RIP.
+    pub const LSTAR: u32 = 0xC000_0082;
+    /// SYSCALL compat-mode target RIP.
+    pub const CSTAR: u32 = 0xC000_0083;
+    /// SYSCALL RFLAGS mask.
+    pub const SFMASK: u32 = 0xC000_0084;
+    /// 64-bit FS segment base.
+    pub const FS_BASE: u32 = 0xC000_0100;
+    /// 64-bit GS segment base.
+    pub const GS_BASE: u32 = 0xC000_0101;
+    /// Swapped GS base (`swapgs`).
+    pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
+    /// Auxiliary TSC value (`rdtscp`).
+    pub const TSC_AUX: u32 = 0xC000_0103;
+
+    /// AMD System Configuration MSR (host-only, must stay trapped).
+    pub const SYSCFG: u32 = 0xC001_0010;
+    /// AMD Hardware Configuration MSR (host-only, must stay trapped).
+    pub const HWCR: u32 = 0xC001_0015;
+    /// AMD Top of Memory below 4 GiB (host-only, must stay trapped).
+    pub const TOP_MEM: u32 = 0xC001_001A;
+    /// AMD Top of Memory above 4 GiB (host-only, must stay trapped).
+    pub const TOP_MEM2: u32 = 0xC001_001D;
     /// SVM Control Register.
     pub const VM_CR: u32 = 0xC001_0114;
     /// Physical address of the 4 KiB host state-save area.
@@ -109,6 +149,8 @@ pub mod msr {
     pub const EFER_SVME: u64 = 1 << 12;
     /// `VM_CR.SVMDIS` (bit 4): when set, SVM is disabled in firmware.
     pub const VM_CR_SVMDIS: u64 = 1 << 4;
+    /// `IA32_PRED_CMD.IBPB` (bit 0): Indirect Branch Prediction Barrier.
+    pub const PRED_CMD_IBPB: u64 = 1 << 0;
 }
 
 /// Extended feature bits in CPUID leaf 0x80000001 ECX.
@@ -332,6 +374,8 @@ pub mod vmcb_ctrl {
     pub const GUEST_ASID: usize = 0x0058;
     /// TLB control (`u32`).
     pub const TLB_CONTROL: usize = 0x005C;
+    /// Virtual interrupt control (`u64`, AMD APM Vol. 2 Table B-1).
+    pub const V_INTR_CTRL: usize = 0x0060;
     /// 64-bit exit reason code.
     pub const EXITCODE: usize = 0x0070;
     /// 64-bit exit information 1.
@@ -347,6 +391,8 @@ pub mod vmcb_ctrl {
     /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
     pub const NRIP: usize = 0x00C8;
 
+    /// `INTERCEPT_MISC1` bit 0: intercept physical external interrupts (`INTR`, HV-11).
+    pub const INTERCEPT_INTR: u32 = 1 << 0;
     /// `INTERCEPT_MISC1` bit 18: intercept `cpuid`.
     pub const INTERCEPT_CPUID: u32 = 1 << 18;
     /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
@@ -382,6 +428,9 @@ pub mod vmcb_ctrl {
         | INTERCEPT_CLGI
         | INTERCEPT_SKINIT;
 
+    /// `V_INTR_CTRL` bit 24: `V_INTR_MASKING` (virtualizes guest `RFLAGS.IF` so
+    /// physical `INTR` preempts even a `CLI` busy-loop guest, HV-11).
+    pub const V_INTR_MASKING: u64 = 1 << 24;
     /// `NP_ENABLE` bit 0: enable AMD Nested Paging (NPT).
     pub const NP_ENABLE_BIT: u64 = 1 << 0;
     /// `TLB_CONTROL`: flush entire TLB on next `VMRUN`.
@@ -444,6 +493,8 @@ pub mod vmcb_state {
 /// 64-bit VMEXIT reason codes stored at VMCB offset [`VMCB_EXITCODE_OFFSET`]
 /// (`0x070`, AMD APM Vol. 2, Appendix C).
 pub mod exit_codes {
+    /// Physical external interrupt (`INTR`) intercepted (HV-11 preemptive watchdog).
+    pub const INTR: u64 = 0x60;
     /// Physical NMI intercepted.
     pub const NMI: u64 = 0x61;
     /// Guest executed `cpuid`.
@@ -649,6 +700,20 @@ impl Vmcb {
         self.write_u64(vmcb_ctrl::MSRPM_BASE_PA, msrpm_pa);
     }
 
+    /// Enable preemptive physical `INTR` interception with `V_INTR_MASKING`
+    /// so a periodic LAPIC timer interrupt forces a `VMEXIT_INTR` even if the
+    /// guest executes `CLI; jmp $` (HV-11).
+    pub fn enable_preemptive_intr_intercept(&mut self) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(
+            &self.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4],
+        );
+        let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_INTR;
+        self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
+        let v_intr = self.read_u64(vmcb_ctrl::V_INTR_CTRL) | vmcb_ctrl::V_INTR_MASKING;
+        self.write_u64(vmcb_ctrl::V_INTR_CTRL, v_intr);
+    }
+
     /// Inject a hardware exception (e.g., `#UD` = 6, `#GP` = 13, `#PF` = 14)
     /// into the guest on the next `VMRUN` (AMD APM Vol. 2 §15.20).
     pub fn inject_exception(&mut self, vector: u8, error_code: Option<u32>) {
@@ -800,9 +865,48 @@ impl Msrpm {
         }
     }
 
+    /// Create a default-deny MSRPM (all MSR reads and writes intercepted, HV-09).
+    #[must_use]
+    pub const fn intercept_all() -> Self {
+        Self {
+            bytes: [0xFF; 2 * 4096],
+        }
+    }
+
     /// Zero all bytes in place.
     pub fn zero(&mut self) {
         self.bytes.fill(0);
+    }
+
+    /// Set all bytes to `0xFF` (intercept every MSR read and write, HV-09).
+    pub fn fill_intercept_all(&mut self) {
+        self.bytes.fill(0xFF);
+    }
+
+    /// Configure a default-deny MSRPM that allows only safe architectural
+    /// per-thread/syscall MSRs directly while keeping host-sensitive MSRs
+    /// (`EFER`, `VM_CR`, `VM_HSAVE_PA`, `SYSCFG`, `HWCR`, `TOP_MEM`, `TOP_MEM2`,
+    /// `IA32_APIC_BASE`, etc.) trapped (HV-09).
+    pub fn allow_safe_guest_msrs(&mut self) {
+        self.fill_intercept_all();
+        const SAFE_MSRS: &[u32] = &[
+            msr::IA32_TSC,
+            msr::IA32_SYSENTER_CS,
+            msr::IA32_SYSENTER_ESP,
+            msr::IA32_SYSENTER_EIP,
+            msr::IA32_PAT,
+            msr::STAR,
+            msr::LSTAR,
+            msr::CSTAR,
+            msr::SFMASK,
+            msr::FS_BASE,
+            msr::GS_BASE,
+            msr::KERNEL_GS_BASE,
+            msr::TSC_AUX,
+        ];
+        for &id in SAFE_MSRS {
+            self.set_intercept(id, false, false);
+        }
     }
 
     /// Map an MSR address to `(byte_offset, bit_shift)` inside `bytes`.
@@ -1556,6 +1660,211 @@ pub unsafe fn fxrstor(state: &FpuState) {
     }
 }
 
+/// Size of the 64-byte-aligned XSAVE buffer in [`ExtendedCpuState`].
+///
+/// 2688 bytes accommodates legacy x87/SSE (512B), XSAVE header (64B),
+/// AVX YMM_Hi128 (256B), and AVX-512 OPMASK/ZMM_Hi256/Hi16_ZMM (1856B),
+/// covering Zen 4 / Ryzen 7 7700X full vector state (HV-13).
+pub const XSAVE_AREA_BYTES: usize = 2688;
+
+/// 64-byte-aligned extended CPU state saved/restored across OS slot switches (HV-13).
+///
+/// Captures:
+/// - `xsave_area`: x87, SSE/XMM, AVX/YMM, and AVX-512/ZMM registers (via `XSAVE64`/`XRSTOR64`
+///   when supported, falling back to `FXSAVE64`/`FXRSTOR64` on legacy CPUs).
+/// - `xcr0`: Extended Control Register 0 (`XGETBV`/`XSETBV`).
+/// - `dr`: Hardware breakpoint address registers `DR0..=DR3` (`DR6`/`DR7` are saved in VMCB).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct ExtendedCpuState {
+    /// 64-byte-aligned `XSAVE64` / `FXSAVE64` buffer.
+    pub xsave_area: [u8; XSAVE_AREA_BYTES],
+    /// Guest `XCR0` value (minimum architectural value is `1` = x87).
+    pub xcr0: u64,
+    /// Hardware debug address registers `DR0`, `DR1`, `DR2`, `DR3`.
+    pub dr: [u64; 4],
+    /// `true` if this snapshot was captured with `XSAVE64` rather than `FXSAVE64`.
+    pub use_xsave: bool,
+}
+
+const _: () = assert!(core::mem::align_of::<ExtendedCpuState>() == 64);
+
+impl ExtendedCpuState {
+    /// Zero-initialized extended state with architectural default `XCR0 = 1`.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            xsave_area: [0; XSAVE_AREA_BYTES],
+            xcr0: 1,
+            dr: [0; 4],
+            use_xsave: false,
+        }
+    }
+}
+
+impl Default for ExtendedCpuState {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Returns `true` if `CPUID.01H:ECX` reports both `XSAVE` (bit 26) and
+/// `OSXSAVE` (bit 27) active.
+#[must_use]
+pub const fn supports_xsave(cpuid1_ecx: u32) -> bool {
+    const XSAVE_BIT: u32 = 1 << 26;
+    const OSXSAVE_BIT: u32 = 1 << 27;
+    (cpuid1_ecx & (XSAVE_BIT | OSXSAVE_BIT)) == (XSAVE_BIT | OSXSAVE_BIT)
+}
+
+/// Returns `true` if `CPUID.80000008H:EBX` reports AMD `IBPB` (bit 12) support (HV-13).
+#[must_use]
+pub const fn supports_ibpb(cpuid_80000008_ebx: u32) -> bool {
+    (cpuid_80000008_ebx & (1 << 12)) != 0
+}
+
+/// Save extended CPU state (`XSAVE64` or `FXSAVE64`, `XCR0`, and `DR0..=DR3`)
+/// into `state` (HV-13).
+///
+/// # Safety
+/// Ring 0 with `CR4.OSFXSR == 1`, `CR0.EM == 0`, `CR0.TS == 0`.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn save_extended_state(state: &mut ExtendedCpuState) {
+    let cpuid1 = cpuid_count(1, 0);
+    let has_xsave = supports_xsave(cpuid1.ecx);
+    state.use_xsave = has_xsave;
+
+    // SAFETY: caller guarantees ring 0 and SSE/XSAVE enabled in CR4.
+    unsafe {
+        if has_xsave {
+            let xcr0_lo: u32;
+            let xcr0_hi: u32;
+            core::arch::asm!(
+                "xgetbv",
+                in("ecx") 0u32,
+                out("eax") xcr0_lo,
+                out("edx") xcr0_hi,
+                options(nostack, preserves_flags),
+            );
+            state.xcr0 = (u64::from(xcr0_hi) << 32) | u64::from(xcr0_lo);
+            let ptr = state.xsave_area.as_mut_ptr();
+            core::arch::asm!(
+                "xsave64 [{ptr}]",
+                ptr = in(reg) ptr,
+                in("eax") xcr0_lo,
+                in("edx") xcr0_hi,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            state.xcr0 = 1;
+            let ptr = state.xsave_area.as_mut_ptr();
+            core::arch::asm!(
+                "fxsave64 [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags),
+            );
+        }
+
+        let (dr0, dr1, dr2, dr3): (u64, u64, u64, u64);
+        core::arch::asm!("mov {}, dr0", out(reg) dr0, options(nostack, preserves_flags));
+        core::arch::asm!("mov {}, dr1", out(reg) dr1, options(nostack, preserves_flags));
+        core::arch::asm!("mov {}, dr2", out(reg) dr2, options(nostack, preserves_flags));
+        core::arch::asm!("mov {}, dr3", out(reg) dr3, options(nostack, preserves_flags));
+        state.dr = [dr0, dr1, dr2, dr3];
+    }
+}
+
+/// Restore extended CPU state (`XCR0`, `XRSTOR64` or `FXRSTOR64`, and `DR0..=DR3`)
+/// from `state` (HV-13).
+///
+/// # Safety
+/// Ring 0 with `CR4.OSFXSR == 1` and `state` previously populated by [`save_extended_state`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn restore_extended_state(state: &ExtendedCpuState) {
+    // SAFETY: caller guarantees ring 0 and valid previously saved state.
+    unsafe {
+        if state.use_xsave {
+            let xcr0 = state.xcr0 | 1; // bit 0 (x87) must always be 1
+            let xcr0_lo = xcr0 as u32;
+            let xcr0_hi = (xcr0 >> 32) as u32;
+            core::arch::asm!(
+                "xsetbv",
+                in("ecx") 0u32,
+                in("eax") xcr0_lo,
+                in("edx") xcr0_hi,
+                options(nostack, preserves_flags),
+            );
+            let ptr = state.xsave_area.as_ptr();
+            core::arch::asm!(
+                "xrstor64 [{ptr}]",
+                ptr = in(reg) ptr,
+                in("eax") xcr0_lo,
+                in("edx") xcr0_hi,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            let ptr = state.xsave_area.as_ptr();
+            core::arch::asm!(
+                "fxrstor64 [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags),
+            );
+        }
+
+        core::arch::asm!("mov dr0, {}", in(reg) state.dr[0], options(nostack, preserves_flags));
+        core::arch::asm!("mov dr1, {}", in(reg) state.dr[1], options(nostack, preserves_flags));
+        core::arch::asm!("mov dr2, {}", in(reg) state.dr[2], options(nostack, preserves_flags));
+        core::arch::asm!("mov dr3, {}", in(reg) state.dr[3], options(nostack, preserves_flags));
+    }
+}
+
+/// Compute the 32-bit Local APIC Timer Initial Count register value for a
+/// periodic watchdog tick of `interval_ms` milliseconds given the LAPIC bus
+/// clock `bus_hz` and divider `divide_by` (1, 2, 4, 8, 16, 32, 64, or 128) (HV-11).
+///
+/// Returns `None` on invalid inputs (zero clock, zero divider, zero interval,
+/// or overflow past `u32::MAX`).
+#[must_use]
+pub const fn compute_apic_timer_initial_count(
+    bus_hz: u64,
+    divide_by: u32,
+    interval_ms: u64,
+) -> Option<u32> {
+    if bus_hz == 0 || divide_by == 0 || interval_ms == 0 {
+        return None;
+    }
+    let Some(ticks_total) = (bus_hz as u128).checked_mul(interval_ms as u128) else {
+        return None;
+    };
+    let denom = 1000u128 * (divide_by as u128);
+    let count = ticks_total / denom;
+    if count == 0 || count > u32::MAX as u128 {
+        None
+    } else {
+        Some(count as u32)
+    }
+}
+
+/// Issue an AMD Indirect Branch Prediction Barrier (`IBPB`) on OS slot switch
+/// if supported by the CPU (`CPUID.80000008H:EBX[12]`), preventing cross-OS
+/// Spectre v2 branch-predictor leakage (HV-13).
+///
+/// # Safety
+/// Ring 0 only.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn issue_ibpb() {
+    let max_ext = cpuid_count(CPUID_LEAF_AMDAWARE, 0).eax;
+    if max_ext >= 0x8000_0008 {
+        let info = cpuid_count(0x8000_0008, 0);
+        if supports_ibpb(info.ebx) {
+            // SAFETY: CPUID confirmed IBPB support; ring 0 guaranteed by caller.
+            unsafe {
+                wrmsr(msr::IA32_PRED_CMD, msr::PRED_CMD_IBPB);
+            }
+        }
+    }
+}
+
 /// Full AMD-V guest entry with `VMSAVE`/`VMLOAD` isolation of `FS`, `GS`,
 /// `TR`, `LDTR`, `KERNEL_GS_BASE`, and `SYSCALL`/`SYSENTER` MSRs across
 /// `guest_vmcb_pa` and `host_vmcb_pa` while `GIF=0`.
@@ -1864,5 +2173,72 @@ mod tests {
             emulate_msr(msr::EFER, true, 0x0901, 0x1D01),
             MsrAction::UpdateEfer(0x1D01)
         );
+    }
+
+    #[test]
+    fn default_deny_msrpm_traps_host_msrs_and_allows_safe_guest_msrs() {
+        let mut msrpm = Msrpm::intercept_all();
+        assert_eq!(msrpm.is_intercepted(msr::EFER), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::FS_BASE), (true, true));
+
+        msrpm.allow_safe_guest_msrs();
+        // Safe guest MSRs pass through without VMEXIT.
+        assert_eq!(msrpm.is_intercepted(msr::FS_BASE), (false, false));
+        assert_eq!(msrpm.is_intercepted(msr::GS_BASE), (false, false));
+        assert_eq!(msrpm.is_intercepted(msr::KERNEL_GS_BASE), (false, false));
+        assert_eq!(msrpm.is_intercepted(msr::LSTAR), (false, false));
+        assert_eq!(msrpm.is_intercepted(msr::IA32_PAT), (false, false));
+        assert_eq!(msrpm.is_intercepted(msr::IA32_TSC), (false, false));
+
+        // Host-sensitive / SVM / AMD platform MSRs remain trapped (HV-09).
+        assert_eq!(msrpm.is_intercepted(msr::EFER), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::VM_CR), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::VM_HSAVE_PA), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::SYSCFG), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::HWCR), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::TOP_MEM), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::TOP_MEM2), (true, true));
+        assert_eq!(msrpm.is_intercepted(msr::IA32_APIC_BASE), (true, true));
+    }
+
+    #[test]
+    fn extended_cpu_state_alignment_and_feature_gates() {
+        let st = ExtendedCpuState::zeroed();
+        assert_eq!(st.xcr0, 1);
+        assert_eq!(st.dr, [0; 4]);
+        assert!(!st.use_xsave);
+        assert_eq!(st.xsave_area.len(), XSAVE_AREA_BYTES);
+        assert_eq!(core::mem::align_of::<ExtendedCpuState>(), 64);
+
+        assert!(!supports_xsave(1 << 26)); // XSAVE without OSXSAVE
+        assert!(!supports_xsave(1 << 27)); // OSXSAVE without XSAVE
+        assert!(supports_xsave((1 << 26) | (1 << 27)));
+        assert!(!supports_ibpb(0));
+        assert!(supports_ibpb(1 << 12));
+    }
+
+    #[test]
+    fn preemptive_intr_intercept_and_apic_timer_math() {
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.enable_preemptive_intr_intercept();
+        let misc1 = u32::from_le_bytes(
+            vmcb.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(misc1 & vmcb_ctrl::INTERCEPT_INTR, 0);
+        assert_ne!(
+            vmcb.read_u64(vmcb_ctrl::V_INTR_CTRL) & vmcb_ctrl::V_INTR_MASKING,
+            0
+        );
+
+        // 100 MHz bus, divide-by-16, 50 ms tick => 312_500 ticks.
+        assert_eq!(
+            compute_apic_timer_initial_count(100_000_000, 16, 50),
+            Some(312_500)
+        );
+        assert_eq!(compute_apic_timer_initial_count(0, 16, 50), None);
+        assert_eq!(compute_apic_timer_initial_count(100_000_000, 0, 50), None);
+        assert_eq!(compute_apic_timer_initial_count(100_000_000, 16, 0), None);
     }
 }
