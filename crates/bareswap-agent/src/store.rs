@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{OsProfile, ProfileError, parse_pcie_bdf};
-use crate::safety::DiskIsolationMode;
+use crate::safety::{DiskIsolationMode, OsFamily};
 
 /// Current profile config schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -123,6 +123,8 @@ pub enum ConfigError {
     InvalidProfile(ProfileError),
     /// A protection setting (timeout, fail limit, or mirror path) is out of bounds (APP-07/08).
     InvalidProtectionConfig,
+    /// No unused UEFI `Boot####` identifier (`0x0001..=0xFFFE`) is available (APP-10).
+    NoFreeBootId,
 }
 
 impl core::fmt::Display for ConfigError {
@@ -135,6 +137,7 @@ impl core::fmt::Display for ConfigError {
             Self::InvalidProtectionConfig => {
                 f.write_str("protection config out of bounds or unsafe mirror path")
             }
+            Self::NoFreeBootId => f.write_str("no unused UEFI Boot#### identifier available"),
         }
     }
 }
@@ -152,6 +155,7 @@ impl ProfileConfig {
                 OsProfile {
                     id: 1,
                     name: "Windows".into(),
+                    os_family: Some(OsFamily::Windows),
                     efi_path: "EFI/Microsoft/Boot/bootmgfw.efi".into(),
                     ram_quota: 16 * GIB,
                     gpu_pcie: Some("01:00.0".into()),
@@ -160,6 +164,7 @@ impl ProfileConfig {
                 OsProfile {
                     id: 2,
                     name: "Linux".into(),
+                    os_family: Some(OsFamily::Linux),
                     efi_path: "EFI/Linux/vmlinuz.efi".into(),
                     ram_quota: 16 * GIB,
                     gpu_pcie: None,
@@ -286,6 +291,7 @@ mod tests {
         OsProfile {
             id,
             name: name.into(),
+            os_family: None,
             efi_path: "EFI/Test/boot.efi".into(),
             ram_quota: 16 * 1024 * 1024 * 1024,
             gpu_pcie: gpu.map(str::to_owned),

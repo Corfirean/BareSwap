@@ -28,6 +28,11 @@ pub enum InstallStep {
         /// Target path on the EFI System Partition.
         destination: String,
     },
+    /// Initialize the anti-brick Boot Guard NVRAM counter before first boot (APP-10).
+    CreateBootGuardState {
+        /// Consecutive unconfirmed boots allowed before auto-bypass.
+        max_failures: u8,
+    },
     /// Create a new `Boot####` UEFI variable pointing to the ESP binary.
     CreateBootEntry {
         /// Allocated `Boot####` id.
@@ -37,7 +42,12 @@ pub enum InstallStep {
         /// ESP-relative path.
         efi_path: String,
     },
-    /// Prepend the new `Boot####` id to firmware `BootOrder`.
+    /// Schedule a one-shot `BootNext` trial boot before altering `BootOrder` (APP-10).
+    SetBootNext {
+        /// Allocated `Boot####` id to test on the next reboot only.
+        boot_id: u16,
+    },
+    /// Prepend the new `Boot####` id to firmware `BootOrder` after trial boot succeeds.
     PrependBootOrder {
         /// Resulting `BootOrder` list.
         new_order: Vec<u16>,
@@ -113,7 +123,8 @@ pub fn plan_install(
         ));
     }
 
-    let boot_id = find_free_boot_id(current_boot_order, existing_boot_ids).unwrap_or(0x00FF);
+    let boot_id = find_free_boot_id(current_boot_order, existing_boot_ids)
+        .ok_or(ConfigError::NoFreeBootId)?;
     let mut new_order = Vec::with_capacity(current_boot_order.len() + 1);
     new_order.push(boot_id);
     for &id in current_boot_order {
@@ -135,11 +146,15 @@ pub fn plan_install(
             source: "bareswap-uefi.efi".into(),
             destination: BARESWAP_ESP_PATH.into(),
         },
+        InstallStep::CreateBootGuardState {
+            max_failures: config.protection.boot_guard_max_failures,
+        },
         InstallStep::CreateBootEntry {
             boot_id,
             label: BARESWAP_BOOT_LABEL.into(),
             efi_path: BARESWAP_ESP_PATH.into(),
         },
+        InstallStep::SetBootNext { boot_id },
         InstallStep::PrependBootOrder { new_order },
     ];
 
@@ -151,12 +166,26 @@ pub fn plan_install(
     })
 }
 
-/// Build an [`UninstallPlan`] that cleanly reverts an installation using its
-/// saved [`BootBackup`].
+/// Build an [`UninstallPlan`] that cleanly removes only BareSwap's own
+/// `Boot####` entry from `current_boot_order` (preserving any OS boot entries
+/// added after installation, APP-10).
+///
+/// If `current_boot_order` is empty, falls back to `backup.original_boot_order`.
 #[must_use]
-pub fn plan_uninstall(backup: &BootBackup) -> UninstallPlan {
+pub fn plan_uninstall(backup: &BootBackup, current_boot_order: &[u16]) -> UninstallPlan {
+    let restore_boot_order = if current_boot_order.is_empty() {
+        backup.original_boot_order.clone()
+    } else if let Some(bs_id) = backup.created_boot_id {
+        current_boot_order
+            .iter()
+            .copied()
+            .filter(|&id| id != bs_id)
+            .collect()
+    } else {
+        current_boot_order.to_vec()
+    };
     UninstallPlan {
-        restore_boot_order: backup.original_boot_order.clone(),
+        restore_boot_order,
         delete_boot_id: backup.created_boot_id,
         remove_efi_path: BARESWAP_ESP_PATH.into(),
     }
@@ -182,11 +211,20 @@ mod tests {
         assert!(plan.warnings.is_empty());
         assert_eq!(plan.backup.created_boot_id, Some(0x0003));
         assert_eq!(plan.backup.original_boot_order, vec![0x0001, 0x0002]);
-        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps.len(), 6);
+        assert!(matches!(
+            plan.steps[2],
+            InstallStep::CreateBootGuardState { max_failures: 2 }
+        ));
+        assert!(matches!(
+            plan.steps[4],
+            InstallStep::SetBootNext { boot_id: 0x0003 }
+        ));
 
-        let uninstall = plan_uninstall(&plan.backup);
+        // Uninstall removes only BareSwap's id while keeping newly added OS entries (0x0004).
+        let uninstall = plan_uninstall(&plan.backup, &[0x0003, 0x0001, 0x0004, 0x0002]);
         assert_eq!(uninstall.delete_boot_id, Some(0x0003));
-        assert_eq!(uninstall.restore_boot_order, vec![0x0001, 0x0002]);
+        assert_eq!(uninstall.restore_boot_order, vec![0x0001, 0x0004, 0x0002]);
     }
 
     #[test]
@@ -197,5 +235,13 @@ mod tests {
         let plan = plan_install(&[0x0001], &[0x0001], &cfg, Some(true), "backup.json").unwrap();
         assert!(!plan.ready);
         assert_eq!(plan.warnings.len(), 2);
+    }
+
+    #[test]
+    fn exhausted_boot_ids_return_error_instead_of_clobbering_00ff() {
+        let cfg = ProfileConfig::default_demo();
+        let all_ids: Vec<u16> = (1u16..=0xFFFE).collect();
+        let err = plan_install(&[], &all_ids, &cfg, Some(false), "backup.json").unwrap_err();
+        assert_eq!(err, ConfigError::NoFreeBootId);
     }
 }

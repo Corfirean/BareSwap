@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::safety::OsFamily;
+
 /// One OS slot profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsProfile {
@@ -12,6 +14,12 @@ pub struct OsProfile {
     pub id: u32,
     /// Human-readable name ("Windows 11", "NixOS", ...).
     pub name: String,
+    /// Explicit OS family for fail-closed safety auditing (APP-06).
+    ///
+    /// When `None` (legacy config), the safety auditor treats the slot as
+    /// Windows unless the loader path explicitly identifies Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_family: Option<OsFamily>,
     /// Path to the `.efi` loader on the ESP, relative to the ESP root
     /// (e.g. `EFI/Microsoft/Boot/bootmgfw.efi`).
     pub efi_path: String,
@@ -179,6 +187,7 @@ mod tests {
         OsProfile {
             id,
             name: "Test OS".into(),
+            os_family: None,
             efi_path: "EFI/Test/test.efi".into(),
             ram_quota: 16 * 1024 * 1024 * 1024,
             gpu_pcie: None,

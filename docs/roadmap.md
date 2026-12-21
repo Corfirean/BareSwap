@@ -103,6 +103,21 @@ Goal: the AMD B650 target machine.
       cross-OS live read-only probes (Windows S3/Fast Startup/Hibernation/
       BitLocker, Linux `mem_sleep`/ESP RW), rotating `swap-events.jsonl`,
       real Windows/Linux pre-swap platform hooks, and 4-tab desktop UI.
+- [x] Stage 4 security & multi-core hypervisor hardening:
+      - Extended CPU state isolation (`ExtendedCpuState`: 64-byte-aligned
+        `XSAVE64`/`XRSTOR64` + `XCR0` + `DR0..=DR3` + `IBPB` on swap) and
+        default-deny `MSRPM` (`Msrpm::allow_safe_guest_msrs()`).
+      - ACPI `IVRS` parser + AMD-Vi IOMMU 256-bit `Dte` builder
+        (`bareswap-hv::iommu`) with automatic IOMMU MMIO aperture protection
+        in `ProtectedRanges`.
+      - Dedicated 4 KiB-aligned hypervisor `GDT`/`TSS64`/`IDT` builder with
+        `IST1` `#DF`/`NMI` stack isolation (`bareswap-hv::host_env`) and
+        preemptive `INTERCEPT_INTR` + `V_INTR_MASKING` / LAPIC timer math.
+      - Multi-core SMP AP guest coordinator (`bareswap-hv::smp`: `INIT`/`SIPI`
+        state machine, synchronized freeze/resume, TLB shootdown for up to
+        32 logical CPUs).
+      - Fail-closed `OsProfile::os_family` safety auditing and `BootNext`
+        trial-boot + `CreateBootGuardState` install/uninstall planning.
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

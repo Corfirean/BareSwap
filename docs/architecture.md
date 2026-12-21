@@ -73,12 +73,25 @@ machines from hardware access:
   post-`ExitBootServices` console via QEMU serial).
 - `svm`: CPUID feature decode + hypervisor discovery leaf filter
   (`0x4000_0000` `"BareSwapHV\0\0"`, `0x4000_0001` slot/SharedPage PA),
-  4 KiB `Vmcb` layout builder + `EVENTINJ`, 12 KiB `Iopm` bitmap, 8 KiB
-  `Msrpm` (`EFER.SVME` hiding + `VM_CR`/`HSAVE` protection), `FpuState`
-  (`FXSAVE64`/`FXRSTOR64`), SMP `PerCpuPages` / `detect_logical_cpus`,
-  `IoioExitInfo` decoder, `GuestRegs`, `HostState`, `enable_svm`, and
-  `vmrun_full` (`VMSAVE`/`VMLOAD` + `VMRUN`) assembly trampoline behind
-  the `amdsvm` feature (verified end-to-end in 4-CPU QEMU).
+  4 KiB `Vmcb` layout builder + `EVENTINJ` + preemptive `INTERCEPT_INTR`
+  / `V_INTR_MASKING`, 12 KiB `Iopm` bitmap, 8 KiB default-deny `Msrpm`
+  (`allow_safe_guest_msrs` + `EFER.SVME` hiding + `VM_CR`/`HSAVE`
+  protection), `ExtendedCpuState` (64B-aligned `XSAVE64`/`XRSTOR64` +
+  `XCR0` + `DR0..=DR3` + `IBPB`), SMP `PerCpuPages` /
+  `detect_logical_cpus`, `IoioExitInfo` decoder, `GuestRegs`,
+  `HostState`, `enable_svm`, and `vmrun_full` (`VMSAVE`/`VMLOAD` +
+  `VMRUN`) assembly trampoline behind the `amdsvm` feature (verified
+  end-to-end in 4-CPU QEMU).
+- `iommu`: ACPI `IVRS` parser (`IVHD` `0x10`/`0x11`/`0x40` with MMIO
+  deduplication) and 256-bit AMD-Vi Device Table Entry (`Dte`) builder
+  for 4-level NPT DMA translation and device DMA blocking; discovered
+  IOMMU MMIO apertures are automatically added to `ProtectedRanges`.
+- `host_env`: self-contained 4 KiB-aligned hypervisor host `GDT`,
+  104-byte `Tss64` (with `IST1` `#DF`/`NMI` stack isolation), and
+  256-entry `IDT` builder.
+- `smp`: pure `no_std` multi-core SMP AP guest coordinator (`INIT`/`SIPI`
+  state machine, per-CPU SVM bring-up gate, synchronized freeze/resume,
+  and NPT TLB shootdown for up to 32 logical CPUs).
 - `npt`: pure 4-level AMD NPT builder/walker over `NptPool` supporting
   4 KiB and 2 MiB huge pages, `build_guest_identity_pt_4gib` (covering
   ECAM MMIO), and software translation checking `VALID` + `USER` at

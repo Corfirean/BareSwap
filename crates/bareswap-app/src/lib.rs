@@ -189,17 +189,30 @@ fn preview_install_plan(state: tauri::State<AppState>) -> Result<InstallPlan, St
     .map_err(|e| e.to_string())
 }
 
-/// Infer OS family from a profile's name or EFI loader path.
-fn infer_os_family(name: &str, efi_path: &str) -> OsFamily {
-    let lower_name = name.to_ascii_lowercase();
+/// Resolve OS family fail-closed (APP-06): honor explicit `profile.os_family`
+/// first; when absent, classify as Linux only if the loader path explicitly
+/// identifies a Linux bootloader, otherwise default to Windows (strictest
+/// safety checks) so renaming a Windows profile can never bypass checks.
+fn resolve_os_family(explicit: Option<OsFamily>, efi_path: &str) -> OsFamily {
+    if let Some(family) = explicit {
+        return family;
+    }
     let lower_path = efi_path.to_ascii_lowercase();
-    if lower_name.contains("windows")
-        || lower_path.contains("microsoft")
-        || lower_path.contains("bootmgfw")
-    {
+    if lower_path.contains("microsoft") || lower_path.contains("bootmgfw") {
         OsFamily::Windows
-    } else {
+    } else if lower_path.contains("vmlinuz")
+        || lower_path.contains("grub")
+        || lower_path.contains("systemd-boot")
+        || lower_path.contains("/linux/")
+        || lower_path.contains("\\linux\\")
+        || lower_path.contains("ubuntu")
+        || lower_path.contains("nixos")
+        || lower_path.contains("fedora")
+        || lower_path.contains("debian")
+    {
         OsFamily::Linux
+    } else {
+        OsFamily::Windows
     }
 }
 
@@ -209,14 +222,12 @@ fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> Sa
         Ok(c) => (c, None),
         Err(e) => (ConflictReport::default(), Some(e.to_string())),
     };
-    let slot1_os = config
-        .profiles
-        .first()
-        .map_or(OsFamily::Windows, |p| infer_os_family(&p.name, &p.efi_path));
-    let slot2_os = config
-        .profiles
-        .get(1)
-        .map_or(OsFamily::Linux, |p| infer_os_family(&p.name, &p.efi_path));
+    let slot1_os = config.profiles.first().map_or(OsFamily::Windows, |p| {
+        resolve_os_family(p.os_family, &p.efi_path)
+    });
+    let slot2_os = config.profiles.get(1).map_or(OsFamily::Linux, |p| {
+        resolve_os_family(p.os_family, &p.efi_path)
+    });
     let snap = HostSafetySnapshot {
         slot1_os,
         slot2_os,
@@ -546,5 +557,24 @@ mod tests {
         assert!(json.contains("\"protocol_version\": 1"));
         assert!(json.contains("\"Windows\""));
         assert!(json.contains("\"Linux\""));
+    }
+
+    #[test]
+    fn resolve_os_family_is_fail_closed_when_explicit_missing() {
+        // Explicit os_family always wins.
+        assert_eq!(
+            resolve_os_family(Some(OsFamily::Linux), "EFI/Custom/loader.efi"),
+            OsFamily::Linux
+        );
+        // Unknown renamed profile defaults to Windows (strictest safety checks, APP-06).
+        assert_eq!(
+            resolve_os_family(None, "EFI/Custom/workstation.efi"),
+            OsFamily::Windows
+        );
+        // Explicit Linux loader path resolves to Linux.
+        assert_eq!(
+            resolve_os_family(None, "EFI/ubuntu/grubx64.efi"),
+            OsFamily::Linux
+        );
     }
 }
