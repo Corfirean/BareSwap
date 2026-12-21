@@ -236,6 +236,10 @@ pub struct EspConfigOverrides {
     pub fallback_efi_len: usize,
     /// UTF-8 bytes of `fallback_efi_path` (`0..fallback_efi_len`).
     pub fallback_efi_buf: [u8; 128],
+    /// Length of `hidden_gpu_bdf_buf` (HV-07).
+    pub hidden_gpu_bdf_len: usize,
+    /// Optional PCIe GPU BDF to hide from inactive slots (e.g. `"01:00.0"`, HV-07).
+    pub hidden_gpu_bdf_buf: [u8; 16],
 }
 
 impl EspConfigOverrides {
@@ -249,6 +253,8 @@ impl EspConfigOverrides {
             chainload_under_hv: false,
             fallback_efi_len: 0,
             fallback_efi_buf: [0; 128],
+            hidden_gpu_bdf_len: 0,
+            hidden_gpu_bdf_buf: [0; 16],
         }
     }
 
@@ -259,6 +265,15 @@ impl EspConfigOverrides {
             return None;
         }
         core::str::from_utf8(&self.fallback_efi_buf[..self.fallback_efi_len]).ok()
+    }
+
+    /// Borrow the parsed hidden PCIe GPU BDF string, if present and non-empty (HV-07).
+    #[must_use]
+    pub fn hidden_gpu_bdf(&self) -> Option<&str> {
+        if self.hidden_gpu_bdf_len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.hidden_gpu_bdf_buf[..self.hidden_gpu_bdf_len]).ok()
     }
 }
 
@@ -338,6 +353,17 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
     let mut fallback_efi_buf = [0u8; 128];
     let fallback_efi_len = find_json_value(json, "\"efi_path\"")
         .map_or(0, |v| parse_json_string_into(v, &mut fallback_efi_buf));
+    let mut hidden_gpu_bdf_buf = [0u8; 16];
+    let hidden_gpu_bdf_len = find_json_value(json, "\"gpu_pcie\"").map_or(0, |v| {
+        let mut tmp = [0u8; 128];
+        let n = parse_json_string_into(v, &mut tmp);
+        if n > 0 && n <= hidden_gpu_bdf_buf.len() {
+            hidden_gpu_bdf_buf[..n].copy_from_slice(&tmp[..n]);
+            n
+        } else {
+            0
+        }
+    });
     EspConfigOverrides {
         watchdog_timeout_secs,
         boot_guard_max_failures,
@@ -345,6 +371,8 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
         chainload_under_hv,
         fallback_efi_len,
         fallback_efi_buf,
+        hidden_gpu_bdf_len,
+        hidden_gpu_bdf_buf,
     }
 }
 
@@ -425,6 +453,15 @@ mod tests {
         st.confirm_healthy_boot();
         assert_eq!(st.fail_count, 0);
         assert_eq!(st.flags, 0);
+
+        // NEW-03: 10 consecutive boot -> confirm cycles must never trigger bypass.
+        for _ in 0..10 {
+            assert_eq!(evaluate_boot(&mut st, false), BootDecision::LaunchHv);
+            assert_eq!(st.fail_count, 1);
+            st.confirm_healthy_boot();
+            assert_eq!(st.fail_count, 0);
+            assert_eq!(st.flags & boot_guard_flags::BYPASS_LOCKED, 0);
+        }
     }
 
     #[test]

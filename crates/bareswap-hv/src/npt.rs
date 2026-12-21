@@ -182,7 +182,7 @@ pub enum MapError {
 /// that MUST NEVER be mapped into any guest NPT (HV-02).
 #[derive(Debug, Clone, Copy)]
 pub struct ProtectedRanges {
-    ranges: [(u64, u64); 16],
+    ranges: [(u64, u64); 32],
     len: usize,
 }
 
@@ -197,12 +197,13 @@ impl ProtectedRanges {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ranges: [(0, 0); 16],
+            ranges: [(0, 0); 32],
             len: 0,
         }
     }
 
     /// Record a protected physical range `[base, base + size)`.
+    #[must_use]
     pub fn add(&mut self, base: u64, size: u64) -> bool {
         if size == 0 || self.len >= self.ranges.len() {
             return false;
@@ -620,5 +621,43 @@ mod tests {
         assert_eq!(tables[1].entries[3], 0x0400_5000 | 0x3);
         // 0xE000_0000 = 3 GiB + 512 MiB => PD index 256 inside gib=3 (tables[5]).
         assert_eq!(tables[5].entries[256], 0xE000_0000 | 0x83);
+    }
+
+    #[test]
+    fn low_1mib_shadow_has_zero_physical_aliasing_with_slot_ram() {
+        // NEW-01: verify that private low-1 MiB shadow backed by [slot_base + 1MiB, +2MiB)
+        // never aliases with any E820 RAM address when [slot_base + 1MiB, +2MiB) is unmapped.
+        let mut frames = vec![PageTable::zeroed(); 32];
+        let mut pool = NptPool::new(&mut frames, BASE_PA);
+        let root = create_root(&mut pool).unwrap();
+
+        let slot_base = 0x1000_0000u64;
+        let slot_size = 0x0400_0000u64; // 64 MiB
+        let low_hpa = slot_base + 0x10_0000;
+
+        for pg in 0..256u64 {
+            let gpa = pg * PAGE_SIZE;
+            map_page_4k(&mut pool, root, gpa, low_hpa + gpa, GUEST_RAM_FLAGS).unwrap();
+        }
+        map_identity_range(&mut pool, root, slot_base, 0x10_0000, GUEST_RAM_FLAGS).unwrap();
+        map_identity_range(
+            &mut pool,
+            root,
+            slot_base + 0x20_0000,
+            slot_size - 0x20_0000,
+            GUEST_RAM_FLAGS,
+        )
+        .unwrap();
+
+        // Low GPA 0x8000 maps to low_hpa + 0x8000.
+        assert_eq!(translate(&pool, root, 0x8000), Some(low_hpa + 0x8000));
+        // Identity GPA slot_base + 0x108000 MUST be unmapped (no double-mapping).
+        assert_eq!(translate(&pool, root, low_hpa + 0x8000), None);
+        // Low slot metadata [slot_base, +1 MiB) and kernel RAM [slot_base + 2 MiB, ..) map 1:1.
+        assert_eq!(translate(&pool, root, slot_base), Some(slot_base));
+        assert_eq!(
+            translate(&pool, root, slot_base + 0x20_0000),
+            Some(slot_base + 0x20_0000)
+        );
     }
 }

@@ -646,6 +646,12 @@ impl Vmcb {
         self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::EFER) as usize)
     }
 
+    /// Read guest `CR0`.
+    #[must_use]
+    pub fn cr0(&self) -> u64 {
+        self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::CR0) as usize)
+    }
+
     /// Write guest `EFER`.
     pub fn set_efer(&mut self, efer: u64) {
         self.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::EFER) as usize, efer);
@@ -886,11 +892,10 @@ impl Msrpm {
     /// Configure a default-deny MSRPM that allows only safe architectural
     /// per-thread/syscall MSRs directly while keeping host-sensitive MSRs
     /// (`EFER`, `VM_CR`, `VM_HSAVE_PA`, `SYSCFG`, `HWCR`, `TOP_MEM`, `TOP_MEM2`,
-    /// `IA32_APIC_BASE`, etc.) trapped (HV-09).
+    /// `IA32_APIC_BASE`, `IA32_TSC` writes, etc.) trapped (HV-09).
     pub fn allow_safe_guest_msrs(&mut self) {
         self.fill_intercept_all();
-        const SAFE_MSRS: &[u32] = &[
-            msr::IA32_TSC,
+        const SAFE_RW_MSRS: &[u32] = &[
             msr::IA32_SYSENTER_CS,
             msr::IA32_SYSENTER_ESP,
             msr::IA32_SYSENTER_EIP,
@@ -904,9 +909,12 @@ impl Msrpm {
             msr::KERNEL_GS_BASE,
             msr::TSC_AUX,
         ];
-        for &id in SAFE_MSRS {
+        for &id in SAFE_RW_MSRS {
             self.set_intercept(id, false, false);
         }
+        // HV-09: allow fast guest RDMSR(IA32_TSC) but trap WRMSR so a guest
+        // cannot clobber the host CPU's Time Stamp Counter.
+        self.set_intercept(msr::IA32_TSC, false, true);
     }
 
     /// Map an MSR address to `(byte_offset, bit_shift)` inside `bytes`.
@@ -964,23 +972,36 @@ pub enum MsrAction {
 /// NXE=11, SVME=12, LMSLE=13, FFXSR=14, TCE=15). Writing any bit outside this
 /// mask raises `#GP(0)` (HV-10).
 const EFER_VALID_MASK: u64 = 0x0000_0000_0000_FD01;
+/// `EFER.LME` (bit 8): cannot be toggled while `CR0.PG == 1` (HV-10).
+const EFER_LME: u64 = 1 << 8;
 /// Read-only `EFER.LMA` (bit 10); guest writes to LMA are ignored.
 const EFER_LMA: u64 = 1 << 10;
+/// `CR0.PG` (bit 31): paging enabled.
+const CR0_PG: u64 = 1 << 31;
 
-/// Virtualize `EFER`, `VM_CR`, and `VM_HSAVE_PA` so guests never observe
-/// `EFER.SVME = 1`, cannot clear `SVME`, cannot clobber the host HSAVE page,
-/// and cannot write reserved `EFER` bits (HV-10).
+/// Virtualize `EFER`, `VM_CR`, `VM_HSAVE_PA`, and trapped guest MSRs under
+/// default-deny `MSRPM` (HV-09, HV-10).
+///
+/// - Rejects reserved `EFER` bits and toggling `EFER.LME` while `CR0.PG == 1`.
+/// - Emulates safe architectural read-only MSRs (`IA32_APIC_BASE`, `MTRR_CAP`,
+///   `MTRR_DEF_TYPE`, `IA32_MISC_ENABLE`, `IA32_TSC` write ignore) so Linux/Windows
+///   boot cleanly under default-deny `MSRPM`.
+/// - Returns `MsrAction::InjectGp` for all other trapped MSRs (default-deny).
 #[must_use]
-pub const fn emulate_msr(
+pub const fn emulate_msr_with_cr0(
     msr_id: u32,
     is_write: bool,
     write_val: u64,
     guest_efer: u64,
+    guest_cr0: u64,
 ) -> MsrAction {
     match (msr_id, is_write) {
         (msr::EFER, false) => MsrAction::ReturnValue(guest_efer & !msr::EFER_SVME),
         (msr::EFER, true) => {
             if write_val & !EFER_VALID_MASK != 0 {
+                MsrAction::InjectGp
+            } else if (guest_cr0 & CR0_PG) != 0 && ((write_val ^ guest_efer) & EFER_LME) != 0 {
+                // HV-10: changing EFER.LME while CR0.PG=1 is architecturally #GP(0).
                 MsrAction::InjectGp
             } else {
                 let sanitized = (write_val & !EFER_LMA) | (guest_efer & EFER_LMA) | msr::EFER_SVME;
@@ -990,8 +1011,31 @@ pub const fn emulate_msr(
         (msr::VM_CR, false) => MsrAction::ReturnValue(msr::VM_CR_SVMDIS),
         (msr::VM_HSAVE_PA, false) => MsrAction::ReturnValue(0),
         (msr::VM_CR | msr::VM_HSAVE_PA, true) => MsrAction::IgnoreWrite,
-        _ => MsrAction::Passthrough,
+        // HV-09: ignore guest writes to IA32_TSC (protects host TSC).
+        (msr::IA32_TSC, true) => MsrAction::IgnoreWrite,
+        // Safe virtualized architectural MSRs needed during OS boot under default-deny MSRPM:
+        (msr::IA32_APIC_BASE, false) => MsrAction::ReturnValue(0xFEE0_0900),
+        (msr::IA32_APIC_BASE, true) => MsrAction::IgnoreWrite,
+        // IA32_MTRRCAP (0xFE), IA32_MISC_ENABLE (0x1A0), MTRR_DEF_TYPE (0x2FF)
+        (0x00FE | 0x01A0 | 0x02FF, false) => MsrAction::ReturnValue(0),
+        (0x01A0 | 0x02FF, true) => MsrAction::IgnoreWrite,
+        // MTRR fixed/variable ranges (0x200..=0x26F)
+        (0x0200..=0x026F, false) => MsrAction::ReturnValue(0),
+        (0x0200..=0x026F, true) => MsrAction::IgnoreWrite,
+        // Default-deny (HV-09): all other trapped MSRs inject #GP(0).
+        _ => MsrAction::InjectGp,
     }
+}
+
+/// Convenience wrapper for [`emulate_msr_with_cr0`] when `CR0` is not supplied.
+#[must_use]
+pub const fn emulate_msr(
+    msr_id: u32,
+    is_write: bool,
+    write_val: u64,
+    guest_efer: u64,
+) -> MsrAction {
+    emulate_msr_with_cr0(msr_id, is_write, write_val, guest_efer, 0)
 }
 
 /// Guest general-purpose registers saved/restored around `vmrun` by
@@ -1723,6 +1767,31 @@ pub const fn supports_ibpb(cpuid_80000008_ebx: u32) -> bool {
     (cpuid_80000008_ebx & (1 << 12)) != 0
 }
 
+/// Enable `CR4.OSXSAVE` (bit 18) on the host CPU if `CPUID.01H:ECX[26]` (`XSAVE`)
+/// is supported and `CPUID.0DH:00H:EBX` fits within [`XSAVE_AREA_BYTES`] (HV-13).
+///
+/// Returns `true` if `XSAVE64`/`XRSTOR64` is active and safe to use.
+///
+/// # Safety
+/// Ring 0 only.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn enable_host_osxsave() -> bool {
+    const XSAVE_BIT: u32 = 1 << 26;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    if (cpuid_count(1, 0).ecx & XSAVE_BIT) == 0 {
+        return false;
+    }
+    // SAFETY: ring 0 guaranteed by caller; CPUID confirmed XSAVE support.
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags));
+        cr4 |= CR4_OSXSAVE;
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    }
+    let xsave_size = cpuid_count(0x0D, 0).ebx as usize;
+    xsave_size > 0 && xsave_size <= XSAVE_AREA_BYTES
+}
+
 /// Save extended CPU state (`XSAVE64` or `FXSAVE64`, `XCR0`, and `DR0..=DR3`)
 /// into `state` (HV-13).
 ///
@@ -1731,7 +1800,12 @@ pub const fn supports_ibpb(cpuid_80000008_ebx: u32) -> bool {
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 pub unsafe fn save_extended_state(state: &mut ExtendedCpuState) {
     let cpuid1 = cpuid_count(1, 0);
-    let has_xsave = supports_xsave(cpuid1.ecx);
+    let xsave_size = if supports_xsave(cpuid1.ecx) {
+        cpuid_count(0x0D, 0).ebx as usize
+    } else {
+        0
+    };
+    let has_xsave = xsave_size > 0 && xsave_size <= XSAVE_AREA_BYTES;
     state.use_xsave = has_xsave;
 
     // SAFETY: caller guarantees ring 0 and SSE/XSAVE enabled in CR4.
@@ -1842,6 +1916,31 @@ pub const fn compute_apic_timer_initial_count(
         None
     } else {
         Some(count as u32)
+    }
+}
+
+/// Trigger a full platform cold reset via ICH9/AMD FCH reset control port
+/// `0x0CF9` (HV-12: fail-safe recovery instead of infinite `HLT` on fatal
+/// guest `SHUTDOWN`/`INVALID` exits).
+///
+/// # Safety
+/// Ring 0 only. Never returns.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn platform_reset_cf9() -> ! {
+    // SAFETY: ring 0 guaranteed by caller; port 0xCF9 is standard PCI reset control.
+    unsafe {
+        core::arch::asm!(
+            "mov dx, 0x0CF9",
+            "mov al, 0x02",
+            "out dx, al",
+            "mov al, 0x06",
+            "out dx, al",
+            options(nostack, nomem, preserves_flags),
+        );
+    }
+    loop {
+        // SAFETY: fallback halt if reset takes a few cycles.
+        unsafe { hlt() };
     }
 }
 
@@ -2188,7 +2287,8 @@ mod tests {
         assert_eq!(msrpm.is_intercepted(msr::KERNEL_GS_BASE), (false, false));
         assert_eq!(msrpm.is_intercepted(msr::LSTAR), (false, false));
         assert_eq!(msrpm.is_intercepted(msr::IA32_PAT), (false, false));
-        assert_eq!(msrpm.is_intercepted(msr::IA32_TSC), (false, false));
+        // HV-09: IA32_TSC reads pass through, writes are trapped.
+        assert_eq!(msrpm.is_intercepted(msr::IA32_TSC), (false, true));
 
         // Host-sensitive / SVM / AMD platform MSRs remain trapped (HV-09).
         assert_eq!(msrpm.is_intercepted(msr::EFER), (true, true));
@@ -2199,6 +2299,17 @@ mod tests {
         assert_eq!(msrpm.is_intercepted(msr::TOP_MEM), (true, true));
         assert_eq!(msrpm.is_intercepted(msr::TOP_MEM2), (true, true));
         assert_eq!(msrpm.is_intercepted(msr::IA32_APIC_BASE), (true, true));
+
+        // HV-10: toggling EFER.LME while CR0.PG=1 must inject #GP(0).
+        assert_eq!(
+            emulate_msr_with_cr0(msr::EFER, true, 0x0801, 0x1D01, 1 << 31),
+            MsrAction::InjectGp
+        );
+        // HV-09: unknown trapped MSRs default-deny with #GP(0).
+        assert_eq!(
+            emulate_msr_with_cr0(msr::SYSCFG, false, 0, 0x1D01, 0),
+            MsrAction::InjectGp
+        );
     }
 
     #[test]
