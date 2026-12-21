@@ -19,6 +19,7 @@
 //!   §2.2.2 (Device Table Entry Format) and §5.2 (IVRS Table).
 
 use crate::acpi::verify_checksum;
+use crate::npt::{LARGE_PAGE_SIZE, MapError, NptPool, NptRoot, PAGE_SIZE};
 
 /// Maximum number of distinct AMD-Vi IOMMU units tracked from ACPI `IVRS`.
 pub const MAX_IOMMU_UNITS: usize = 8;
@@ -262,6 +263,174 @@ impl Dte {
     }
 }
 
+/// AMD-Vi I/O Page Table Entry (`IO_PTE`) bit definitions (AMD IOMMU Spec §2.2.3, NEW-07).
+///
+/// Unlike x86 NPT entries, AMD-Vi I/O page tables require `Next Level` in bits
+/// `11:9` (`3` in PML4E, `2` in PDPTE, `1` in PDE -> PT, `0` for leaf page)
+/// plus `IR` (bit 61) and `IW` (bit 62) on every directory and leaf entry.
+pub mod io_pte {
+    /// Bit 0: Present (`PR`).
+    pub const PRESENT: u64 = 1 << 0;
+    /// Shift for the 3-bit `Next Level` field (bits `11:9`).
+    pub const NEXT_LEVEL_SHIFT: u32 = 9;
+    /// Mask for the 3-bit `Next Level` field.
+    pub const NEXT_LEVEL_MASK: u64 = 0x7 << 9;
+    /// Physical address mask (bits `51:12`).
+    pub const PA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    /// Bit 61: I/O Read Permission (`IR`).
+    pub const IO_READ: u64 = 1 << 61;
+    /// Bit 62: I/O Write Permission (`IW`).
+    pub const IO_WRITE: u64 = 1 << 62;
+    /// Common flags for readable/writable AMD-Vi entries (`PR | IR | IW`).
+    pub const RW_FLAGS: u64 = PRESENT | IO_READ | IO_WRITE;
+}
+
+/// AMD-Vi IOMMU MMIO register offsets (AMD IOMMU Spec §3.3).
+pub mod iommu_mmio {
+    /// Device Table Base Address Register (`u64`).
+    pub const DEVTAB_BASE: usize = 0x0000;
+    /// Command Buffer Base Address Register (`u64`).
+    pub const CMDBUF_BASE: usize = 0x0008;
+    /// Event Log Base Address Register (`u64`).
+    pub const EVTBUF_BASE: usize = 0x0010;
+    /// IOMMU Control Register (`u64`).
+    pub const CONTROL: usize = 0x0018;
+    /// `CONTROL` bit 0: `IommuEn`.
+    pub const CTRL_IOMMU_EN: u64 = 1 << 0;
+    /// `CONTROL` bit 2: `EvtLogEn`.
+    pub const CTRL_EVT_LOG_EN: u64 = 1 << 2;
+    /// `CONTROL` bit 12: `CmdBufEn`.
+    pub const CTRL_CMD_BUF_EN: u64 = 1 << 12;
+}
+
+/// Encode the AMD-Vi `DEVTAB_BASE` MMIO register value for a 4 KiB-aligned
+/// Device Table at `phys_pa` spanning `size_4k_pages` (`1..=512`, representing
+/// `4 KiB..=2 MiB`).
+#[must_use]
+pub const fn encode_devtab_base(phys_pa: u64, size_4k_pages: u16) -> Option<u64> {
+    if phys_pa == 0
+        || (phys_pa & 0xFFF) != 0
+        || (phys_pa & !io_pte::PA_MASK) != 0
+        || size_4k_pages == 0
+        || size_4k_pages > 512
+    {
+        return None;
+    }
+    Some((phys_pa & io_pte::PA_MASK) | ((size_4k_pages - 1) as u64 & 0x1FF))
+}
+
+#[inline]
+const fn io_indices(addr: u64) -> (usize, usize, usize, usize) {
+    let i4 = ((addr >> 39) & 0x1FF) as usize;
+    let i3 = ((addr >> 30) & 0x1FF) as usize;
+    let i2 = ((addr >> 21) & 0x1FF) as usize;
+    let i1 = ((addr >> 12) & 0x1FF) as usize;
+    (i4, i3, i2, i1)
+}
+
+fn ensure_io_child(
+    pool: &mut NptPool<'_>,
+    parent_pa: u64,
+    idx: usize,
+    next_level: u64,
+) -> Result<u64, MapError> {
+    let entry = pool
+        .table(parent_pa)
+        .ok_or(MapError::InvalidTableAddress)?
+        .entries[idx];
+    if entry & io_pte::PRESENT != 0 {
+        let existing_nl = (entry & io_pte::NEXT_LEVEL_MASK) >> io_pte::NEXT_LEVEL_SHIFT;
+        if existing_nl == 0 {
+            return Err(MapError::LargePageConflict);
+        }
+        return Ok(entry & io_pte::PA_MASK);
+    }
+    let child_pa = pool.alloc_zeroed()?;
+    let new_entry =
+        (child_pa & io_pte::PA_MASK) | (next_level << io_pte::NEXT_LEVEL_SHIFT) | io_pte::RW_FLAGS;
+    pool.table_mut(parent_pa)
+        .ok_or(MapError::InvalidTableAddress)?
+        .entries[idx] = new_entry;
+    Ok(child_pa)
+}
+
+/// Build a dedicated 4-level AMD-Vi I/O Page Table identity-mapping
+/// `[slot_base, slot_base + slot_size)` with proper `Next Level` (`3 -> 2 -> 1 -> 0`),
+/// `IR`, and `IW` bits on every level (HV-05 / NEW-07).
+///
+/// The returned [`NptRoot`] can be passed directly into [`Dte::for_slot_npt`].
+pub fn build_iommu_io_pt(
+    pool: &mut NptPool<'_>,
+    slot_base: u64,
+    slot_size: u64,
+) -> Result<NptRoot, MapError> {
+    if !slot_base.is_multiple_of(PAGE_SIZE) || !slot_size.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::UnalignedAddress);
+    }
+    let root = NptRoot::new(pool.alloc_zeroed()?);
+    let end = slot_base.saturating_add(slot_size);
+    let mut cur = slot_base;
+    while cur < end {
+        let remaining = end - cur;
+        let (i4, i3, i2, i1) = io_indices(cur);
+        let pdpt = ensure_io_child(pool, root.phys, i4, 3)?;
+        let pd = ensure_io_child(pool, pdpt, i3, 2)?;
+        if cur.is_multiple_of(LARGE_PAGE_SIZE) && remaining >= LARGE_PAGE_SIZE {
+            // 2 MiB leaf PDE: Next Level = 0, PR | IR | IW.
+            pool.table_mut(pd)
+                .ok_or(MapError::InvalidTableAddress)?
+                .entries[i2] = (cur & io_pte::PA_MASK) | io_pte::RW_FLAGS;
+            cur += LARGE_PAGE_SIZE;
+        } else {
+            let pt = ensure_io_child(pool, pd, i2, 1)?;
+            // 4 KiB leaf PTE: Next Level = 0, PR | IR | IW.
+            pool.table_mut(pt)
+                .ok_or(MapError::InvalidTableAddress)?
+                .entries[i1] = (cur & io_pte::PA_MASK) | io_pte::RW_FLAGS;
+            cur += PAGE_SIZE;
+        }
+    }
+    Ok(root)
+}
+
+/// Software walker for an AMD-Vi 4-level I/O Page Table (verifies `PR`, `IR`,
+/// `IW`, and `Next Level` at every level, NEW-07).
+#[must_use]
+pub fn translate_iommu_io_pt(pool: &NptPool<'_>, root: NptRoot, iova: u64) -> Option<u64> {
+    let (i4, i3, i2, i1) = io_indices(iova);
+    let pml4e = pool.table(root.phys)?.entries[i4];
+    if (pml4e & io_pte::RW_FLAGS) != io_pte::RW_FLAGS
+        || ((pml4e & io_pte::NEXT_LEVEL_MASK) >> io_pte::NEXT_LEVEL_SHIFT) != 3
+    {
+        return None;
+    }
+    let pdpte = pool.table(pml4e & io_pte::PA_MASK)?.entries[i3];
+    if (pdpte & io_pte::RW_FLAGS) != io_pte::RW_FLAGS
+        || ((pdpte & io_pte::NEXT_LEVEL_MASK) >> io_pte::NEXT_LEVEL_SHIFT) != 2
+    {
+        return None;
+    }
+    let pde = pool.table(pdpte & io_pte::PA_MASK)?.entries[i2];
+    if (pde & io_pte::RW_FLAGS) != io_pte::RW_FLAGS {
+        return None;
+    }
+    let pde_nl = (pde & io_pte::NEXT_LEVEL_MASK) >> io_pte::NEXT_LEVEL_SHIFT;
+    if pde_nl == 0 {
+        let base = pde & !(LARGE_PAGE_SIZE - 1) & io_pte::PA_MASK;
+        return Some(base | (iova & (LARGE_PAGE_SIZE - 1)));
+    }
+    if pde_nl != 1 {
+        return None;
+    }
+    let pte = pool.table(pde & io_pte::PA_MASK)?.entries[i1];
+    if (pte & io_pte::RW_FLAGS) != io_pte::RW_FLAGS
+        || ((pte & io_pte::NEXT_LEVEL_MASK) >> io_pte::NEXT_LEVEL_SHIFT) != 0
+    {
+        return None;
+    }
+    Some((pte & io_pte::PA_MASK) | (iova & (PAGE_SIZE - 1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +518,43 @@ mod tests {
         assert_eq!(blocked.domain_id(), 3);
         assert_ne!(blocked.0[0] & dte_bits::VALID, 0);
         assert_ne!(blocked.0[0] & dte_bits::TRANSLATION_VALID, 0);
+    }
+
+    #[test]
+    fn builds_and_walks_4level_amd_vi_io_page_table_with_next_level_ir_iw() {
+        use crate::npt::PageTable;
+        let mut frames = vec![PageTable::zeroed(); 16];
+        let mut pool = NptPool::new(&mut frames, 0x2000_0000);
+
+        let slot_base = 0x1000_0000u64;
+        let slot_size = 0x0040_1000u64; // 4 MiB + 4 KiB (tests both 2 MiB and 4 KiB leaves)
+        let root = build_iommu_io_pt(&mut pool, slot_base, slot_size).unwrap();
+
+        // Inside slot translates 1:1 with Next Level + IR + IW validated at every level.
+        assert_eq!(
+            translate_iommu_io_pt(&pool, root, slot_base),
+            Some(slot_base)
+        );
+        assert_eq!(
+            translate_iommu_io_pt(&pool, root, slot_base + 0x20_1234),
+            Some(slot_base + 0x20_1234)
+        );
+        assert_eq!(
+            translate_iommu_io_pt(&pool, root, slot_base + 0x40_0ABC),
+            Some(slot_base + 0x40_0ABC)
+        );
+        // Outside slot is blocked from DMA.
+        assert_eq!(translate_iommu_io_pt(&pool, root, slot_base - 1), None);
+        assert_eq!(
+            translate_iommu_io_pt(&pool, root, slot_base + slot_size),
+            None
+        );
+
+        // Bind root to DTE and encode DEVTAB_BASE register.
+        let dte = Dte::for_slot_npt(root.phys, 1).unwrap();
+        assert!(dte.allows_dma());
+        assert_eq!(dte.root_ptr(), root.phys);
+        assert_eq!(encode_devtab_base(0x3000_0000, 16), Some(0x3000_000F));
+        assert_eq!(encode_devtab_base(0x3000_0000, 0), None);
     }
 }

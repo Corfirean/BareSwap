@@ -233,7 +233,11 @@ impl HostDescriptorTables {
         }
     }
 
-    /// Load this `GDT`, `TSS`, and `IDT` onto the current CPU (`LGDT`, `LTR`, `LIDT`).
+    /// Load this `GDT`, reload `CS`/`DS`/`ES`/`FS`/`GS`/`SS` to [`HOST_CS`]/[`HOST_DS`],
+    /// load `TR` ([`HOST_TSS_SEL`]), and load `IDT` onto the current CPU (HV-01).
+    ///
+    /// Reloading `CS` and data selectors is mandatory so the CPU never retains
+    /// firmware selectors that could exceed the new 5-entry GDT limit.
     ///
     /// # Safety
     /// Ring 0, `IF = 0`, `self` must remain pinned at its current address for
@@ -247,15 +251,59 @@ impl HostDescriptorTables {
         unsafe {
             core::arch::asm!(
                 "lgdt [{gdtr}]",
-                "lidt [{idtr}]",
+                "push {cs}",
+                "lea rax, [rip + 2f]",
+                "push rax",
+                "retfq",
+                "2:",
+                "mov ds, {ds:x}",
+                "mov es, {ds:x}",
+                "mov fs, {ds:x}",
+                "mov gs, {ds:x}",
+                "mov ss, {ds:x}",
                 "ltr {tss:x}",
+                "lidt [{idtr}]",
                 gdtr = in(reg) &gdtr,
                 idtr = in(reg) &idtr,
+                cs = const HOST_CS as u64,
+                ds = in(reg) HOST_DS,
                 tss = in(reg) HOST_TSS_SEL,
-                options(nostack, preserves_flags),
+                out("rax") _,
+                options(preserves_flags),
             );
         }
     }
+}
+
+// Fail-safe host exception handler for hypervisor `IDT` (HV-01).
+//
+// If an unexpected hardware exception occurs in host mode, triggers a clean
+// platform reset via port `0xCF9` instead of triple-faulting on firmware IDT.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global bareswap_host_default_isr",
+    "bareswap_host_default_isr:",
+    "cli",
+    "mov dx, 0x0CF9",
+    "mov al, 0x02",
+    "out dx, al",
+    "mov al, 0x06",
+    "out dx, al",
+    "2:",
+    "hlt",
+    "jmp 2b",
+);
+
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn bareswap_host_default_isr();
+}
+
+/// Address of the built-in fail-safe hypervisor host exception handler.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+#[must_use]
+pub fn host_default_isr_addr() -> u64 {
+    bareswap_host_default_isr as *const () as usize as u64
 }
 
 impl Default for HostDescriptorTables {

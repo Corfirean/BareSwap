@@ -30,6 +30,7 @@ use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::console::text::{Key, ScanCode};
+use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{Directory, File as _, FileAttribute, FileMode, FileSystemInfo};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::proto::pi::mp::MpServices;
@@ -42,7 +43,8 @@ use bareswap_hv::acpi::{
 };
 use bareswap_hv::bluepill::{self, BLUEPILL_STOP_MAGIC, BluepillContext};
 use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_regions};
-use bareswap_hv::iommu::{self, IOMMU_MMIO_WINDOW_BYTES, IvrsInfo};
+use bareswap_hv::host_env::{self, HostDescriptorTables};
+use bareswap_hv::iommu::{self, Dte, IOMMU_MMIO_WINDOW_BYTES, IvrsInfo};
 use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
@@ -55,6 +57,7 @@ use bareswap_hv::protocol::abi::{HYPERCALL_HEARTBEAT, HvRequest, HvResponse};
 use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
 use bareswap_hv::protocol::status::HvStatus;
 use bareswap_hv::slot::{QuotaRequest, SlotExtent, allocate_slots};
+use bareswap_hv::smp::SmpCoordinator;
 use bareswap_hv::svm::{
     self, ExtendedCpuState, GuestRegs, HV_VENDOR_EBX, IoioExitInfo, Iopm, MAX_SMP_CPUS, MsrAction,
     Msrpm, PAGES_PER_CPU, PerCpuPages, QEMU_Q35_PM1A_CNT_PORT, QEMU_S3_SLP_TYP, SLOT1_MAILBOX_CODE,
@@ -172,6 +175,13 @@ struct BackingPages {
     hv_stack_top_pa: u64,
     hv_stack_base_pa: u64,
     hv_stack_bytes: u64,
+    host_tables_pa: u64,
+    host_tables_bytes: u64,
+    ist1_stack_top_pa: u64,
+    hv_image_base_pa: u64,
+    hv_image_bytes: u64,
+    smp_cpus: usize,
+    smp_aps_ready: usize,
     watchdog_timeout_ms: u64,
     hidden_gpu_bdf_len: usize,
     hidden_gpu_bdf_buf: [u8; 16],
@@ -447,8 +457,19 @@ fn main() -> Status {
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices using
     // RESERVED_MEMORY_TYPE so real guest OSes never reclaim HV RAM (HV-01).
     const HV_STACK_PAGES: usize = 16; // 64 KiB dedicated hypervisor host stack
+    // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack (HV-01).
+    let host_tables_pages =
+        core::mem::size_of::<HostDescriptorTables>().div_ceil(PAGE_SIZE as usize);
+    let host_env_total_pages = host_tables_pages + 1;
     let svm_pages_total = smp_cpus * PAGES_PER_CPU;
-    let (Ok(per_cpu_ptr), Ok(iopm_ptr), Ok(msrpm_ptr), Ok(npt_ptr), Ok(hv_stack_ptr)) = (
+    let (
+        Ok(per_cpu_ptr),
+        Ok(iopm_ptr),
+        Ok(msrpm_ptr),
+        Ok(npt_ptr),
+        Ok(hv_stack_ptr),
+        Ok(host_env_ptr),
+    ) = (
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
             MemoryType::RESERVED,
@@ -458,10 +479,25 @@ fn main() -> Status {
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, 2),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, NPT_POOL_PAGES),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, HV_STACK_PAGES),
-    ) else {
-        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack backing pages");
+        uefi::boot::allocate_pages(
+            AllocateType::AnyPages,
+            MemoryType::RESERVED,
+            host_env_total_pages,
+        ),
+    )
+    else {
+        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack/GDT-IDT backing pages");
         return Status::OUT_OF_RESOURCES;
     };
+
+    // Capture our own UEFI image base/size so HV code/statics are protected in NPT (HV-01/HV-02).
+    let (hv_image_base_pa, hv_image_bytes) =
+        uefi::boot::open_protocol_exclusive::<LoadedImage>(uefi::boot::image_handle())
+            .map(|img| {
+                let (ptr, size) = img.info();
+                (ptr as u64, size.next_multiple_of(PAGE_SIZE))
+            })
+            .unwrap_or((0, 0));
 
     // SAFETY: each pointer owns its freshly allocated contiguous 4 KiB pages.
     unsafe {
@@ -473,6 +509,11 @@ fn main() -> Status {
         core::ptr::write_bytes(iopm_ptr.as_ptr(), 0, 3 * PAGE_SIZE as usize);
         core::ptr::write_bytes(msrpm_ptr.as_ptr(), 0, 2 * PAGE_SIZE as usize);
         core::ptr::write_bytes(npt_ptr.as_ptr(), 0, NPT_POOL_PAGES * PAGE_SIZE as usize);
+        core::ptr::write_bytes(
+            host_env_ptr.as_ptr(),
+            0,
+            host_env_total_pages * PAGE_SIZE as usize,
+        );
     }
 
     let mut per_cpu = [PerCpuPages::default(); MAX_SMP_CPUS];
@@ -515,6 +556,13 @@ fn main() -> Status {
         hv_stack_top_pa: hv_stack_ptr.as_ptr() as u64 + (HV_STACK_PAGES as u64 * PAGE_SIZE),
         hv_stack_base_pa: hv_stack_ptr.as_ptr() as u64,
         hv_stack_bytes: (HV_STACK_PAGES as u64) * PAGE_SIZE,
+        host_tables_pa: host_env_ptr.as_ptr() as u64,
+        host_tables_bytes: (host_env_total_pages as u64) * PAGE_SIZE,
+        ist1_stack_top_pa: host_env_ptr.as_ptr() as u64 + (host_env_total_pages as u64) * PAGE_SIZE,
+        hv_image_base_pa,
+        hv_image_bytes,
+        smp_cpus,
+        smp_aps_ready: aps_enabled,
         watchdog_timeout_ms: u64::from(esp_cfg.watchdog_timeout_secs.unwrap_or(15).clamp(5, 60))
             * 1000,
         hidden_gpu_bdf_len: esp_cfg.hidden_gpu_bdf_len,
@@ -672,6 +720,22 @@ fn sample_clock(
 fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: &BackingPages) {
     let _ = writeln!(uart, "[HV] post-ExitBootServices active on COM1");
     draw_status_bar(pages.gop_fb, 0x003B_82F6, 1); // Blue: post-ExitBootServices
+
+    // HV-01: switch onto dedicated RESERVED host GDT/TSS64/IDT with IST1 fault isolation.
+    // SAFETY: `host_tables_pa` owns pinned RESERVED memory; ring 0, IF=0.
+    unsafe {
+        let host_tables = &mut *(pages.host_tables_pa as *mut HostDescriptorTables);
+        host_tables.init(pages.ist1_stack_top_pa, host_env::host_default_isr_addr());
+        host_tables.load();
+    }
+    let _ = writeln!(
+        uart,
+        "[HV] host GDT/TSS64/IDT loaded (base=0x{:x}, ist1=0x{:x}, img=0x{:x}+{}KiB)",
+        pages.host_tables_pa,
+        pages.ist1_stack_top_pa,
+        pages.hv_image_base_pa,
+        pages.hv_image_bytes / 1024
+    );
 
     // 0) Real ACPI table discovery (RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG).
     // SAFETY: called post-ExitBootServices with identity-mapped ACPI tables.
@@ -884,6 +948,7 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb1.enable_npt(npt1.phys);
     vmcb1.enable_iopm(pages.iopm_pa);
     vmcb1.enable_msrpm(pages.msrpm_pa);
+    vmcb1.enable_preemptive_intr_intercept();
 
     svm::init_long_mode_vmcb(vmcb2, &host, rip_2, rsp_2);
     vmcb2.set_guest_asid(2);
@@ -891,6 +956,22 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     vmcb2.enable_npt(npt2.phys);
     vmcb2.enable_iopm(pages.iopm_pa);
     vmcb2.enable_msrpm(pages.msrpm_pa);
+    vmcb2.enable_preemptive_intr_intercept();
+
+    // HV-04 & HV-11: track multi-core SMP coordinator + LAPIC preemptive tick count.
+    let mut smp = SmpCoordinator::new(pages.smp_cpus);
+    let _ = smp.mark_svm_enabled(0);
+    for ap in 1..=pages.smp_aps_ready.min(pages.smp_cpus.saturating_sub(1)) {
+        let _ = smp.mark_svm_enabled(ap);
+    }
+    let _ = smp.start_bsp(1, rip_1);
+    let apic_tick = svm::compute_apic_timer_initial_count(100_000_000, 16, 50).unwrap_or(0);
+    let _ = writeln!(
+        uart,
+        "[HV] SMP coordinator: cpus={} all_svm={} apic_wd_ticks={apic_tick}",
+        smp.cpu_count(),
+        smp.all_cpus_svm_enabled()
+    );
 
     // Seed each guest VMCB's extended state (FS/GS/TR/LDTR/SYSCALL MSRs) and
     // per-slot extended CPU state (XSAVE/FXSAVE + XCR0 + DR0..DR3, HV-13).
@@ -961,6 +1042,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let rax = vmcb.rax();
 
         match code {
+            exit_codes::INTR => {
+                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+            }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = regs.rcx as u32;
@@ -1592,6 +1676,10 @@ fn run_two_linux_demo(
     prot_ok &= hv_protected.add(pages.msrpm_pa, 2 * PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.hv_stack_base_pa, pages.hv_stack_bytes);
+    prot_ok &= hv_protected.add(pages.host_tables_pa, pages.host_tables_bytes);
+    if pages.hv_image_base_pa != 0 && pages.hv_image_bytes != 0 {
+        prot_ok &= hv_protected.add(pages.hv_image_base_pa, pages.hv_image_bytes);
+    }
     prot_ok &= hv_protected.add(low1_hpa, 0x10_0000); // NEW-01: private low-1 MiB shadow backing
     prot_ok &= hv_protected.add(low2_hpa, 0x10_0000); // NEW-01: private low-1 MiB shadow backing
     prot_ok &= hv_protected.add(kern.pa, (kern.len as u64).next_multiple_of(PAGE_SIZE));
@@ -1626,7 +1714,26 @@ fn run_two_linux_demo(
         iopm.set_port(port);
     }
 
-    // HV-09: default-deny MSRPM for Linux guests.
+    // HV-05 / NEW-07: if ACPI IVRS reports AMD-Vi IOMMU hardware, build dedicated
+    // 4-level AMD-Vi I/O Page Tables (Next Level + IR + IW) and DTEs per slot.
+    if let Some(ivrs) = acpi_plat.ivrs
+        && ivrs.count > 0
+        && let (Ok(io_pt1), Ok(io_pt2)) = (
+            iommu::build_iommu_io_pt(&mut pool, slot1.base, slot1.size),
+            iommu::build_iommu_io_pt(&mut pool, slot2.base, slot2.size),
+        )
+    {
+        let dte1 = Dte::for_slot_npt(io_pt1.phys, 1);
+        let dte2 = Dte::for_slot_npt(io_pt2.phys, 2);
+        let _ = writeln!(
+            uart,
+            "[HV] AMD-Vi I/O PT ready: slot1=0x{:x} (dte={}) slot2=0x{:x} (dte={})",
+            io_pt1.phys,
+            dte1.is_some(),
+            io_pt2.phys,
+            dte2.is_some()
+        );
+    }
     let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
     msrpm.allow_safe_guest_msrs();
 
@@ -1701,7 +1808,10 @@ fn run_two_linux_demo(
         svm::save_extended_state(&mut ext2);
     }
 
-    let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
+    let (ecam_base, mcfg_start_bus, mcfg_end_bus) =
+        acpi_plat.mcfg.map_or((0xE000_0000, 0u8, 0xFFu8), |m| {
+            (m.base_address, m.start_bus, m.end_bus)
+        });
     let mut slot2_pcie = PcieFilter::new();
     if let Some(bdf_str) = pages.hidden_gpu_bdf() {
         if slot2_pcie.hide_bdf_strings(&[bdf_str]).is_err() {
@@ -1800,6 +1910,9 @@ fn run_two_linux_demo(
         let rax = vmcb.rax();
 
         match code {
+            exit_codes::INTR => {
+                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+            }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = regs.rcx as u32;
@@ -1885,9 +1998,19 @@ fn run_two_linux_demo(
                     );
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if active_slot == 2
-                    && PcieFilter::is_in_ecam(ecam_base, fault_pa)
-                    && slot2_pcie.decide_ecam_access(ecam_base, fault_pa, is_write)
-                        != EcamAction::Passthrough
+                    && PcieFilter::is_in_mcfg_bounds(
+                        ecam_base,
+                        mcfg_start_bus,
+                        mcfg_end_bus,
+                        fault_pa,
+                    )
+                    && slot2_pcie.decide_ecam_access_bounded(
+                        ecam_base,
+                        mcfg_start_bus,
+                        mcfg_end_bus,
+                        fault_pa,
+                        is_write,
+                    ) != EcamAction::Passthrough
                 {
                     if !is_write {
                         vmcb.set_rax(0xFFFF_FFFF);
@@ -2580,6 +2703,9 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         let rax = vmcb.rax();
 
         match code {
+            exit_codes::INTR => {
+                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+            }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = ctx.regs.rcx as u32;
@@ -2833,6 +2959,9 @@ extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         let rax = vmcb.rax();
 
         match code {
+            exit_codes::INTR => {
+                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+            }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = ctx.regs.rcx as u32;

@@ -189,6 +189,40 @@ impl PcieFilter {
         self.hidden[..self.len].contains(&Some(bdf))
     }
 
+    /// Returns `true` if `fault_pa` falls inside the ACPI `MCFG` allocation
+    /// `[ecam_base + start_bus * 1 MiB, ecam_base + (end_bus + 1) * 1 MiB)` (HV-06).
+    #[must_use]
+    pub const fn is_in_mcfg_bounds(
+        ecam_base: u64,
+        start_bus: u8,
+        end_bus: u8,
+        fault_pa: u64,
+    ) -> bool {
+        if end_bus < start_bus {
+            return false;
+        }
+        let start_pa = ecam_base.saturating_add((start_bus as u64) << 20);
+        let end_pa = ecam_base.saturating_add(((end_bus as u64) + 1) << 20);
+        fault_pa >= start_pa && fault_pa < end_pa
+    }
+
+    /// Decide how to handle a guest ECAM access at `fault_pa` bounded by ACPI
+    /// `MCFG` `start_bus..=end_bus` (HV-06).
+    #[must_use]
+    pub fn decide_ecam_access_bounded(
+        &self,
+        ecam_base: u64,
+        start_bus: u8,
+        end_bus: u8,
+        fault_pa: u64,
+        is_write: bool,
+    ) -> EcamAction {
+        if !Self::is_in_mcfg_bounds(ecam_base, start_bus, end_bus, fault_pa) {
+            return EcamAction::Passthrough;
+        }
+        self.decide_ecam_access(ecam_base, fault_pa, is_write)
+    }
+
     /// Decide how to handle a guest ECAM access at `fault_pa`.
     #[must_use]
     pub fn decide_ecam_access(&self, ecam_base: u64, fault_pa: u64, is_write: bool) -> EcamAction {

@@ -9,7 +9,7 @@
 //! mode on the very next instruction.
 
 use crate::svm::{
-    GuestRegs, HostState, VMCB_STATE_SAVE_OFFSET, Vmcb, init_long_mode_vmcb, vmcb_state,
+    GuestRegs, HostState, VMCB_STATE_SAVE_OFFSET, Vmcb, init_long_mode_vmcb, vmcb_ctrl, vmcb_state,
 };
 
 /// Magic `RAX` value passed via `VMMCALL` to exit a Blue-Pill self-test loop
@@ -38,6 +38,12 @@ pub fn init_bluepill_vmcb(
         resume_rflags | 0x2,
     );
     vmcb.set_rax(0); // Return value `0` (EFI_SUCCESS / true) to resumed caller
+    // HV-21: do not intercept HLT in Blue-Pill real-OS mode so idle OS loops stay native.
+    let mut misc1_buf = [0u8; 4];
+    misc1_buf
+        .copy_from_slice(&vmcb.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4]);
+    let misc1 = u32::from_le_bytes(misc1_buf) & !vmcb_ctrl::INTERCEPT_HLT;
+    vmcb.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
     vmcb.enable_npt(npt_cr3);
     vmcb.enable_iopm(iopm_pa);
     vmcb.enable_msrpm(msrpm_pa);
