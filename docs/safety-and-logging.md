@@ -113,7 +113,7 @@ BareSwap supports both hardware and software disk isolation:
 
 | Mode | Topology | Mechanism | Protection Level |
 | --- | --- | --- | --- |
-| **Mode A: Dedicated NVMe/SATA per OS** (Recommended) | Each OS has its own physical PCIe storage controller | Hide the inactive slot's storage controller BDF (`bus:dev.fn`) via `PcieFilter` (4 KiB ECAM `0xFFFF_FFFF` spoof, same path as GPU hiding) | **Config-space isolated** (note HV-05: DMA / AMD-Vi IOMMU enforcement is `TODO(stage-4)`; do not run untrusted guests expecting DMA isolation yet) |
+| **Mode A: Dedicated NVMe/SATA per OS** (Recommended) | Each OS has its own physical PCIe storage controller | Hide the inactive slot's storage controller BDF (`bus:dev.fn`) via `PcieFilter` (`gpu_pcie` wired from ESP `config.json`; per-slot NVMe BDF list and BAR MMIO trapping + AMD-Vi IOMMU DMA remapping are `TODO(stage-4)`) | **ECAM config-space filtering** (note HV-05/HV-06: DMA / AMD-Vi IOMMU enforcement and BAR trapping are `TODO(stage-4)`; do not run untrusted guests expecting DMA isolation yet) |
 | **Mode B: Shared Disk, Separate Partitions** | Both OSes share one physical NVMe/SSD | Pre-swap hook enforces: (1) block swap if any partition in `other_slot.partitions` is mounted RW; (2) flush all filesystems (`sync` / `FlushFileBuffers`); (3) unmount shared data volumes or block swap if busy; (4) ESP kept `ro` or unmounted during swap | **Software-enforced** — prevents dirty cache collisions |
 
 ### 3.3 OS Combination Safety Matrix

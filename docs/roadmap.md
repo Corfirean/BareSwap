@@ -103,21 +103,35 @@ Goal: the AMD B650 target machine.
       cross-OS live read-only probes (Windows S3/Fast Startup/Hibernation/
       BitLocker, Linux `mem_sleep`/ESP RW), rotating `swap-events.jsonl`,
       real Windows/Linux pre-swap platform hooks, and 4-tab desktop UI.
-- [x] Stage 4 security & multi-core hypervisor hardening:
-      - Extended CPU state isolation (`ExtendedCpuState`: 64-byte-aligned
-        `XSAVE64`/`XRSTOR64` + `XCR0` + `DR0..=DR3` + `IBPB` on swap) and
-        default-deny `MSRPM` (`Msrpm::allow_safe_guest_msrs()`).
-      - ACPI `IVRS` parser + AMD-Vi IOMMU 256-bit `Dte` builder
-        (`bareswap-hv::iommu`) with automatic IOMMU MMIO aperture protection
-        in `ProtectedRanges`.
-      - Dedicated 4 KiB-aligned hypervisor `GDT`/`TSS64`/`IDT` builder with
-        `IST1` `#DF`/`NMI` stack isolation (`bareswap-hv::host_env`) and
-        preemptive `INTERCEPT_INTR` + `V_INTR_MASKING` / LAPIC timer math.
-      - Multi-core SMP AP guest coordinator (`bareswap-hv::smp`: `INIT`/`SIPI`
-        state machine, synchronized freeze/resume, TLB shootdown for up to
-        32 logical CPUs).
-      - Fail-closed `OsProfile::os_family` safety auditing and `BootNext`
-        trial-boot + `CreateBootGuardState` install/uninstall planning.
+- [x] Stage 4 security & hypervisor hardening (wired & live-verified in QEMU):
+      - Extended CPU state isolation (`ExtendedCpuState`: host `CR4.OSXSAVE`
+        + `CPUID 0xD` size check, 64-byte-aligned `XSAVE64`/`XRSTOR64` +
+        `XCR0` + `DR0..=DR3` + `IBPB` on swap).
+      - Default-deny `MSRPM` (`Msrpm::allow_safe_guest_msrs()`) wired across
+        all 3 modes (DEMO, LINUX, REAL) + `emulate_msr_with_cr0` (blocks
+        `EFER.LME` toggling with `CR0.PG=1` and unknown MSRs with `#GP(0)`).
+      - ACPI `IVRS` parser (`bareswap-hv::iommu`) wired in `discover_acpi()`
+        with automatic 512 KiB IOMMU MMIO aperture protection in
+        `ProtectedRanges`, zero-aliasing low-1 MiB shadow (`NEW-01`), 4 KiB
+        fallback on `SmallPageConflict` (`NEW-02`), and per-slot shadow LAPIC.
+      - ESP `config.json` `gpu_pcie` wired to `PcieFilter::hide_bdf_strings`
+        and armed PM Timer watchdog with rollback in 2-Linux mode.
+      - Language-independent Windows S3/Hibernation/BitLocker probes
+        (`CallNtPowerInformation` + CIM `Win32_EncryptableVolume`),
+        fail-closed `OsProfile::os_family`, and two-phase `BootNext` trial ->
+        `BootOrder` install/uninstall planning.
+- [ ] `TODO(stage-4)` remaining real-OS multi-core & hardware isolation
+      (tested `bareswap-hv` building blocks exist, not yet wired into live
+      real-OS `uefi_app.rs` boot):
+      - Dedicated host `GDT`/`TSS64`/`IDT` + host `CR3` (`host_env.rs`,
+        HV-01 — requires CS/segment reload and separate host page tables).
+      - Multi-core SMP AP guest transition (`smp.rs`, HV-04 — real-OS
+        `chainload_under_hv` remains fail-closed gated to 1 CPU).
+      - Hardware AMD-Vi IOMMU DMA remapping tables (`iommu.rs`, HV-05 /
+        NEW-07 — requires IOMMU-specific Next Level/IR/IW page-table bits
+        and hardware command-buffer activation).
+      - Preemptive `INTERCEPT_INTR` + `V_INTR_MASKING` / LAPIC timer tick
+        (`svm.rs`, HV-11 — currently cooperative PM Timer tick on VMEXIT).
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

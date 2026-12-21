@@ -16,7 +16,7 @@ Open a **Visual Studio x64 Native Tools Command Prompt** with the Windows Driver
 ```bat
 ml64 /c /Fo bareswap_vmmcall.obj bareswap_vmmcall.asm
 cl /kernel /W4 /WX /D_KERNEL_MODE /D_AMD64_ /I"%WDKContentRoot%\Include\%WindowsSDKVersion%\km" /c bareswap_drv.c
-link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /OUT:bareswap_drv.sys bareswap_drv.obj bareswap_vmmcall.obj ntoskrnl.lib
+link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /OUT:bareswap_drv.sys bareswap_drv.obj bareswap_vmmcall.obj ntoskrnl.lib wdmsec.lib
 ```
 
 > **Safety**: Never install unsigned/test-signed drivers on a production Windows installation. Test inside a dedicated VM or test-signing dual-boot partition.
