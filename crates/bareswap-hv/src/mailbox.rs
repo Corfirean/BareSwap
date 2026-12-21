@@ -90,6 +90,71 @@ pub fn copy_ringlog_to_shared_page(page: &mut SharedPage, log: &crate::ringlog::
     copied
 }
 
+/// Hypervisor-private authoritative mailbox state (HV-17).
+///
+/// Kept exclusively in hypervisor-private memory (never in guest-writable
+/// `SharedPage`) so a guest OS cannot forge `SWAP_REQUESTED`, `target_slot`,
+/// or `heartbeat_seq` by mutating `SharedHeader` directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HvMailboxState {
+    /// Authoritative swap-requested latch.
+    pub swap_requested: bool,
+    /// Authoritative target OS slot when `swap_requested == true`.
+    pub target_slot: u32,
+    /// Authoritative last accepted heartbeat sequence number.
+    pub last_heartbeat_seq: u32,
+    /// Authoritative last accepted heartbeat timestamp (ms).
+    pub last_heartbeat_ms: u64,
+}
+
+/// Process a guest hypercall using hypervisor-private [`HvMailboxState`] (HV-17):
+/// copies `page.request` once (eliminating TOCTOU), updates `hv_state`, mirrors
+/// read-only status fields back to `page.header`, and writes `page.response`.
+pub fn dispatch_hypercall_isolated(
+    page: &mut SharedPage,
+    hv_state: &mut HvMailboxState,
+    active_slot: u32,
+    now_ms: u64,
+    watchdog: &mut Watchdog,
+) -> MailboxAction {
+    // Re-seed guest-visible header from hypervisor-private authoritative state
+    // before dispatching so guest tampering of `SharedHeader` has zero effect.
+    page.header.active_slot = active_slot;
+    page.header.target_slot = if hv_state.swap_requested {
+        hv_state.target_slot
+    } else {
+        SLOT_NONE
+    };
+    page.header.heartbeat_seq = hv_state.last_heartbeat_seq;
+    page.header.last_heartbeat_ms = hv_state.last_heartbeat_ms;
+    if hv_state.swap_requested {
+        page.header.flags |= shared_flags::SWAP_REQUESTED;
+    } else {
+        page.header.flags &= !shared_flags::SWAP_REQUESTED;
+    }
+
+    let action = dispatch_hypercall(page, active_slot, now_ms, watchdog);
+    match action {
+        MailboxAction::SwapArmed { target_slot } => {
+            hv_state.swap_requested = true;
+            hv_state.target_slot = target_slot;
+        }
+        MailboxAction::RollbackRequested => {
+            hv_state.swap_requested = false;
+            hv_state.target_slot = SLOT_NONE;
+        }
+        MailboxAction::None
+            if page.request.hypercall == HYPERCALL_HEARTBEAT
+                && page.response.status == HvStatus::Ok as u32 =>
+        {
+            hv_state.last_heartbeat_seq = page.header.heartbeat_seq;
+            hv_state.last_heartbeat_ms = page.header.last_heartbeat_ms;
+        }
+        _ => {}
+    }
+    action
+}
+
 /// Process `page.request` against `active_slot` and `watchdog`, writing the
 /// response frame (with echoed `seq`) into `page.response`.
 pub fn dispatch_hypercall(
@@ -317,5 +382,27 @@ mod tests {
         page.request.seq = 1; // simulated agent restart without resync
         dispatch_hypercall(&mut page, 2, 300, &mut wd);
         assert_eq!(page.response.status, HvStatus::ProtocolMismatch.as_code());
+    }
+
+    #[test]
+    fn isolated_mailbox_state_ignores_guest_header_tampering() {
+        let mut page = SharedPage::new();
+        let mut hv_state = HvMailboxState::default();
+        let mut wd = Watchdog::new(15_000);
+
+        // Malicious guest tampers with SharedHeader flags & target_slot directly.
+        page.header.flags |= shared_flags::SWAP_REQUESTED;
+        page.header.target_slot = 2;
+        page.header.heartbeat_seq = 9999;
+
+        // Dispatch a benign NOP -> HV overwrites guest header from authoritative hv_state.
+        page.request.hypercall = HYPERCALL_NOP;
+        page.request.seq = 1;
+        let action = dispatch_hypercall_isolated(&mut page, &mut hv_state, 1, 100, &mut wd);
+        assert_eq!(action, MailboxAction::None);
+        assert!(!hv_state.swap_requested);
+        assert_eq!(page.header.flags & shared_flags::SWAP_REQUESTED, 0);
+        assert_eq!(page.header.target_slot, SLOT_NONE);
+        assert_eq!(page.header.heartbeat_seq, 0);
     }
 }

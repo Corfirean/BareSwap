@@ -46,7 +46,7 @@ use bareswap_hv::e820::{MAX_NORMALIZED_REGIONS, Region, RegionType, normalize_re
 use bareswap_hv::host_env::{self, HostDescriptorTables};
 use bareswap_hv::iommu::{self, Dte, IOMMU_MMIO_WINDOW_BYTES, IvrsInfo};
 use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
-use bareswap_hv::mailbox::{self, MailboxAction, SharedPage};
+use bareswap_hv::mailbox::{self, HvMailboxState, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, ProtectedRanges, build_guest_identity_pt_4gib,
     create_root, map_identity_range, map_page_4k, npt_pte,
@@ -201,6 +201,7 @@ impl BackingPages {
 /// Discovered platform ACPI parameters (with Q35 fallbacks if absent).
 struct AcpiPlatform {
     pm1a_cnt_port: u16,
+    pm1b_cnt_port: Option<u16>,
     pm_tmr_port: Option<u16>,
     pm_tmr_32bit: bool,
     s3_slp_typ: u8,
@@ -249,6 +250,7 @@ unsafe fn slice_acpi_table(pa: u64) -> Option<&'static [u8]> {
 unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>) -> AcpiPlatform {
     let mut platform = AcpiPlatform {
         pm1a_cnt_port: QEMU_Q35_PM1A_CNT_PORT,
+        pm1b_cnt_port: None,
         pm_tmr_port: None,
         pm_tmr_32bit: false,
         s3_slp_typ: QEMU_S3_SLP_TYP,
@@ -307,6 +309,7 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
 
     if let Some(fadt) = fadt_info {
         platform.pm1a_cnt_port = fadt.pm1a_cnt_port;
+        platform.pm1b_cnt_port = fadt.pm1b_cnt_port;
         platform.pm_tmr_port = fadt.pm_tmr_port;
         platform.pm_tmr_32bit = fadt.pm_tmr_32bit;
         // SAFETY: DSDT address came from validated FADT.
@@ -883,12 +886,16 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         NPT_POOL_PAGES
     );
 
-    // 4) Configure shared IOPM (PM1a_CNT_BLK) and MSRPM (EFER/VM_CR/VM_HSAVE_PA).
+    // 4) Configure shared IOPM (PM1a + optional PM1b_CNT_BLK, HV-19) and MSRPM.
     // SAFETY: `iopm_pa` owns 3 contiguous zeroed 4 KiB pages.
     let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
     iopm.zero();
     iopm.set_port(acpi_plat.pm1a_cnt_port);
     iopm.set_port(acpi_plat.pm1a_cnt_port.saturating_add(1));
+    if let Some(pm1b) = acpi_plat.pm1b_cnt_port {
+        iopm.set_port(pm1b);
+        iopm.set_port(pm1b.saturating_add(1));
+    }
 
     // SAFETY: `msrpm_pa` owns 2 contiguous zeroed 4 KiB pages (HV-09 default-deny).
     let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
@@ -999,9 +1006,12 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         ..GuestRegs::default()
     };
 
-    // 6) Run the two-slot scheduler loop with real hardware PM Timer watchdog.
+    // 6) Run the two-slot scheduler loop with real hardware PM Timer watchdog
+    //    and hypervisor-private authoritative mailbox state (HV-17).
     let mut active_slot = 1u32;
     let mut pending_swap_target: Option<u32> = None;
+    let mut hv_mb1 = HvMailboxState::default();
+    let mut hv_mb2 = HvMailboxState::default();
     let mut watchdog = Watchdog::new(DEMO_WATCHDOG_TIMEOUT_MS);
     let mut fallback_ms = 0u64;
 
@@ -1105,8 +1115,18 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, fallback_ms);
                 let req_hc = shared_page.request.hypercall;
                 let req_seq = shared_page.request.seq;
-                let action =
-                    mailbox::dispatch_hypercall(shared_page, active_slot, now_ms, &mut watchdog);
+                let hv_mb = if active_slot == 1 {
+                    &mut hv_mb1
+                } else {
+                    &mut hv_mb2
+                };
+                let action = mailbox::dispatch_hypercall_isolated(
+                    shared_page,
+                    hv_mb,
+                    active_slot,
+                    now_ms,
+                    &mut watchdog,
+                );
                 let resp = shared_page.response;
                 if !resp.is_valid() || resp.seq != req_seq || resp.status != HvStatus::Ok as u32 {
                     // HV-20: log error response and continue instead of halting the hypervisor.
@@ -1210,7 +1230,14 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                         rip + 2
                     };
                     vmcb.set_rip(next_rip);
-                    // Clear outgoing slot's swap-requested latch so it can request another swap later.
+                    // Clear outgoing slot's swap-requested latch in HV-private state (HV-17).
+                    if active_slot == 1 {
+                        hv_mb1.swap_requested = false;
+                        hv_mb1.target_slot = SLOT_NONE;
+                    } else {
+                        hv_mb2.swap_requested = false;
+                        hv_mb2.target_slot = SLOT_NONE;
+                    }
                     shared_page.header.flags &= !shared_flags::SWAP_REQUESTED;
                     shared_page.header.target_slot = SLOT_NONE;
 
@@ -2492,15 +2519,31 @@ fn chainload_fallback_os<'a>(
     let handles =
         uefi::boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()).ok()?;
 
+    // BOOT-05: capture our own LoadedImage file path so we never self-chainload
+    // even when installed as `\EFI\BOOT\BOOTX64.EFI`.
+    let self_path_lower: Option<String> =
+        uefi::boot::open_protocol_exclusive::<LoadedImage>(uefi::boot::image_handle())
+            .ok()
+            .and_then(|img| img.file_path().map(|dp| alloc::format!("{dp:?}")))
+            .map(|mut s| {
+                s.make_ascii_lowercase();
+                s
+            });
+
     let mut try_path = |rel_path: &str| -> bool {
         let mut lower_buf = [0u8; 128];
         let lower_len = rel_path.len().min(lower_buf.len());
         for (i, b) in rel_path.bytes().take(lower_len).enumerate() {
             lower_buf[i] = b.to_ascii_lowercase();
         }
-        if core::str::from_utf8(&lower_buf[..lower_len])
-            .map(|s| s.contains("bareswap"))
-            .unwrap_or(true)
+        let Ok(lower_str) = core::str::from_utf8(&lower_buf[..lower_len]) else {
+            return false;
+        };
+        if lower_str.contains("bareswap") {
+            return false;
+        }
+        if let Some(ref own) = self_path_lower
+            && own.contains(lower_str)
         {
             return false;
         }
@@ -2571,19 +2614,30 @@ fn chainload_fallback_os<'a>(
     FALLBACK_CANDIDATES.into_iter().find(|&cand| try_path(cand))
 }
 
-/// Non-blocking poll of UEFI `SimpleTextInput` for the `Esc` safe-key escape hatch.
+/// Poll UEFI `SimpleTextInput` over a short 200 ms window for the `Esc`
+/// safe-key escape hatch (BOOT-09).
 fn poll_safe_key() -> bool {
-    uefi::system::with_stdin(|stdin| {
-        let mut saw_esc = false;
-        for _ in 0..8 {
-            match stdin.read_key() {
-                Ok(Some(Key::Special(ScanCode::ESCAPE))) => saw_esc = true,
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+    log_line("[GUARD] Press Esc to bypass hypervisor...");
+    for step in 0..4 {
+        let pressed = uefi::system::with_stdin(|stdin| {
+            let mut saw_esc = false;
+            for _ in 0..8 {
+                match stdin.read_key() {
+                    Ok(Some(Key::Special(ScanCode::ESCAPE))) => saw_esc = true,
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
             }
+            saw_esc
+        });
+        if pressed {
+            return true;
         }
-        saw_esc
-    })
+        if step < 3 {
+            uefi::boot::stall(core::time::Duration::from_millis(50));
+        }
+    }
+    false
 }
 
 /// Resident backing pointers for `bareswap_exit_boot_services_hook`.

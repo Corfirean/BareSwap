@@ -223,6 +223,58 @@ impl PcieFilter {
         self.decide_ecam_access(ecam_base, fault_pa, is_write)
     }
 
+    /// Decode a 64-bit x86 `mov r32/r64, [mem]` ECAM read instruction (`0x8B` + ModRM,
+    /// optional REX prefix `0x40..=0x4F`) into `(dest_gpr_idx, instr_len)` (HV-18).
+    ///
+    /// `dest_gpr_idx` uses standard x86-64 register numbering (`0=RAX, 1=RCX, 2=RDX,
+    /// 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..=15=R8..=R15`).
+    #[must_use]
+    pub const fn decode_ecam_mov_read(bytes: &[u8]) -> Option<(u8, u8)> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut rex = 0u8;
+        if bytes[pos] >= 0x40 && bytes[pos] <= 0x4F {
+            rex = bytes[pos];
+            pos += 1;
+        }
+        if pos + 2 > bytes.len() || bytes[pos] != 0x8B {
+            return None;
+        }
+        pos += 1;
+        let modrm = bytes[pos];
+        pos += 1;
+        let mod_bits = modrm >> 6;
+        let reg = ((modrm >> 3) & 0x7) | if (rex & 0x04) != 0 { 8 } else { 0 };
+        let rm = modrm & 0x7;
+
+        if mod_bits == 0b11 {
+            return None; // register-to-register, not a memory read
+        }
+        // Optional SIB byte when rm == 4.
+        let mut sib_base = rm;
+        if rm == 4 {
+            if pos >= bytes.len() {
+                return None;
+            }
+            sib_base = bytes[pos] & 0x7;
+            pos += 1;
+        }
+        let disp_len = match mod_bits {
+            0b00 if rm == 5 || (rm == 4 && sib_base == 5) => 4,
+            0b00 => 0,
+            0b01 => 1,
+            0b10 => 4,
+            _ => return None,
+        };
+        pos += disp_len;
+        if pos > 15 {
+            return None;
+        }
+        Some((reg, pos as u8))
+    }
+
     /// Decide how to handle a guest ECAM access at `fault_pa`.
     #[must_use]
     pub fn decide_ecam_access(&self, ecam_base: u64, fault_pa: u64, is_write: bool) -> EcamAction {
@@ -315,5 +367,26 @@ mod tests {
         );
         assert!(PcieFilter::is_in_ecam(ecam, nvme_pa));
         assert!(!PcieFilter::is_in_ecam(ecam, 0x1000_0000));
+    }
+
+    #[test]
+    fn decodes_ecam_mov_read_dest_register_and_length() {
+        // `41 8B 3B` = `mov edi, dword ptr [r11]` -> dest RDI (7), len 3.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_read(&[0x41, 0x8B, 0x3B]),
+            Some((7, 3))
+        );
+        // `8B 43 04` = `mov eax, dword ptr [rbx + 4]` -> dest RAX (0), len 3.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_read(&[0x8B, 0x43, 0x04]),
+            Some((0, 3))
+        );
+        // `4C 8B 44 24 08` = `mov r8, [rsp + 8]` -> dest R8 (8), len 5.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_read(&[0x4C, 0x8B, 0x44, 0x24, 0x08]),
+            Some((8, 5))
+        );
+        // Non-MOV opcode rejected.
+        assert_eq!(PcieFilter::decode_ecam_mov_read(&[0x90, 0x90]), None);
     }
 }
