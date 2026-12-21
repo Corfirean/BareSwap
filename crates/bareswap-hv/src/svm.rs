@@ -92,6 +92,13 @@ pub const fn filter_cpuid(
             ecx: 0,
             edx: 0,
         },
+        // NEW-10: hide Spectre MSR bits (IBRS=14, STIBP=15, SSBD=24) whose MSR
+        // (IA32_SPEC_CTRL=0x48) is not per-slot virtualized; keep IBPB=12 since
+        // WRMSR(IA32_PRED_CMD=0x49) is supported in emulate_msr_with_cr0.
+        0x8000_0008 => CpuidResult {
+            ebx: host.ebx & !((1 << 14) | (1 << 15) | (1 << 24)),
+            ..host
+        },
         _ => host,
     }
 }
@@ -968,10 +975,10 @@ pub enum MsrAction {
     Passthrough,
 }
 
-/// Mask of architecturally defined AMD64 `EFER` bits (SCE=0, LME=8, LMA=10,
-/// NXE=11, SVME=12, LMSLE=13, FFXSR=14, TCE=15). Writing any bit outside this
-/// mask raises `#GP(0)` (HV-10).
-const EFER_VALID_MASK: u64 = 0x0000_0000_0000_FD01;
+/// Mask of always-supported AMD64 `EFER` bits (SCE=0, LME=8, LMA=10, NXE=11,
+/// SVME=12). Optional bits (`LMSLE`, `FFXSR`, `TCE`) are rejected unless CPUID
+/// support is verified so `VMRUN` never fails with `INVALID` (HV-10).
+const EFER_VALID_MASK: u64 = 0x0000_0000_0000_1D01;
 /// `EFER.LME` (bit 8): cannot be toggled while `CR0.PG == 1` (HV-10).
 const EFER_LME: u64 = 1 << 8;
 /// Read-only `EFER.LMA` (bit 10); guest writes to LMA are ignored.
@@ -1013,6 +1020,8 @@ pub const fn emulate_msr_with_cr0(
         (msr::VM_CR | msr::VM_HSAVE_PA, true) => MsrAction::IgnoreWrite,
         // HV-09: ignore guest writes to IA32_TSC (protects host TSC).
         (msr::IA32_TSC, true) => MsrAction::IgnoreWrite,
+        // NEW-10: accept guest IBPB writes to write-only IA32_PRED_CMD (0x49).
+        (msr::IA32_PRED_CMD, true) => MsrAction::IgnoreWrite,
         // Safe virtualized architectural MSRs needed during OS boot under default-deny MSRPM:
         (msr::IA32_APIC_BASE, false) => MsrAction::ReturnValue(0xFEE0_0900),
         (msr::IA32_APIC_BASE, true) => MsrAction::IgnoreWrite,

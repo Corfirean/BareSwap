@@ -180,6 +180,8 @@ struct BackingPages {
     ist1_stack_top_pa: u64,
     hv_image_base_pa: u64,
     hv_image_bytes: u64,
+    shadow_lapic1_pa: u64,
+    shadow_lapic2_pa: u64,
     smp_cpus: usize,
     smp_aps_ready: usize,
     watchdog_timeout_ms: u64,
@@ -460,7 +462,8 @@ fn main() -> Status {
     // Pre-allocate 4 KiB-aligned backing pages before ExitBootServices using
     // RESERVED_MEMORY_TYPE so real guest OSes never reclaim HV RAM (HV-01).
     const HV_STACK_PAGES: usize = 16; // 64 KiB dedicated hypervisor host stack
-    // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack (HV-01).
+    // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack
+    // + 2x 4 KiB dedicated shadow LAPIC pages (HV-01, NEW-08).
     let host_tables_pages =
         core::mem::size_of::<HostDescriptorTables>().div_ceil(PAGE_SIZE as usize);
     let host_env_total_pages = host_tables_pages + 1;
@@ -472,6 +475,7 @@ fn main() -> Status {
         Ok(npt_ptr),
         Ok(hv_stack_ptr),
         Ok(host_env_ptr),
+        Ok(lapic_ptr),
     ) = (
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
@@ -487,9 +491,10 @@ fn main() -> Status {
             MemoryType::RESERVED,
             host_env_total_pages,
         ),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, 2),
     )
     else {
-        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack/GDT-IDT backing pages");
+        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack/GDT-IDT/LAPIC backing pages");
         return Status::OUT_OF_RESOURCES;
     };
 
@@ -517,6 +522,7 @@ fn main() -> Status {
             0,
             host_env_total_pages * PAGE_SIZE as usize,
         );
+        core::ptr::write_bytes(lapic_ptr.as_ptr(), 0, 2 * PAGE_SIZE as usize);
     }
 
     let mut per_cpu = [PerCpuPages::default(); MAX_SMP_CPUS];
@@ -564,6 +570,8 @@ fn main() -> Status {
         ist1_stack_top_pa: host_env_ptr.as_ptr() as u64 + (host_env_total_pages as u64) * PAGE_SIZE,
         hv_image_base_pa,
         hv_image_bytes,
+        shadow_lapic1_pa: lapic_ptr.as_ptr() as u64,
+        shadow_lapic2_pa: lapic_ptr.as_ptr() as u64 + PAGE_SIZE,
         smp_cpus,
         smp_aps_ready: aps_enabled,
         watchdog_timeout_ms: u64::from(esp_cfg.watchdog_timeout_secs.unwrap_or(15).clamp(5, 60))
@@ -603,19 +611,13 @@ fn main() -> Status {
             }
             return Status::UNSUPPORTED;
         }
-        // HV-09: configure default-deny MSRPM before Blue-Pill handoff.
-        // SAFETY: `msrpm_pa` owns 2 contiguous 4 KiB pages.
-        unsafe { (&mut *(pages.msrpm_pa as *mut Msrpm)).allow_safe_guest_msrs() };
-        // SAFETY: ring 0, valid dedicated BSP HSAVE page.
+        // HV-09: configure default-deny MSRPM before Blue-Pill handoff (do NOT overwrite!).
+        // SAFETY: `msrpm_pa` owns 2 contiguous 4 KiB pages; `iopm_pa` owns 3 pages.
         if unsafe { svm::enable_svm(bsp.hsave_pa) }.is_ok() {
-            // SAFETY: valid zeroed IOPM/MSRPM pages owned by hypervisor.
             let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
             iopm.zero();
             let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
-            msrpm.zero();
-            msrpm.set_intercept(msr::EFER, true, true);
-            msrpm.set_intercept(msr::VM_CR, true, true);
-            msrpm.set_intercept(msr::VM_HSAVE_PA, true, true);
+            msrpm.allow_safe_guest_msrs();
 
             if install_exit_boot_services_hook(&pages) {
                 log_line(&alloc::format!(
@@ -1173,12 +1175,15 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                             );
                         }
                     }
-                    other => {
+                    MailboxAction::None
+                    | MailboxAction::RollbackRequested
+                    | MailboxAction::LogSubmitted
+                    | MailboxAction::ReadLogRequested => {
+                        // HV-20: non-swap valid hypercalls never halt the hypervisor.
                         let _ = writeln!(
                             uart,
-                            "[HV] ERROR: unexpected mailbox action {other:?} hc={req_hc} slot={active_slot}"
+                            "[HV] step={step} slot {active_slot} MAILBOX hc={req_hc} seq={req_seq} -> {action:?}"
                         );
-                        return;
                     }
                 }
             }
@@ -1635,14 +1640,21 @@ fn run_two_linux_demo(
         slot2.size / (1024 * 1024)
     );
 
-    // Build isolated NPTs: private low-1 MiB copy per slot (HV-08) + each
-    // slot's own RAM (foreign slot and all HV backing pages unmapped; HV-02).
+    // Build isolated NPTs with separate per-slot NPT pools (NEW-11: Slot 1 cannot
+    // exhaust Slot 2's NPT frames) + private low-1 MiB copy per slot (HV-08) +
+    // each slot's own RAM (foreign slot and all HV backing pages unmapped; HV-02).
     // SAFETY: `npt_pool_pa` owns `NPT_POOL_PAGES` contiguous 4 KiB tables.
     let npt_frames = unsafe {
         core::slice::from_raw_parts_mut(pages.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
     };
-    let mut pool = NptPool::new(npt_frames, pages.npt_pool_pa);
-    let (Ok(npt1), Ok(npt2)) = (create_root(&mut pool), create_root(&mut pool)) else {
+    let half_pool = NPT_POOL_PAGES / 2;
+    let (npt_frames1, npt_frames2) = npt_frames.split_at_mut(half_pool);
+    let mut pool1 = NptPool::new(npt_frames1, pages.npt_pool_pa);
+    let mut pool2 = NptPool::new(
+        npt_frames2,
+        pages.npt_pool_pa + (half_pool as u64) * PAGE_SIZE,
+    );
+    let (Ok(npt1), Ok(npt2)) = (create_root(&mut pool1), create_root(&mut pool2)) else {
         let _ = writeln!(uart, "[HV] ERROR: failed to create Linux NPT roots");
         return;
     };
@@ -1657,8 +1669,8 @@ fn run_two_linux_demo(
     }
     for pg in 0..256u64 {
         let gpa = pg * PAGE_SIZE;
-        if map_page_4k(&mut pool, npt1, gpa, low1_hpa + gpa, GUEST_RAM_FLAGS).is_err()
-            || map_page_4k(&mut pool, npt2, gpa, low2_hpa + gpa, GUEST_RAM_FLAGS).is_err()
+        if map_page_4k(&mut pool1, npt1, gpa, low1_hpa + gpa, GUEST_RAM_FLAGS).is_err()
+            || map_page_4k(&mut pool2, npt2, gpa, low2_hpa + gpa, GUEST_RAM_FLAGS).is_err()
         {
             let _ = writeln!(uart, "[HV] ERROR: failed to map private low 1 MiB NPT");
             return;
@@ -1687,11 +1699,21 @@ fn run_two_linux_demo(
             }
             Ok(())
         };
-    if map_slot_no_alias(&mut pool, npt1, slot1).is_err()
-        || map_slot_no_alias(&mut pool, npt2, slot2).is_err()
+    if map_slot_no_alias(&mut pool1, npt1, slot1).is_err()
+        || map_slot_no_alias(&mut pool2, npt2, slot2).is_err()
     {
         let _ = writeln!(uart, "[HV] ERROR: failed to map Linux slot NPTs");
         return;
+    }
+
+    // NEW-08: initialize dedicated RESERVED shadow LAPIC pages once per slot
+    // (never inside Linux's E820 RAM -> zero Stale IRR / zero kernel memory corruption).
+    // SAFETY: `shadow_lapic1_pa` and `shadow_lapic2_pa` are dedicated RESERVED 4 KiB pages.
+    unsafe {
+        core::ptr::write_bytes(pages.shadow_lapic1_pa as *mut u8, 0, PAGE_SIZE as usize);
+        core::ptr::write_volatile((pages.shadow_lapic1_pa + 0x30) as *mut u32, 0x0005_0014);
+        core::ptr::write_bytes(pages.shadow_lapic2_pa as *mut u8, 0, PAGE_SIZE as usize);
+        core::ptr::write_volatile((pages.shadow_lapic2_pa + 0x30) as *mut u32, 0x0005_0014);
     }
 
     // Build HV-02 protected range list (never mapped into guest NPT on #NPF).
@@ -1704,6 +1726,8 @@ fn run_two_linux_demo(
     prot_ok &= hv_protected.add(pages.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.hv_stack_base_pa, pages.hv_stack_bytes);
     prot_ok &= hv_protected.add(pages.host_tables_pa, pages.host_tables_bytes);
+    prot_ok &= hv_protected.add(pages.shadow_lapic1_pa, PAGE_SIZE);
+    prot_ok &= hv_protected.add(pages.shadow_lapic2_pa, PAGE_SIZE);
     if pages.hv_image_base_pa != 0 && pages.hv_image_bytes != 0 {
         prot_ok &= hv_protected.add(pages.hv_image_base_pa, pages.hv_image_bytes);
     }
@@ -1746,8 +1770,8 @@ fn run_two_linux_demo(
     if let Some(ivrs) = acpi_plat.ivrs
         && ivrs.count > 0
         && let (Ok(io_pt1), Ok(io_pt2)) = (
-            iommu::build_iommu_io_pt(&mut pool, slot1.base, slot1.size),
-            iommu::build_iommu_io_pt(&mut pool, slot2.base, slot2.size),
+            iommu::build_iommu_io_pt(&mut pool1, slot1.base, slot1.size),
+            iommu::build_iommu_io_pt(&mut pool2, slot2.base, slot2.size),
         )
     {
         let dte1 = Dte::for_slot_npt(io_pt1.phys, 1);
@@ -1841,13 +1865,15 @@ fn run_two_linux_demo(
         });
     let mut slot2_pcie = PcieFilter::new();
     if let Some(bdf_str) = pages.hidden_gpu_bdf() {
-        if slot2_pcie.hide_bdf_strings(&[bdf_str]).is_err() {
+        // NEW-09: hide all 8 functions of the configured GPU device (e.g. .0 + .1 audio).
+        let Some(bdf) = Bdf::parse(bdf_str) else {
             let _ = writeln!(
                 uart,
                 "[HV] ERROR (HV-07): invalid gpu_pcie '{bdf_str}' in config.json"
             );
             return;
-        }
+        };
+        let _ = slot2_pcie.hide_all_functions(bdf.bus, bdf.device);
     } else {
         let _ = slot2_pcie.hide_all_functions(0x01, 0x00);
     }
@@ -1908,25 +1934,30 @@ fn run_two_linux_demo(
                 vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
             }
         }
-        let (vmcb, vmcb_pa, regs, my_npt, other_slot, shared_pa) = if active_slot == 1 {
-            (
-                &mut *vmcb1,
-                pages.vmcb1_pa,
-                &mut regs1,
-                npt1,
-                slot2,
-                slot1.base + 0x7000,
-            )
-        } else {
-            (
-                &mut *vmcb2,
-                pages.vmcb2_pa,
-                &mut regs2,
-                npt2,
-                slot1,
-                slot2.base + 0x7000,
-            )
-        };
+        let (vmcb, vmcb_pa, regs, my_pool, my_npt, my_slot, other_slot, shared_pa) =
+            if active_slot == 1 {
+                (
+                    &mut *vmcb1,
+                    pages.vmcb1_pa,
+                    &mut regs1,
+                    &mut pool1,
+                    npt1,
+                    slot1,
+                    slot2,
+                    slot1.base + 0x7000,
+                )
+            } else {
+                (
+                    &mut *vmcb2,
+                    pages.vmcb2_pa,
+                    &mut regs2,
+                    &mut pool2,
+                    npt2,
+                    slot2,
+                    slot1,
+                    slot2.base + 0x7000,
+                )
+            };
 
         // SAFETY: ring 0, IF=0, SVM enabled, distinct valid guest/host VMCBs.
         unsafe { svm::vmrun_full(vmcb_pa, pages.host_vmcb_pa, regs) };
@@ -1987,32 +2018,16 @@ fn run_two_linux_demo(
                 if fault_pa >= (1u64 << 48) || hv_protected.contains(fault_pa) {
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if (0xFEE0_0000..0xFEE0_1000).contains(&fault_pa) {
-                    // HV-02: redirect guest LAPIC MMIO to a private per-slot shadow
-                    // page so guests can read/mask LVT cleanly without ever touching
-                    // the real hardware Local APIC (ICR/INIT/SIPI/host timer).
+                    // HV-02 & NEW-08: map guest LAPIC MMIO to the dedicated RESERVED
+                    // per-slot shadow page (completely outside Linux's E820 RAM).
                     let shadow_lapic_hpa = if active_slot == 1 {
-                        slot1.base + 0xB000
+                        pages.shadow_lapic1_pa
                     } else {
-                        slot2.base + 0xB000
+                        pages.shadow_lapic2_pa
                     };
-                    // SAFETY: `slot.base + 0xB000` is a private 4 KiB page inside the slot.
-                    unsafe {
-                        core::ptr::write_bytes(shadow_lapic_hpa as *mut u8, 0, PAGE_SIZE as usize);
-                        // APIC Version register (+0x30): 6 LVT entries (maxlvt=5), version 0x14.
-                        core::ptr::write_volatile(
-                            (shadow_lapic_hpa + 0x30) as *mut u32,
-                            0x0005_0014,
-                        );
-                    }
                     let lapic_flags = GUEST_RAM_FLAGS | npt_pte::NO_EXECUTE;
-                    if map_page_4k(
-                        &mut pool,
-                        my_npt,
-                        0xFEE0_0000,
-                        shadow_lapic_hpa,
-                        lapic_flags,
-                    )
-                    .is_err()
+                    if map_page_4k(my_pool, my_npt, 0xFEE0_0000, shadow_lapic_hpa, lapic_flags)
+                        .is_err()
                     {
                         vmcb.inject_exception(13, Some(0));
                     }
@@ -2039,14 +2054,59 @@ fn run_two_linux_demo(
                         is_write,
                     ) != EcamAction::Passthrough
                 {
+                    // HV-18: decode destination GPR and exact instruction length when
+                    // RIP lies inside the slot's identity-mapped RAM; inject #GP(0)
+                    // on undecodable non-MOV instructions instead of jumping into mid-op.
                     if !is_write {
-                        vmcb.set_rax(0xFFFF_FFFF);
+                        let decoded = if rip >= my_slot.base
+                            && rip.saturating_add(15) <= my_slot.base + my_slot.size
+                        {
+                            // SAFETY: `rip..rip+15` is verified within `my_slot`'s RAM.
+                            let code_bytes =
+                                unsafe { core::slice::from_raw_parts(rip as *const u8, 15) };
+                            PcieFilter::decode_ecam_mov_read(code_bytes)
+                        } else {
+                            None
+                        };
+                        if let Some((gpr, len)) = decoded {
+                            match gpr {
+                                0 => vmcb.set_rax(0xFFFF_FFFF),
+                                1 => regs.rcx = 0xFFFF_FFFF,
+                                2 => regs.rdx = 0xFFFF_FFFF,
+                                3 => regs.rbx = 0xFFFF_FFFF,
+                                5 => regs.rbp = 0xFFFF_FFFF,
+                                6 => regs.rsi = 0xFFFF_FFFF,
+                                7 => regs.rdi = 0xFFFF_FFFF,
+                                8 => regs.r8 = 0xFFFF_FFFF,
+                                9 => regs.r9 = 0xFFFF_FFFF,
+                                10 => regs.r10 = 0xFFFF_FFFF,
+                                11 => regs.r11 = 0xFFFF_FFFF,
+                                12 => regs.r12 = 0xFFFF_FFFF,
+                                13 => regs.r13 = 0xFFFF_FFFF,
+                                14 => regs.r14 = 0xFFFF_FFFF,
+                                15 => regs.r15 = 0xFFFF_FFFF,
+                                _ => {}
+                            }
+                            vmcb.set_rip(if nrip != 0 {
+                                nrip
+                            } else {
+                                rip + u64::from(len)
+                            });
+                        } else if nrip != 0 {
+                            vmcb.set_rax(0xFFFF_FFFF);
+                            vmcb.set_rip(nrip);
+                        } else {
+                            vmcb.inject_exception(13, Some(0));
+                        }
+                    } else if nrip != 0 {
+                        vmcb.set_rip(nrip);
+                    } else {
+                        vmcb.inject_exception(13, Some(0));
                     }
-                    vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
                 } else {
-                    // HV-06, HV-02 & NEW-02: never 2 MiB-map inside ECAM, low 2 MiB
+                    // HV-06, HV-02, NEW-02 & NEW-11: never 2 MiB-map inside ECAM, low 2 MiB
                     // (0..1 MiB already uses 4 KiB pages), or across any protected
-                    // HV/foreign-slot range; fall back to 4 KiB on SmallPageConflict.
+                    // HV/foreign-slot range; use this slot's private NPT pool.
                     let page_2m = fault_pa & !0x1F_FFFF;
                     let page_4k = fault_pa & !0xFFF;
                     let overlaps_other = page_2m < other_slot.base + other_slot.size
@@ -2062,11 +2122,11 @@ fn run_two_linux_demo(
                         GUEST_RAM_FLAGS
                     };
                     let res = if must_4k {
-                        map_page_4k(&mut pool, my_npt, page_4k, page_4k, flags)
+                        map_page_4k(my_pool, my_npt, page_4k, page_4k, flags)
                     } else {
-                        match map_identity_range(&mut pool, my_npt, page_2m, 0x20_0000, flags) {
+                        match map_identity_range(my_pool, my_npt, page_2m, 0x20_0000, flags) {
                             Err(bareswap_hv::npt::MapError::SmallPageConflict) => {
-                                map_page_4k(&mut pool, my_npt, page_4k, page_4k, flags)
+                                map_page_4k(my_pool, my_npt, page_4k, page_4k, flags)
                             }
                             other => other,
                         }
@@ -2519,15 +2579,22 @@ fn chainload_fallback_os<'a>(
     let handles =
         uefi::boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()).ok()?;
 
-    // BOOT-05: capture our own LoadedImage file path so we never self-chainload
-    // even when installed as `\EFI\BOOT\BOOTX64.EFI`.
-    let self_path_lower: Option<String> =
+    // BOOT-05: capture our own LoadedImage base/PE header bytes so we never
+    // self-chainload even when installed as `\EFI\BOOT\BOOTX64.EFI`.
+    let self_header: Option<[u8; 64]> =
         uefi::boot::open_protocol_exclusive::<LoadedImage>(uefi::boot::image_handle())
             .ok()
-            .and_then(|img| img.file_path().map(|dp| alloc::format!("{dp:?}")))
-            .map(|mut s| {
-                s.make_ascii_lowercase();
-                s
+            .and_then(|img| {
+                let (ptr, size) = img.info();
+                if ptr.is_null() || size < 64 {
+                    return None;
+                }
+                let mut hdr = [0u8; 64];
+                // SAFETY: `LoadedImage::info()` guarantees at least `size >= 64` readable bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ptr.cast::<u8>(), hdr.as_mut_ptr(), 64);
+                }
+                Some(hdr)
             });
 
     let mut try_path = |rel_path: &str| -> bool {
@@ -2540,11 +2607,6 @@ fn chainload_fallback_os<'a>(
             return false;
         };
         if lower_str.contains("bareswap") {
-            return false;
-        }
-        if let Some(ref own) = self_path_lower
-            && own.contains(lower_str)
-        {
             return false;
         }
         let mut path_buf = [0u16; 128];
@@ -2583,6 +2645,13 @@ fn chainload_fallback_os<'a>(
                 }
             }
             if image_bytes.is_empty() {
+                continue;
+            }
+            // BOOT-05: skip self-image if PE DOS/COFF header matches our running image.
+            if let Some(ref own_hdr) = self_header
+                && image_bytes.len() >= 64
+                && image_bytes[..64] == own_hdr[..]
+            {
                 continue;
             }
             log_line(&alloc::format!(
@@ -2646,10 +2715,19 @@ struct ExitBsHookState {
     hsave_pa: u64,
     host_vmcb_pa: u64,
     vmcb1_pa: u64,
+    per_cpu_base_pa: u64,
+    per_cpu_bytes: u64,
     iopm_pa: u64,
     msrpm_pa: u64,
     npt_pool_pa: u64,
     hv_stack_top_pa: u64,
+    hv_stack_base_pa: u64,
+    hv_stack_bytes: u64,
+    host_tables_pa: u64,
+    host_tables_bytes: u64,
+    ist1_stack_top_pa: u64,
+    hv_image_base_pa: u64,
+    hv_image_bytes: u64,
     gop_fb: Option<GopFb>,
 }
 
@@ -2663,10 +2741,19 @@ static mut EXIT_BS_HOOK_STATE: ExitBsHookState = ExitBsHookState {
     hsave_pa: 0,
     host_vmcb_pa: 0,
     vmcb1_pa: 0,
+    per_cpu_base_pa: 0,
+    per_cpu_bytes: 0,
     iopm_pa: 0,
     msrpm_pa: 0,
     npt_pool_pa: 0,
     hv_stack_top_pa: 0,
+    hv_stack_base_pa: 0,
+    hv_stack_bytes: 0,
+    host_tables_pa: 0,
+    host_tables_bytes: 0,
+    ist1_stack_top_pa: 0,
+    hv_image_base_pa: 0,
+    hv_image_bytes: 0,
     gop_fb: None,
 };
 static mut RESIDENT_BP_CTX: BluepillContext = BluepillContext {
@@ -2700,36 +2787,56 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
     let ctx = unsafe { &mut *ctx_ptr };
     let st = unsafe { core::ptr::read(&raw const EXIT_BS_HOOK_STATE) };
 
-    // Build a 4 GiB identity NPT (2 MiB huge pages) and lazily expand >4 GiB on #NPF.
+    // HV-01: load dedicated RESERVED host GDT/TSS64/IDT with IST1 in REAL mode too.
+    if st.host_tables_pa != 0 {
+        // SAFETY: `host_tables_pa` owns pinned RESERVED memory; ring 0, IF=0.
+        unsafe {
+            let host_tables = &mut *(st.host_tables_pa as *mut HostDescriptorTables);
+            host_tables.init(st.ist1_stack_top_pa, host_env::host_default_isr_addr());
+            host_tables.load();
+        }
+    }
+
+    // HV-02: build protected ranges BEFORE mapping NPT so protected pages are
+    // NEVER mapped into the REAL-mode guest NPT.
+    let mut hv_protected = ProtectedRanges::new();
+    let mut prot_ok = true;
+    prot_ok &= hv_protected.add(st.per_cpu_base_pa, st.per_cpu_bytes);
+    prot_ok &= hv_protected.add(st.iopm_pa, 3 * PAGE_SIZE);
+    prot_ok &= hv_protected.add(st.msrpm_pa, 2 * PAGE_SIZE);
+    prot_ok &= hv_protected.add(st.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
+    prot_ok &= hv_protected.add(st.hv_stack_base_pa, st.hv_stack_bytes);
+    prot_ok &= hv_protected.add(st.host_tables_pa, st.host_tables_bytes);
+    if st.hv_image_base_pa != 0 && st.hv_image_bytes != 0 {
+        prot_ok &= hv_protected.add(st.hv_image_base_pa, st.hv_image_bytes);
+    }
+    prot_ok &= hv_protected.add(0xFED8_0000, 0x2000);
+    if !prot_ok {
+        // SAFETY: ring 0, fail-closed reset on ProtectedRanges overflow.
+        unsafe { svm::platform_reset_cf9() };
+    }
+
+    // Build a 4 GiB identity NPT skipping any 2 MiB chunk that overlaps
+    // `hv_protected` (non-protected 4 KiB neighbors map lazily on #NPF, HV-02).
     let npt_frames = unsafe {
         core::slice::from_raw_parts_mut(st.npt_pool_pa as *mut PageTable, NPT_POOL_PAGES)
     };
     let mut pool = NptPool::new(npt_frames, st.npt_pool_pa);
     let Ok(npt_root) = create_root(&mut pool) else {
         draw_status_bar(st.gop_fb, 0x00EF_4444, 5);
-        loop {
-            unsafe { svm::hlt() };
-        }
+        // SAFETY: ring 0, fatal NPT root alloc failure -> cold reset (HV-12).
+        unsafe { svm::platform_reset_cf9() };
     };
-    if map_identity_range(&mut pool, npt_root, 0, 0x1_0000_0000, GUEST_RAM_FLAGS).is_err() {
-        draw_status_bar(st.gop_fb, 0x00EF_4444, 5);
-        // SAFETY: ring 0, fatal NPT init failure -> cold reset (HV-12).
-        unsafe { svm::platform_reset_cf9() };
-    }
-
-    // HV-02: protect hypervisor backing pages and AMD FCH MMIO in REAL mode.
-    let mut hv_protected = ProtectedRanges::new();
-    let mut prot_ok = true;
-    prot_ok &= hv_protected.add(st.hsave_pa, PAGE_SIZE);
-    prot_ok &= hv_protected.add(st.host_vmcb_pa, PAGE_SIZE);
-    prot_ok &= hv_protected.add(st.vmcb1_pa, PAGE_SIZE);
-    prot_ok &= hv_protected.add(st.iopm_pa, 3 * PAGE_SIZE);
-    prot_ok &= hv_protected.add(st.msrpm_pa, 2 * PAGE_SIZE);
-    prot_ok &= hv_protected.add(st.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
-    prot_ok &= hv_protected.add(0xFED8_0000, 0x2000);
-    if !prot_ok {
-        // SAFETY: ring 0, fail-closed reset on ProtectedRanges overflow.
-        unsafe { svm::platform_reset_cf9() };
+    let mut addr = 0u64;
+    while addr < 0x1_0000_0000 {
+        if !hv_protected.overlaps(addr, 0x20_0000)
+            && map_identity_range(&mut pool, npt_root, addr, 0x20_0000, GUEST_RAM_FLAGS).is_err()
+        {
+            draw_status_bar(st.gop_fb, 0x00EF_4444, 5);
+            // SAFETY: ring 0, fatal NPT init failure -> cold reset (HV-12).
+            unsafe { svm::platform_reset_cf9() };
+        }
+        addr += 0x20_0000;
     }
 
     let host = unsafe { svm::capture_host_state() };
@@ -2904,10 +3011,19 @@ fn install_exit_boot_services_hook(pages: &BackingPages) -> bool {
             hsave_pa: pages.hsave_pa,
             host_vmcb_pa: pages.host_vmcb_pa,
             vmcb1_pa: pages.vmcb1_pa,
+            per_cpu_base_pa: pages.per_cpu_base_pa,
+            per_cpu_bytes: pages.per_cpu_bytes,
             iopm_pa: pages.iopm_pa,
             msrpm_pa: pages.msrpm_pa,
             npt_pool_pa: pages.npt_pool_pa,
             hv_stack_top_pa: pages.hv_stack_top_pa,
+            hv_stack_base_pa: pages.hv_stack_base_pa,
+            hv_stack_bytes: pages.hv_stack_bytes,
+            host_tables_pa: pages.host_tables_pa,
+            host_tables_bytes: pages.host_tables_bytes,
+            ist1_stack_top_pa: pages.ist1_stack_top_pa,
+            hv_image_base_pa: pages.hv_image_base_pa,
+            hv_image_bytes: pages.hv_image_bytes,
             gop_fb: pages.gop_fb,
         };
         let orig = (*bs).exit_boot_services as *mut core::ffi::c_void;
