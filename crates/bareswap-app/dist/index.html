@@ -617,6 +617,8 @@
           card.innerHTML =
             '<div class="section-title">Slot ' + p.id + '</div>' +
             '<div class="field-row"><label>OS Name</label><input type="text" id="name-' + idx + '" /></div>' +
+            '<div class="field-row"><label>OS Family</label><select id="fam-' + idx + '">' +
+            '<option value="windows">Windows</option><option value="linux">Linux</option></select></div>' +
             '<div class="field-row"><label>EFI Path</label><input type="text" id="efi-' + idx + '" /></div>' +
             '<div class="field-row"><label>RAM Quota</label>' +
             '<input type="range" min="4" max="64" step="2" id="ram-' + idx + '" value="' + gib + '" />' +
@@ -624,6 +626,7 @@
             '<div class="field-row"><label>GPU PCIe BDF</label><input type="text" placeholder="01:00.0" id="gpu-' + idx + '" /></div>' +
             '<div class="field-row"><label>Partitions (PARTUUID)</label><input type="text" placeholder="comma-separated GUIDs" id="parts-' + idx + '" /></div>';
           card.querySelector('#name-' + idx).value = p.name;
+          card.querySelector('#fam-' + idx).value = p.os_family || (idx === 0 ? 'windows' : 'linux');
           card.querySelector('#efi-' + idx).value = p.efi_path;
           card.querySelector('#gpu-' + idx).value = p.gpu_pcie || '';
           card.querySelector('#parts-' + idx).value = (p.partitions || []).join(', ');
@@ -639,6 +642,7 @@
         const next = structuredClone(cachedConfig);
         next.profiles.forEach((p, idx) => {
           p.name = document.getElementById('name-' + idx).value.trim();
+          p.os_family = document.getElementById('fam-' + idx).value;
           p.efi_path = document.getElementById('efi-' + idx).value.trim();
           p.ram_quota = Number(document.getElementById('ram-' + idx).value) * GIB;
           const gpuRaw = document.getElementById('gpu-' + idx).value.trim();
@@ -664,7 +668,7 @@
 
       async function executeSwap(targetId) {
         try {
-          const r = await invoke('request_swap', { targetOs: targetId });
+          const r = await invoke('request_swap', { targetOs: targetId, confirmed: true });
           showHint('Swap: ' + r);
         } catch (e) {
           showHint(String(e));
@@ -721,6 +725,7 @@
           esp_boot_logging: document.getElementById('sw-esplog').checked,
           pre_swap_sync: document.getElementById('sw-sync').checked,
           bitlocker_recovery_key_backed_up: document.getElementById('sw-bitlocker').checked,
+          chainload_under_hv: Boolean(cachedConfig.protection?.chainload_under_hv),
           esp_mirror_path: cachedConfig.protection?.esp_mirror_path || null,
         };
         try {

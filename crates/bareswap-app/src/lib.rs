@@ -34,6 +34,8 @@ pub struct AppState {
     client: Mutex<Box<dyn HvClient + Send>>,
     config: Mutex<ProfileConfig>,
     config_path: Mutex<Option<PathBuf>>,
+    /// Non-empty when an existing `profiles.json` on disk failed to load/validate (APP-14).
+    config_load_error: Mutex<Option<String>>,
 }
 
 impl Default for AppState {
@@ -42,6 +44,7 @@ impl Default for AppState {
             client: Mutex::new(auto_client()),
             config: Mutex::new(ProfileConfig::default_demo()),
             config_path: Mutex::new(None),
+            config_load_error: Mutex::new(None),
         }
     }
 }
@@ -87,14 +90,14 @@ fn apply_config(store: &mut ProfileConfig, next: ProfileConfig) -> Result<Confli
     Ok(report)
 }
 
-/// Build a JSON [`DiagnosticsBundle`] snapshot.
+/// Build a JSON [`DiagnosticsBundle`] snapshot (APP-03: propagates validation error).
 fn build_diagnostics_json(
     client: &mut dyn HvClient,
     platform: &dyn PlatformOps,
     config: &ProfileConfig,
 ) -> Result<String, String> {
     let status = build_status(client, platform, config);
-    let conflicts = config.validate_all().unwrap_or_default();
+    let conflicts = config.validate_all().map_err(|e| e.to_string())?;
     let bundle = DiagnosticsBundle {
         agent_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: bareswap_agent::protocol::PROTOCOL_VERSION,
@@ -151,6 +154,9 @@ fn save_config(
     }
     let mut store = state.config.lock().map_err(|e| e.to_string())?;
     *store = config;
+    if let Ok(mut load_err) = state.config_load_error.lock() {
+        *load_err = None;
+    }
     Ok(report)
 }
 
@@ -218,9 +224,13 @@ fn resolve_os_family(explicit: Option<OsFamily>, efi_path: &str) -> OsFamily {
 }
 
 /// Build a live [`SafetyReport`] from the active config and host probes.
-fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> SafetyReport {
+fn build_safety_report(
+    platform: &dyn PlatformOps,
+    config: &ProfileConfig,
+    load_error: Option<String>,
+) -> SafetyReport {
     let (conflicts, config_validation_error) = match config.validate_all() {
-        Ok(c) => (c, None),
+        Ok(c) => (c, load_error),
         Err(e) => (ConflictReport::default(), Some(e.to_string())),
     };
     let slot1_os = config.profiles.first().map_or(OsFamily::Windows, |p| {
@@ -243,7 +253,7 @@ fn build_safety_report(platform: &dyn PlatformOps, config: &ProfileConfig) -> Sa
         esp_mounted_rw_in_linux: platform.esp_mounted_rw_in_linux(),
         shared_gpu_bdf: conflicts.shared_gpu,
         shared_nvme_bdf: None,
-        boot_guard_fail_count: 0,
+        boot_guard_fail_count: platform.boot_guard_fail_count().unwrap_or(0),
         boot_guard_max_failures: config.protection.boot_guard_max_failures,
         esp_free_bytes: None,
         config_validation_error,
@@ -268,8 +278,19 @@ fn resolve_event_log(state: &AppState) -> Option<SwapEventLog> {
 #[tauri::command]
 fn get_safety_audit(state: tauri::State<AppState>) -> Result<SafetyReport, String> {
     let config = state.config.lock().map_err(|e| e.to_string())?;
+    let load_err = state.config_load_error.lock().ok().and_then(|g| g.clone());
     let platform = CurrentPlatform::default();
-    Ok(build_safety_report(&platform, &config))
+    Ok(build_safety_report(&platform, &config, load_err))
+}
+
+/// Confirm a healthy OS boot and reset Boot Guard NVRAM failure counter (NEW-03).
+#[tauri::command]
+fn confirm_boot_healthy() -> Result<String, String> {
+    let platform = CurrentPlatform::default();
+    platform
+        .confirm_healthy_boot()
+        .map(|()| "Boot Guard confirmed healthy (fail_count reset).".into())
+        .map_err(|e| format!("Failed to confirm Boot Guard state: {e}"))
 }
 
 /// Return recent swap/boot events from `swap-events.jsonl`.
@@ -326,20 +347,29 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
     Ok(None)
 }
 
-/// Request a swap to `target_os` after verifying the pre-swap safety audit,
-/// target slot validity, and flushing filesystems (APP-05).
+/// Request a swap to `target_os` after verifying confirmation, the pre-swap
+/// safety audit, target slot validity, and flushing filesystems (APP-05).
 #[tauri::command]
-fn request_swap(state: tauri::State<AppState>, target_os: u32) -> Result<String, String> {
+fn request_swap(
+    state: tauri::State<AppState>,
+    target_os: u32,
+    confirmed: Option<bool>,
+) -> Result<String, String> {
     let platform = CurrentPlatform::default();
-    let (report, target_exists, pre_swap_sync) = {
+    let load_err = state.config_load_error.lock().ok().and_then(|g| g.clone());
+    let (report, target_exists, pre_swap_sync, require_confirm) = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         let exists = config.profiles.iter().any(|p| p.id == target_os);
         (
-            build_safety_report(&platform, &config),
+            build_safety_report(&platform, &config, load_err),
             exists,
             config.protection.pre_swap_sync,
+            config.protection.confirm_before_swap,
         )
     };
+    if require_confirm && confirmed != Some(true) {
+        return Err("Swap confirmation required (confirm_before_swap is enabled)".into());
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
@@ -412,20 +442,37 @@ pub fn run() {
             export_diagnostics,
             preview_install_plan,
             get_safety_audit,
+            confirm_boot_healthy,
             get_swap_events,
             get_esp_boot_log,
             request_swap
         ])
         .setup(|app| {
-            // Load persisted profiles from app config dir if present.
+            // Load persisted profiles from app config dir if present (APP-14: never silently
+            // discard a corrupt config — record the error so safety audit blocks swap).
             if let Ok(dir) = app.path().app_config_dir() {
                 let path = dir.join("profiles.json");
                 let state = app.state::<AppState>();
-                if let Ok(loaded) = ProfileConfig::load_from_file(&path)
-                    && loaded.validate_all().is_ok()
-                    && let Ok(mut cfg) = state.config.lock()
-                {
-                    *cfg = loaded;
+                if path.exists() {
+                    match ProfileConfig::load_from_file(&path) {
+                        Ok(loaded) => match loaded.validate_all() {
+                            Ok(_) => {
+                                if let Ok(mut cfg) = state.config.lock() {
+                                    *cfg = loaded;
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut le) = state.config_load_error.lock() {
+                                    *le = Some(format!("Invalid profiles.json: {err}"));
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            if let Ok(mut le) = state.config_load_error.lock() {
+                                *le = Some(format!("Corrupt profiles.json: {err}"));
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut cp) = state.config_path.lock() {
                     *cp = Some(path);

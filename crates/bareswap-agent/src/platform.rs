@@ -69,6 +69,17 @@ pub trait PlatformOps {
     fn esp_mounted_rw_in_linux(&self) -> bool {
         false
     }
+
+    /// Read current `BareSwapBootState.fail_count` from UEFI NVRAM if installed (NEW-03).
+    fn boot_guard_fail_count(&self) -> Option<u8> {
+        None
+    }
+
+    /// Confirm a healthy OS boot by resetting `BareSwapBootState` (`fail_count = 0`,
+    /// clearing `TRIAL_BOOT`/`LAST_ROLLBACK`/`BYPASS_LOCKED`, NEW-03).
+    fn confirm_healthy_boot(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::NotImplemented)
+    }
 }
 
 /// Linux `efivarfs` path for the UEFI `BootNext` variable (EFI_GLOBAL_VARIABLE).
@@ -300,12 +311,19 @@ impl PlatformOps for Windows {
     fn enter_sleep_s3(&self) -> Result<(), PlatformError> {
         #[cfg(windows)]
         {
-            let (bin, args) = windows_s3_sleep_command();
-            let status = std::process::Command::new(win_system32(bin))
-                .args(args)
-                .status()
-                .map_err(|_| PlatformError::Io)?;
-            if status.success() {
+            // APP-11: call Win32 `SetSuspendState(Hibernate=0, Force=1, WakeupEventsDisabled=0)`
+            // directly via `powrprof.dll` FFI instead of spawning `rundll32.exe`.
+            #[link(name = "powrprof")]
+            unsafe extern "system" {
+                fn SetSuspendState(
+                    b_hibernate: u8,
+                    b_force: u8,
+                    b_wakeup_events_disabled: u8,
+                ) -> u8;
+            }
+            // SAFETY: Win32 FFI call with plain boolean arguments.
+            let ok = unsafe { SetSuspendState(0, 1, 0) };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(PlatformError::PermissionDenied)
