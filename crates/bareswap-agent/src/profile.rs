@@ -87,19 +87,33 @@ pub(crate) fn is_valid_pcie_bdf(s: &str) -> bool {
     parse_pcie_bdf(s).is_some()
 }
 
+/// Validate canonical GPT `PARTUUID` format (`8-4-4-4-12` ASCII hex, optional `{...}`, APP-07).
+fn is_valid_partuuid(raw: &str) -> bool {
+    let s = canonical_partition_id(raw);
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 impl OsProfile {
-    /// Validate profile invariants (spec §1).
-    ///
-    /// Checks:
-    /// * `id != 0` (slot 0 is reserved),
-    /// * non-empty `name` and `efi_path`,
-    /// * `ram_quota > 0`,
-    /// * valid `gpu_pcie` BDF format when present.
+    /// Validate profile invariants (spec §1, APP-06, APP-07).
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.id == 0 {
             return Err(ProfileError::ZeroId);
         }
-        if self.name.trim().is_empty() {
+        let name = self.name.trim();
+        if name.is_empty() || name.len() > 64 {
             return Err(ProfileError::EmptyName);
         }
         let efi = self.efi_path.trim();
@@ -119,6 +133,22 @@ impl OsProfile {
             && !is_valid_pcie_bdf(gpu)
         {
             return Err(ProfileError::InvalidGpuPcie);
+        }
+        if self.partitions.len() > 16 || !self.partitions.iter().all(|p| is_valid_partuuid(p)) {
+            return Err(ProfileError::InvalidPartitionId);
+        }
+        // APP-06: reject explicit contradiction between `os_family` and `efi_path`.
+        let lower_efi = efi.to_ascii_lowercase();
+        if let Some(family) = self.os_family {
+            let looks_win = lower_efi.contains("microsoft") || lower_efi.contains("bootmgfw");
+            let looks_linux = lower_efi.contains("vmlinuz")
+                || lower_efi.contains("grub")
+                || lower_efi.contains("systemd-boot");
+            if (family == OsFamily::Linux && looks_win)
+                || (family == OsFamily::Windows && looks_linux)
+            {
+                return Err(ProfileError::OsFamilyMismatch);
+            }
         }
         Ok(())
     }
@@ -162,16 +192,22 @@ pub enum ProfileError {
     ZeroQuota,
     /// `gpu_pcie` is not a valid `BB:DD.F` or `DDDD:BB:DD.F` address.
     InvalidGpuPcie,
+    /// Partition list exceeds 16 entries or contains a non-GUID identifier (APP-07).
+    InvalidPartitionId,
+    /// Explicit `os_family` contradicts `efi_path` (APP-06).
+    OsFamilyMismatch,
 }
 
 impl core::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Self::ZeroId => "slot id must be non-zero",
-            Self::EmptyName => "OS name must not be empty",
+            Self::EmptyName => "OS name must be 1..=64 bytes",
             Self::EmptyEfiPath => "EFI loader path must not be empty",
             Self::ZeroQuota => "RAM quota must be positive",
             Self::InvalidGpuPcie => "GPU PCIe address must be BB:DD.F or DDDD:BB:DD.F",
+            Self::InvalidPartitionId => "partitions must be <= 16 canonical GPT PARTUUIDs",
+            Self::OsFamilyMismatch => "explicit os_family contradicts efi_path",
         };
         f.write_str(msg)
     }

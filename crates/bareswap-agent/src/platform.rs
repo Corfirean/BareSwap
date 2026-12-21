@@ -211,6 +211,48 @@ fn win_system32(exe: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(root).join("System32").join(exe)
 }
 
+/// Resolve Windows PowerShell via full `%SystemRoot%\System32` path (APP-09).
+#[cfg(windows)]
+fn win_powershell() -> std::path::PathBuf {
+    win_system32(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Query language-independent Windows `SYSTEM_POWER_CAPABILITIES` via
+/// `CallNtPowerInformation(SystemPowerCapabilities = 4)` (APP-02).
+///
+/// Returns `(system_s3, hiber_file_present)`.
+#[cfg(windows)]
+fn query_win_power_capabilities() -> Option<(bool, bool)> {
+    #[link(name = "powrprof")]
+    unsafe extern "system" {
+        fn CallNtPowerInformation(
+            information_level: i32,
+            input_buffer: *const core::ffi::c_void,
+            input_buffer_length: u32,
+            output_buffer: *mut core::ffi::c_void,
+            output_buffer_length: u32,
+        ) -> i32;
+    }
+    // `SYSTEM_POWER_CAPABILITIES` is 76 bytes on x86_64 Windows:
+    // offset 5 = SystemS3 (BOOLEAN), offset 8 = HiberFilePresent (BOOLEAN).
+    let mut buf = [0u8; 76];
+    // SAFETY: `buf` is a 76-byte writable output buffer matching `SYSTEM_POWER_CAPABILITIES`.
+    let status = unsafe {
+        CallNtPowerInformation(
+            4, // SystemPowerCapabilities
+            core::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if status == 0 {
+        Some((buf[5] != 0, buf[8] != 0))
+    } else {
+        None
+    }
+}
+
 /// Pure command specification for Windows S3 sleep entry (`SetSuspendState`).
 #[must_use]
 pub const fn windows_s3_sleep_command() -> (&'static str, &'static [&'static str]) {
@@ -298,13 +340,14 @@ impl PlatformOps for Windows {
     fn sync_filesystems(&self) -> Result<(), PlatformError> {
         #[cfg(windows)]
         {
-            // Flush mounted fixed-drive write caches via PowerShell Storage cmdlet.
-            let status = std::process::Command::new("powershell.exe")
+            // APP-05 & APP-09: full System32 PowerShell path + `-ErrorAction Stop`
+            // so any volume flush failure surfaces instead of being silently ignored.
+            let status = std::process::Command::new(win_powershell())
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue }",
+                    "$ErrorActionPreference='Stop'; Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction Stop }",
                 ])
                 .status()
                 .map_err(|_| PlatformError::Io)?;
@@ -323,7 +366,9 @@ impl PlatformOps for Windows {
     fn hibernation_enabled(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new(win_system32("reg.exe"))
+            // APP-02: query registry first, fall back to CallNtPowerInformation
+            // `HiberFilePresent` if the key is absent (works on all Windows locales).
+            if let Ok(output) = std::process::Command::new(win_system32("reg.exe"))
                 .args([
                     "query",
                     r"HKLM\SYSTEM\CurrentControlSet\Control\Power",
@@ -331,11 +376,15 @@ impl PlatformOps for Windows {
                     "HibernateEnabled",
                 ])
                 .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
+                && output.status.success()
+                && let Some(val) = parse_reg_dword_bool(
+                    &String::from_utf8_lossy(&output.stdout),
+                    "HibernateEnabled",
+                )
+            {
+                return Some(val);
             }
-            parse_reg_dword_bool(&String::from_utf8_lossy(&output.stdout), "HibernateEnabled")
+            query_win_power_capabilities().map(|(_, hiber_file)| hiber_file)
         }
         #[cfg(not(windows))]
         {
@@ -346,6 +395,24 @@ impl PlatformOps for Windows {
     fn bitlocker_active(&self) -> Option<bool> {
         #[cfg(windows)]
         {
+            // APP-02: language-independent CIM/WMI numeric ProtectionStatus
+            // (0 = Off, 1 = On, 2 = Unknown); works on Russian and all Windows locales.
+            if let Ok(output) = std::process::Command::new(win_powershell())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-CimInstance -Namespace 'Root\\CIMV2\\Security\\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='C:'\" -ErrorAction Stop).ProtectionStatus",
+                ])
+                .output()
+                && output.status.success()
+            {
+                match String::from_utf8_lossy(&output.stdout).trim() {
+                    "0" => return Some(false),
+                    "1" => return Some(true),
+                    _ => {}
+                }
+            }
             let output = std::process::Command::new(win_system32("manage-bde.exe"))
                 .args(["-status", "C:"])
                 .output()
@@ -364,6 +431,10 @@ impl PlatformOps for Windows {
     fn s3_sleep_supported(&self) -> Option<bool> {
         #[cfg(windows)]
         {
+            // APP-02: language-independent Win32 CallNtPowerInformation first.
+            if let Some((s3, _)) = query_win_power_capabilities() {
+                return Some(s3);
+            }
             let output = std::process::Command::new(win_system32("powercfg.exe"))
                 .arg("/a")
                 .output()
@@ -409,7 +480,7 @@ impl PlatformOps for Linux {
     fn reboot_to_firmware(&self) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            let status = std::process::Command::new("systemctl")
+            let status = std::process::Command::new("/usr/bin/systemctl")
                 .args(["reboot", "--firmware-setup"])
                 .status()
                 .map_err(|_| PlatformError::Io)?;

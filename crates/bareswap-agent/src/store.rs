@@ -59,6 +59,9 @@ pub struct ProtectionConfig {
     pub pre_swap_sync: bool,
     /// User acknowledged BitLocker recovery key backup.
     pub bitlocker_recovery_key_backed_up: bool,
+    /// Experimental: preserve `chainload_under_hv` across UI saves (BOOT-07).
+    #[serde(default)]
+    pub chainload_under_hv: bool,
     /// Optional path to mirror read-only `config.json` onto ESP/USB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub esp_mirror_path: Option<String>,
@@ -76,6 +79,7 @@ impl Default for ProtectionConfig {
             esp_boot_logging: true,
             pre_swap_sync: true,
             bitlocker_recovery_key_backed_up: false,
+            chainload_under_hv: false,
             esp_mirror_path: None,
         }
     }
@@ -108,6 +112,50 @@ impl ConflictReport {
     pub fn is_clean(&self) -> bool {
         self.shared_partitions.is_empty() && self.shared_gpu.is_none()
     }
+}
+
+/// Validate an optional ESP mirror path (APP-08).
+///
+/// Rejects UNC paths (both `\\host\share` and `//host/share`), device prefixes,
+/// NUL bytes, parent directory traversal (`..`), and any path that does not end
+/// with `EFI/BARESWAP/config.json` (ASCII case-insensitive).
+#[must_use]
+pub fn is_safe_esp_mirror_path(raw: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('\0')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\??\")
+    {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let mut normals: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(_) => {}
+                _ => return false,
+            },
+            Component::ParentDir => return false,
+            Component::Normal(s) => {
+                let Some(s_str) = s.to_str() else {
+                    return false;
+                };
+                normals.push(s_str);
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    let n = normals.len();
+    n >= 3
+        && normals[n - 3].eq_ignore_ascii_case("efi")
+        && normals[n - 2].eq_ignore_ascii_case("bareswap")
+        && normals[n - 1].eq_ignore_ascii_case("config.json")
 }
 
 /// Validation errors for [`ProfileConfig`].
@@ -191,7 +239,9 @@ impl ProfileConfig {
         }
         if let Some(mirror) = self.protection.esp_mirror_path.as_deref() {
             let trimmed = mirror.trim();
-            if trimmed.starts_with(r"\\") || trimmed.contains("..") || trimmed.contains('\0') {
+            // APP-08: reject UNC (both \\host and //host), device prefixes, parent traversal,
+            // and any path not ending with `EFI/BARESWAP/config.json`.
+            if !is_safe_esp_mirror_path(trimmed) {
                 return Err(ConfigError::InvalidProtectionConfig);
             }
         }
@@ -250,6 +300,13 @@ impl ProfileConfig {
         let json = self
             .to_json()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // BOOT-07: keep config within UEFI reader's 16 KiB limit.
+        if json.len() > 16_384 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serialized config exceeds 16 KiB UEFI limit",
+            ));
+        }
         let tmp = path.with_extension("json.tmp");
         {
             use std::io::Write as _;
@@ -361,8 +418,8 @@ mod tests {
             let c = ProfileConfig {
                 version: CONFIG_SCHEMA_VERSION,
                 profiles: vec![
-                    sample_profile(1, "Win", Some(a), "a"),
-                    sample_profile(2, "Lin", Some(b), "b"),
+                    sample_profile(1, "Win", Some(a), "11111111-1111-1111-1111-111111111111"),
+                    sample_profile(2, "Lin", Some(b), "22222222-2222-2222-2222-222222222222"),
                 ],
                 protection: ProtectionConfig::default(),
             };
@@ -392,8 +449,8 @@ mod tests {
         let dup = ProfileConfig {
             version: CONFIG_SCHEMA_VERSION,
             profiles: vec![
-                sample_profile(1, "A", None, "a"),
-                sample_profile(1, "B", None, "b"),
+                sample_profile(1, "A", None, "11111111-1111-1111-1111-111111111111"),
+                sample_profile(1, "B", None, "22222222-2222-2222-2222-222222222222"),
             ],
             protection: ProtectionConfig::default(),
         };
@@ -402,9 +459,9 @@ mod tests {
         let too_many = ProfileConfig {
             version: CONFIG_SCHEMA_VERSION,
             profiles: vec![
-                sample_profile(1, "A", None, "a"),
-                sample_profile(2, "B", None, "b"),
-                sample_profile(3, "C", None, "c"),
+                sample_profile(1, "A", None, "11111111-1111-1111-1111-111111111111"),
+                sample_profile(2, "B", None, "22222222-2222-2222-2222-222222222222"),
+                sample_profile(3, "C", None, "33333333-3333-3333-3333-333333333333"),
             ],
             protection: ProtectionConfig::default(),
         };
@@ -434,5 +491,21 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn esp_mirror_path_rejects_unc_and_arbitrary_paths() {
+        // APP-08: reject forward-slash UNC, backslash UNC, traversal, and non-ESP paths.
+        assert!(!is_safe_esp_mirror_path("//evil/share/config.json"));
+        assert!(!is_safe_esp_mirror_path(
+            r"\\evil\share\EFI\BARESWAP\config.json"
+        ));
+        assert!(!is_safe_esp_mirror_path(r"C:\Windows\System32\cmd.exe"));
+        assert!(!is_safe_esp_mirror_path(r"S:\EFI\BARESWAP\..\config.json"));
+        // Valid ESP mirror paths pass.
+        assert!(is_safe_esp_mirror_path(r"S:\EFI\BARESWAP\config.json"));
+        assert!(is_safe_esp_mirror_path(
+            "/boot/efi/EFI/BARESWAP/config.json"
+        ));
     }
 }

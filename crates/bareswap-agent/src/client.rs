@@ -77,6 +77,7 @@ pub trait MailboxTransport {
 pub struct MailboxClient<T: MailboxTransport> {
     transport: T,
     next_seq: u32,
+    seq_synced: bool,
 }
 
 impl<T: MailboxTransport> MailboxClient<T> {
@@ -86,6 +87,7 @@ impl<T: MailboxTransport> MailboxClient<T> {
         Self {
             transport,
             next_seq: 1,
+            seq_synced: false,
         }
     }
 
@@ -110,8 +112,12 @@ impl<T: MailboxTransport> MailboxClient<T> {
         let hdr = self.read_header()?;
         if hdr.heartbeat_seq != 0 {
             let next = hdr.heartbeat_seq.wrapping_add(1);
-            self.next_seq = if next == 0 { 1 } else { next };
+            let candidate = if next == 0 { 1 } else { next };
+            if candidate > self.next_seq {
+                self.next_seq = candidate;
+            }
         }
+        self.seq_synced = true;
         Ok(())
     }
 
@@ -125,6 +131,11 @@ impl<T: MailboxTransport> MailboxClient<T> {
     }
 
     fn send(&mut self, hypercall: u32, target_slot: u32) -> Result<HvStatus, ClientError> {
+        // HV-15: sync sequence counter before the first hypercall (not just heartbeat)
+        // so calling status() after an agent restart never causes stale-seq rollbacks.
+        if !self.seq_synced {
+            let _ = self.sync_seq_from_header();
+        }
         let seq = self.alloc_seq();
         let req = self.build_request(hypercall, target_slot, seq);
         let resp = self.transport.call(&req)?;
@@ -146,9 +157,6 @@ impl<T: MailboxTransport> HvClient for MailboxClient<T> {
     }
 
     fn heartbeat(&mut self) -> Result<(), ClientError> {
-        if self.next_seq == 1 {
-            let _ = self.sync_seq_from_header();
-        }
         match self.send(HYPERCALL_HEARTBEAT, SLOT_NONE)? {
             HvStatus::Ok => Ok(()),
             _ => Err(ClientError::Transport),

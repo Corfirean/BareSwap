@@ -68,8 +68,12 @@ pub struct InstallPlan {
     pub warnings: Vec<String>,
     /// Backup snapshot to save before modifying `BootOrder`.
     pub backup: BootBackup,
-    /// Ordered steps that installation would execute.
+    /// Phase 1 steps: backup, copy EFI, initialize Boot Guard, create entry, and
+    /// schedule one-shot `BootNext` trial boot (does NOT alter `BootOrder`, APP-10).
     pub steps: Vec<InstallStep>,
+    /// Phase 2 steps executed ONLY after the one-shot `BootNext` trial boot succeeds
+    /// and the guest agent confirms healthy boot (APP-10).
+    pub post_trial_steps: Vec<InstallStep>,
 }
 
 /// Complete rollback / uninstall plan derived from a saved [`BootBackup`].
@@ -79,6 +83,8 @@ pub struct UninstallPlan {
     pub restore_boot_order: Vec<u16>,
     /// BareSwap `Boot####` entry to delete, if one was created.
     pub delete_boot_id: Option<u16>,
+    /// Delete the `BareSwapBootState` NVRAM variable on uninstall (APP-10).
+    pub delete_boot_guard_state: bool,
     /// ESP file to remove.
     pub remove_efi_path: String,
 }
@@ -155,14 +161,15 @@ pub fn plan_install(
             efi_path: BARESWAP_ESP_PATH.into(),
         },
         InstallStep::SetBootNext { boot_id },
-        InstallStep::PrependBootOrder { new_order },
     ];
+    let post_trial_steps = vec![InstallStep::PrependBootOrder { new_order }];
 
     Ok(InstallPlan {
         ready: warnings.is_empty(),
         warnings,
         backup,
         steps,
+        post_trial_steps,
     })
 }
 
@@ -187,6 +194,7 @@ pub fn plan_uninstall(backup: &BootBackup, current_boot_order: &[u16]) -> Uninst
     UninstallPlan {
         restore_boot_order,
         delete_boot_id: backup.created_boot_id,
+        delete_boot_guard_state: true,
         remove_efi_path: BARESWAP_ESP_PATH.into(),
     }
 }
@@ -211,7 +219,8 @@ mod tests {
         assert!(plan.warnings.is_empty());
         assert_eq!(plan.backup.created_boot_id, Some(0x0003));
         assert_eq!(plan.backup.original_boot_order, vec![0x0001, 0x0002]);
-        assert_eq!(plan.steps.len(), 6);
+        assert_eq!(plan.steps.len(), 5);
+        assert_eq!(plan.post_trial_steps.len(), 1);
         assert!(matches!(
             plan.steps[2],
             InstallStep::CreateBootGuardState { max_failures: 2 }
@@ -220,10 +229,15 @@ mod tests {
             plan.steps[4],
             InstallStep::SetBootNext { boot_id: 0x0003 }
         ));
+        assert!(matches!(
+            plan.post_trial_steps[0],
+            InstallStep::PrependBootOrder { .. }
+        ));
 
         // Uninstall removes only BareSwap's id while keeping newly added OS entries (0x0004).
         let uninstall = plan_uninstall(&plan.backup, &[0x0003, 0x0001, 0x0004, 0x0002]);
         assert_eq!(uninstall.delete_boot_id, Some(0x0003));
+        assert!(uninstall.delete_boot_guard_state);
         assert_eq!(uninstall.restore_boot_order, vec![0x0001, 0x0004, 0x0002]);
     }
 

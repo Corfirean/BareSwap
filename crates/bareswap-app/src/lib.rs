@@ -133,20 +133,21 @@ fn save_config(
     config: ProfileConfig,
 ) -> Result<ConflictReport, String> {
     let report = config.validate_all().map_err(|e| e.to_string())?;
-    // APP-14: persist to disk BEFORE mutating in-memory state.
-    if let Ok(path_guard) = state.config_path.lock()
-        && let Some(path) = path_guard.as_deref()
-    {
-        config
-            .save_to_file_atomic(path)
-            .map_err(|e| format!("failed to persist config: {e}"))?;
-    }
+    // NEW-06 & APP-14: write optional ESP mirror first so a mirror failure
+    // never leaves the primary config file and in-memory state out of sync.
     if let Some(mirror) = config.protection.esp_mirror_path.as_deref()
         && !mirror.trim().is_empty()
     {
         config
             .save_to_file_atomic(std::path::Path::new(mirror))
             .map_err(|e| format!("failed to mirror config to ESP: {e}"))?;
+    }
+    if let Ok(path_guard) = state.config_path.lock()
+        && let Some(path) = path_guard.as_deref()
+    {
+        config
+            .save_to_file_atomic(path)
+            .map_err(|e| format!("failed to persist config: {e}"))?;
     }
     let mut store = state.config.lock().map_err(|e| e.to_string())?;
     *store = config;
