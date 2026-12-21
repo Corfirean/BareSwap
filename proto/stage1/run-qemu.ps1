@@ -82,9 +82,12 @@ if ($Kvm) {
     $WslNvram = Convert-ToWslPath $Nvram
     $WslEsp = Convert-ToWslPath $EspImg
     $KvmCpu = if ($Cpu) { $Cpu } else { 'host' }
+    if ($KvmCpu -notmatch '^[A-Za-z0-9_.,+=-]+$') {
+        throw "Invalid -Cpu value '$KvmCpu' (CI-03)"
+    }
     $DisplayFlag = if ($Gui) { '-serial mon:stdio' } else { '-nographic' }
 
-    $QemuCmdLine = "qemu-system-x86_64 -enable-kvm -machine q35 -m 256M -cpu $KvmCpu " +
+    $QemuCmdLine = "qemu-system-x86_64 -enable-kvm -machine q35 -m 256M -cpu '$KvmCpu' " +
         "-drive if=pflash,format=raw,readonly=on,file='$WslCode' " +
         "-drive if=pflash,format=raw,file='$WslNvram' " +
         "-drive format=raw,file='$WslEsp' " +

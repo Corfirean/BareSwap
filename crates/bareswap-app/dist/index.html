@@ -492,6 +492,7 @@
       <div id="event-log" class="log-box" style="height:96px">No swap or boot events recorded yet.</div>
       <div class="actions">
         <button id="btn-refresh-safety" class="secondary">Refresh</button>
+        <button id="btn-reset-guard" class="secondary">Reset Boot Guard</button>
         <button id="btn-copy-diag" class="secondary">Copy Diagnostics JSON</button>
       </div>
     </div>
@@ -887,6 +888,16 @@
       document.getElementById('btn-preview-install').addEventListener('click', previewInstall);
       document.getElementById('btn-apply-protection').addEventListener('click', saveProtectionPrefs);
       document.getElementById('btn-refresh-safety').addEventListener('click', loadSafety);
+      document.getElementById('btn-reset-guard').addEventListener('click', async () => {
+        if (!invoke) return;
+        try {
+          const msg = await invoke('confirm_boot_healthy');
+          showHint(msg);
+          await loadSafety();
+        } catch (e) {
+          showHint(String(e));
+        }
+      });
       document.getElementById('btn-copy-diag').addEventListener('click', copyDiagnostics);
 
       refresh();

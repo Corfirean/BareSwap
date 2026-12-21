@@ -86,6 +86,66 @@ pub trait PlatformOps {
 pub const EFIVARFS_BOOT_NEXT_PATH: &str =
     "/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
+/// Linux `efivarfs` path for `BareSwapBootState` (NEW-03).
+pub const EFIVARFS_BOOT_GUARD_PATH: &str =
+    "/sys/firmware/efi/efivars/BareSwapBootState-8b4a1e20-7c3f-4d9a-9e11-524153574150";
+
+/// Windows UEFI vendor GUID string for `BareSwapBootState` (NEW-03).
+pub const BARESWAP_VENDOR_GUID_WIN: &str = "{8B4A1E20-7C3F-4D9A-9E11-524153574150}";
+
+const BOOT_GUARD_MAGIC: u32 = 0x4253_4253;
+const BOOT_GUARD_VERSION: u16 = 1;
+const BOOT_GUARD_SIZE: usize = 16;
+
+const fn crc32_boot_guard(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
+/// Decode `fail_count` from a validated 16-byte `BareSwapBootState` NVRAM blob (NEW-03).
+#[must_use]
+pub fn decode_boot_guard_fail_count(raw: &[u8]) -> Option<u8> {
+    if raw.len() != BOOT_GUARD_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    let stored_crc = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    if magic != BOOT_GUARD_MAGIC
+        || ver != BOOT_GUARD_VERSION
+        || stored_crc != crc32_boot_guard(&raw[0..12])
+    {
+        return None;
+    }
+    Some(raw[6])
+}
+
+/// Reset `fail_count = 0` and clear `TRIAL_BOOT | LAST_ROLLBACK | BYPASS_LOCKED`
+/// (`0x000D`) on a validated 16-byte `BareSwapBootState` blob, recomputing CRC32 (NEW-03).
+#[must_use]
+pub fn reset_boot_guard_blob(raw: &[u8]) -> Option<[u8; BOOT_GUARD_SIZE]> {
+    decode_boot_guard_fail_count(raw)?;
+    let mut out = [0u8; BOOT_GUARD_SIZE];
+    out.copy_from_slice(raw);
+    out[6] = 0; // fail_count = 0
+    let flags = u16::from_le_bytes([out[8], out[9]]) & !0x000D;
+    out[8..10].copy_from_slice(&flags.to_le_bytes());
+    let sum = crc32_boot_guard(&out[0..12]);
+    out[12..16].copy_from_slice(&sum.to_le_bytes());
+    Some(out)
+}
+
 /// Standard UEFI variable attributes for `BootNext`:
 /// `NON_VOLATILE (0x1) | BOOTSERVICE_ACCESS (0x2) | RUNTIME_ACCESS (0x4)`.
 pub const EFI_VAR_ATTR_NV_BS_RT: u32 = 0x0000_0007;
@@ -467,6 +527,101 @@ impl PlatformOps for Windows {
             None
         }
     }
+
+    fn boot_guard_fail_count(&self) -> Option<u8> {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetFirmwareEnvironmentVariableW(
+                    lp_name: *const u16,
+                    lp_guid: *const u16,
+                    p_buffer: *mut core::ffi::c_void,
+                    n_size: u32,
+                ) -> u32;
+            }
+            let name: Vec<u16> = "BareSwapBootState\0".encode_utf16().collect();
+            let guid: Vec<u16> = format!("{BARESWAP_VENDOR_GUID_WIN}\0")
+                .encode_utf16()
+                .collect();
+            let mut buf = [0u8; BOOT_GUARD_SIZE];
+            // SAFETY: valid NUL-terminated UTF-16 strings and 16-byte output buffer.
+            let n = unsafe {
+                GetFirmwareEnvironmentVariableW(
+                    name.as_ptr(),
+                    guid.as_ptr(),
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if n as usize == BOOT_GUARD_SIZE {
+                decode_boot_guard_fail_count(&buf)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn confirm_healthy_boot(&self) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetFirmwareEnvironmentVariableW(
+                    lp_name: *const u16,
+                    lp_guid: *const u16,
+                    p_buffer: *mut core::ffi::c_void,
+                    n_size: u32,
+                ) -> u32;
+                fn SetFirmwareEnvironmentVariableW(
+                    lp_name: *const u16,
+                    lp_guid: *const u16,
+                    p_value: *const core::ffi::c_void,
+                    n_size: u32,
+                ) -> i32;
+            }
+            let name: Vec<u16> = "BareSwapBootState\0".encode_utf16().collect();
+            let guid: Vec<u16> = format!("{BARESWAP_VENDOR_GUID_WIN}\0")
+                .encode_utf16()
+                .collect();
+            let mut buf = [0u8; BOOT_GUARD_SIZE];
+            // SAFETY: valid NUL-terminated UTF-16 strings and 16-byte buffer.
+            let n = unsafe {
+                GetFirmwareEnvironmentVariableW(
+                    name.as_ptr(),
+                    guid.as_ptr(),
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if n as usize != BOOT_GUARD_SIZE {
+                return Err(PlatformError::Io);
+            }
+            let updated = reset_boot_guard_blob(&buf).ok_or(PlatformError::Io)?;
+            // SAFETY: valid NUL-terminated UTF-16 strings and 16-byte input buffer.
+            let ok = unsafe {
+                SetFirmwareEnvironmentVariableW(
+                    name.as_ptr(),
+                    guid.as_ptr(),
+                    updated.as_ptr().cast::<core::ffi::c_void>(),
+                    updated.len() as u32,
+                )
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(PlatformError::PermissionDenied)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PlatformError::NotImplemented)
+        }
+    }
 }
 
 /// Linux implementation (stage 4).
@@ -554,6 +709,47 @@ impl PlatformOps for Linux {
         #[cfg(not(target_os = "linux"))]
         {
             false
+        }
+    }
+
+    fn boot_guard_fail_count(&self) -> Option<u8> {
+        #[cfg(target_os = "linux")]
+        {
+            let raw = std::fs::read(EFIVARFS_BOOT_GUARD_PATH).ok()?;
+            if raw.len() == 4 + BOOT_GUARD_SIZE {
+                decode_boot_guard_fail_count(&raw[4..])
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn confirm_healthy_boot(&self) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            let raw = std::fs::read(EFIVARFS_BOOT_GUARD_PATH).map_err(|_| PlatformError::Io)?;
+            if raw.len() != 4 + BOOT_GUARD_SIZE {
+                return Err(PlatformError::Io);
+            }
+            let updated = reset_boot_guard_blob(&raw[4..]).ok_or(PlatformError::Io)?;
+            let mut payload = [0u8; 4 + BOOT_GUARD_SIZE];
+            payload[0..4].copy_from_slice(&EFI_VAR_ATTR_NV_BS_RT.to_le_bytes());
+            payload[4..].copy_from_slice(&updated);
+            std::fs::write(EFIVARFS_BOOT_GUARD_PATH, payload).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    PlatformError::PermissionDenied
+                } else {
+                    PlatformError::Io
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::NotImplemented)
         }
     }
 }
@@ -672,5 +868,27 @@ mod tests {
         assert_eq!(encoded, [0x07, 0x00, 0x00, 0x00, 0x03, 0x00]);
         assert_eq!(decode_efivarfs_boot_next(&encoded), Some(0x0003));
         assert_eq!(decode_efivarfs_boot_next(&[0u8; 4]), None);
+    }
+
+    #[test]
+    fn boot_guard_blob_decode_and_reset_roundtrip() {
+        let mut blob = [0u8; 16];
+        blob[0..4].copy_from_slice(&0x4253_4253u32.to_le_bytes());
+        blob[4..6].copy_from_slice(&1u16.to_le_bytes());
+        blob[6] = 2; // fail_count
+        blob[7] = 2; // max_failures
+        blob[8..10].copy_from_slice(&0x000Du16.to_le_bytes()); // TRIAL|ROLLBACK|LOCKED
+        let sum = crc32_boot_guard(&blob[0..12]);
+        blob[12..16].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(decode_boot_guard_fail_count(&blob), Some(2));
+        let reset = reset_boot_guard_blob(&blob).expect("valid reset");
+        assert_eq!(decode_boot_guard_fail_count(&reset), Some(0));
+        assert_eq!(u16::from_le_bytes([reset[8], reset[9]]), 0);
+
+        let mut corrupt = blob;
+        corrupt[15] ^= 0xFF;
+        assert_eq!(decode_boot_guard_fail_count(&corrupt), None);
+        assert_eq!(reset_boot_guard_blob(&corrupt), None);
     }
 }
