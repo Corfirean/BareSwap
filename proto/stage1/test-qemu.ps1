@@ -7,7 +7,9 @@
 param(
     [switch]$Linux,
     [int]$TimeoutSeconds = 30,
-    [string]$QemuBin = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+    [string]$QemuBin = "C:\Program Files\qemu\qemu-system-x86_64.exe",
+    # CI-03: record SHA-256 pins for OVMF / vmlinuz on the first run.
+    [switch]$TrustOnFirstUse
 )
 
 Set-StrictMode -Version Latest
@@ -38,6 +40,10 @@ if (-not (Test-Path $OvmfCode) -or -not (Test-Path $OvmfVarsSrc)) {
 
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
+. (Join-Path $PSScriptRoot "pinned-hashes.ps1")
+Assert-PinnedHash -Path $OvmfCode -TrustOnFirstUse:$TrustOnFirstUse
+Assert-PinnedHash -Path $OvmfVarsSrc -TrustOnFirstUse:$TrustOnFirstUse
+
 Write-Host "[1/4] Building bareswap-uefi (release, x86_64-unknown-uefi)..."
 Push-Location $RepoRoot
 try {
@@ -55,20 +61,26 @@ if (-not (Test-Path $MkEspExe) -or ((Get-Item $MkEspSrc).LastWriteTimeUtc -gt (G
 
 Write-Host "[2/4] Packing FAT16 ESP image..."
 Copy-Item $EfiSrc $EfiDst -Force
+# BOOT-02 / BOOT-08: the demos only run with an explicit opt-in in config.json.
+$ConfigPath = Join-Path $WorkDir "config.json"
+$linuxFlag = if ($Linux) { "true" } else { "false" }
+$configJson = "{`"version`":1,`"protection`":{`"demo_mode`":true,`"linux_demo`":$linuxFlag}}"
+[System.IO.File]::WriteAllText($ConfigPath, $configJson, (New-Object System.Text.UTF8Encoding($false)))
 $VmlinuzPath = Join-Path $WorkDir "vmlinuz"
 if ($Linux) {
     if (-not (Test-Path $VmlinuzPath)) {
         throw "Linux bzImage not found at $VmlinuzPath (download Alpine vmlinuz-virt first)"
     }
+    Assert-PinnedHash -Path $VmlinuzPath -TrustOnFirstUse:$TrustOnFirstUse
     if (-not (Test-Path $MkInitrdExe) -or ((Get-Item $MkInitrdSrc).LastWriteTimeUtc -gt (Get-Item $MkInitrdExe).LastWriteTimeUtc)) {
         rustc -O $MkInitrdSrc -o $MkInitrdExe
         if ($LASTEXITCODE -ne 0) { throw "rustc mkinitrd failed" }
     }
     & $MkInitrdExe $InitrdPath
     if ($LASTEXITCODE -ne 0) { throw "mkinitrd failed" }
-    & $MkEspExe $EspImg $EfiDst $VmlinuzPath $InitrdPath
+    & $MkEspExe "--config=$ConfigPath" $EspImg $EfiDst $VmlinuzPath $InitrdPath
 } else {
-    & $MkEspExe $EspImg $EfiDst
+    & $MkEspExe "--config=$ConfigPath" $EspImg $EfiDst
 }
 if ($LASTEXITCODE -ne 0) { throw "mkesp failed" }
 Copy-Item $OvmfVarsSrc $OvmfVars -Force
@@ -92,7 +104,7 @@ $proc = Start-Process -FilePath $QemuBin -ArgumentList @(
 ) -PassThru -NoNewWindow
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$doneMarker = if ($Linux) { "TWO-LINUX DEMO OK" } else { "BLUE-PILL LIVE TRANSITION OK" }
+$doneMarker = if ($Linux) { "(?m)^\[HV\] TWO-LINUX DEMO OK" } else { "(?m)^\[HV\] BLUE-PILL LIVE TRANSITION OK" }
 while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 300
     if ((Test-Path $SerialLog) -and ((Get-Content $SerialLog -Raw -ErrorAction SilentlyContinue) -match $doneMarker)) {
@@ -115,12 +127,16 @@ $required = if ($Linux) {
     @(
         "\[ESP\] loaded Linux bzImage",
         "\[ESP\] loaded EFI\\BARESWAP\\INITRD",
-        "\[HV\] TWO-LINUX MODE:",
-        "Linux version 6\.",
-        "\[USERSPACE\] Linux Slot 1 PID 1 ALIVE",
-        "\[USERSPACE\] Linux Slot 2 PID 1 ALIVE",
-        "\[USERSPACE\] Linux Slot 1 PID 1 RESUMED LIVE FROM RAM",
-        "TWO-LINUX DEMO OK"
+        "(?m)^\[HV\] TWO-LINUX MODE:",
+        "(?m)^\[HV\] watchdog NMI source: ",
+        "(?m)^\[HV\] watchdog NMI tick #1",
+        "(?m)^\[S1\] [^\r\n]*Linux version 6\.",
+        "(?m)^\[S2\] [^\r\n]*Linux version 6\.",
+        # HV-21: guest markers must come from the right slot's serial stream.
+        "(?m)^\[S1\] [^\r\n]*\[USERSPACE\] Linux Slot 1 PID 1 ALIVE",
+        "(?m)^\[S2\] [^\r\n]*\[USERSPACE\] Linux Slot 2 PID 1 ALIVE",
+        "(?m)^\[S1\] [^\r\n]*\[USERSPACE\] Linux Slot 1 PID 1 RESUMED LIVE FROM RAM",
+        "(?m)^\[HV\] TWO-LINUX DEMO OK"
     )
 } else {
     @(
@@ -137,8 +153,8 @@ $required = if ($Linux) {
         "PCIe ECAM filter OK: hid GPU 01:00\.0 at PA 0xe0100000 -> spoofed 0xffffffff",
         "sentinel=0x11112222 \(RAM preserved!\)",
         "WATCHDOG EXPIRED at real t=\d+ms \(slot 2 hung\) -> rolling back to slot 1!",
-        "FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!",
-        "BLUE-PILL LIVE TRANSITION OK \(CPUID=BareSwapHV, EFER\.SVME=0, seamless guest return\)!"
+        "(?m)^\[HV\] FULL DEMO OK \(ACPI \+ CPUID \+ MSRPM/EFER \+ FPU \+ Mailbox \+ NPT \+ PCIe GPU Hide \+ Fake-S3 \+ PM Timer Rollback\)!",
+        "(?m)^\[HV\] BLUE-PILL LIVE TRANSITION OK \(CPUID=BareSwapHV, EFER\.SVME=0, seamless guest return\)!"
     )
 }
 
@@ -149,11 +165,13 @@ foreach ($pattern in $required) {
     }
 }
 $forbidden = @()
+$badPatterns = @("(?m)^\[HV\] FATAL", "(?m)^\[HV\] ERROR", "(?m)^\[HV\] BLOCKED")
 if ($Linux) {
-    foreach ($badPattern in @("Stale IRR", "Spurious interrupt")) {
-        if ($logText -match $badPattern) {
-            $forbidden += $badPattern
-        }
+    $badPatterns += @("Stale IRR", "Spurious interrupt")
+}
+foreach ($badPattern in $badPatterns) {
+    if ($logText -match $badPattern) {
+        $forbidden += $badPattern
     }
 }
 

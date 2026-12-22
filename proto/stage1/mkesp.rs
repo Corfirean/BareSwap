@@ -10,11 +10,13 @@
 //! EFI/
 //!   BOOT/
 //!     BOOTX64.EFI   <- the given UEFI application
-//!   BARESWAP/       <- optional, created when a Linux bzImage is passed
+//!   BARESWAP/       <- optional, created for a kernel, initrd or config
 //!     VMLINUZ
+//!     INITRD
+//!     config.json   <- long file name (LFN) entry + 8.3 alias CONFIG~1.JSO
 //! ```
 //!
-//! Usage: `mkesp.exe <output.img> <input.efi> [vmlinuz]`
+//! Usage: `mkesp.exe [--config=<config.json>] <output.img> <input.efi> [vmlinuz] [initrd]`
 
 use std::convert::TryFrom;
 use std::env;
@@ -54,19 +56,25 @@ fn build_esp_image(
     efi: &[u8],
     vmlinuz: Option<&[u8]>,
     initrd: Option<&[u8]>,
+    config: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     const _: () = assert!(DATA_CLUSTERS >= 4085 && DATA_CLUSTERS <= 65524);
 
-    let has_bareswap_dir = vmlinuz.is_some() || initrd.is_some();
+    let has_bareswap_dir = vmlinuz.is_some() || initrd.is_some() || config.is_some();
     let efi_first_cluster: u32 = if has_bareswap_dir { 5 } else { 4 };
     let efi_clusters = efi.len().div_ceil(CLUSTER_SIZE) as u32;
     let kernel_first_cluster = efi_first_cluster + efi_clusters;
     let kernel_clusters = vmlinuz.map_or(0, |k| k.len().div_ceil(CLUSTER_SIZE) as u32);
     let initrd_first_cluster = kernel_first_cluster + kernel_clusters;
     let initrd_clusters = initrd.map_or(0, |r| r.len().div_ceil(CLUSTER_SIZE) as u32);
+    let config_first_cluster = initrd_first_cluster + initrd_clusters;
+    let config_clusters = config.map_or(0, |c| c.len().div_ceil(CLUSTER_SIZE) as u32);
 
-    let used_clusters =
-        (efi_first_cluster - 2) + efi_clusters + kernel_clusters + initrd_clusters;
+    let used_clusters = (efi_first_cluster - 2)
+        + efi_clusters
+        + kernel_clusters
+        + initrd_clusters
+        + config_clusters;
     if used_clusters > DATA_CLUSTERS {
         return Err(format!(
             "inputs too large: {used_clusters} clusters needed, {DATA_CLUSTERS} available"
@@ -79,6 +87,10 @@ fn build_esp_image(
     };
     let initrd_len = match initrd {
         Some(r) => Some(u32::try_from(r.len()).map_err(|_| "initrd exceeds 4 GiB".to_string())?),
+        None => None,
+    };
+    let config_len = match config {
+        Some(c) => Some(u32::try_from(c.len()).map_err(|_| "config exceeds 4 GiB".to_string())?),
         None => None,
     };
 
@@ -97,6 +109,7 @@ fn build_esp_image(
         initrd_first_cluster,
         initrd_clusters,
     );
+    write_chain_both_fats(part, config_first_cluster, config_clusters);
     write_root_dir(part);
     write_efi_dir(part, has_bareswap_dir);
     write_boot_dir(part, efi_first_cluster as u16, efi_len);
@@ -107,6 +120,7 @@ fn build_esp_image(
             part,
             kernel_len.map(|len| (kernel_first_cluster as u16, len)),
             initrd_len.map(|len| (initrd_first_cluster as u16, len)),
+            config_len.map(|len| (config_first_cluster as u16, len)),
         );
         if let Some(kdata) = vmlinuz {
             write_cluster_data(part, kernel_first_cluster, kdata);
@@ -114,42 +128,42 @@ fn build_esp_image(
         if let Some(rdata) = initrd {
             write_cluster_data(part, initrd_first_cluster, rdata);
         }
+        if let Some(cdata) = config {
+            write_cluster_data(part, config_first_cluster, cdata);
+        }
     }
 
     Ok(img)
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 3 || args.len() > 5 {
-        eprintln!("usage: mkesp.exe <output.img> <input.efi> [vmlinuz] [initrd]");
+    let mut config_path: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in env::args().skip(1) {
+        if let Some(p) = arg.strip_prefix("--config=") {
+            config_path = Some(p.to_string());
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() < 2 || positional.len() > 4 {
+        eprintln!(
+            "usage: mkesp.exe [--config=<config.json>] <output.img> <input.efi> [vmlinuz] [initrd]"
+        );
         process::exit(2);
     }
-    let out_path = &args[1];
-    let in_path = &args[2];
-
-    let efi = match fs::read(in_path) {
+    let read = |path: &str| match fs::read(path) {
         Ok(data) => data,
-        Err(e) => fail(&format!("cannot read {in_path}: {e}")),
+        Err(e) => fail(&format!("cannot read {path}: {e}")),
     };
-    let kernel = if args.len() >= 4 {
-        match fs::read(&args[3]) {
-            Ok(data) => Some(data),
-            Err(e) => fail(&format!("cannot read {}: {e}", args[3])),
-        }
-    } else {
-        None
-    };
-    let initrd = if args.len() == 5 {
-        match fs::read(&args[4]) {
-            Ok(data) => Some(data),
-            Err(e) => fail(&format!("cannot read {}: {e}", args[4])),
-        }
-    } else {
-        None
-    };
+    let out_path = &positional[0];
+    let efi = read(&positional[1]);
+    let kernel = positional.get(2).map(|p| read(p));
+    let initrd = positional.get(3).map(|p| read(p));
+    let config = config_path.as_deref().map(read);
 
-    let img = match build_esp_image(&efi, kernel.as_deref(), initrd.as_deref()) {
+    let img = match build_esp_image(&efi, kernel.as_deref(), initrd.as_deref(), config.as_deref())
+    {
         Ok(data) => data,
         Err(e) => fail(&e),
     };
@@ -158,12 +172,13 @@ fn main() {
         fail(&format!("cannot write {out_path}: {e}"));
     }
     println!(
-        "wrote {} ({} bytes, efi={} bytes, vmlinuz={} bytes, initrd={} bytes)",
+        "wrote {} ({} bytes, efi={} bytes, vmlinuz={} bytes, initrd={} bytes, config={} bytes)",
         out_path,
         img.len(),
         efi.len(),
         kernel.as_ref().map_or(0, Vec::len),
-        initrd.as_ref().map_or(0, Vec::len)
+        initrd.as_ref().map_or(0, Vec::len),
+        config.as_ref().map_or(0, Vec::len)
     );
 }
 
@@ -272,6 +287,43 @@ fn write_fats(
     }
 }
 
+/// Append a cluster chain to both FAT copies (used for files added after
+/// [`write_fats`]).
+fn write_chain_both_fats(part: &mut [u8], first: u32, count: u32) {
+    for f in 0..NUM_FATS {
+        let start = (1 + f * FAT_SECTORS) as usize * SECTOR_SIZE;
+        let fat_bytes = (FAT_SECTORS as usize) * SECTOR_SIZE;
+        write_chain(&mut part[start..start + fat_bytes], first, count);
+    }
+}
+
+/// Checksum of an 8.3 short name used by VFAT long-file-name entries.
+fn lfn_checksum(short: &[u8; 11]) -> u8 {
+    short
+        .iter()
+        .fold(0u8, |sum, &c| ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(c))
+}
+
+/// Single VFAT long-file-name entry for names of up to 13 UCS-2 characters.
+fn lfn_entry(name: &str, short: &[u8; 11]) -> [u8; 32] {
+    let mut units = [0xFFFFu16; 13];
+    let chars: Vec<u16> = name.encode_utf16().collect();
+    assert!(chars.len() <= 13, "LFN longer than one entry");
+    units[..chars.len()].copy_from_slice(&chars);
+    if chars.len() < 13 {
+        units[chars.len()] = 0x0000;
+    }
+    let mut e = [0u8; 32];
+    e[0] = 0x41; // sequence 1 | last-entry flag
+    e[11] = 0x0F; // LFN attribute
+    e[13] = lfn_checksum(short);
+    let slots = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    for (u, &off) in units.iter().zip(slots.iter()) {
+        e[off..off + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    e
+}
+
 fn dir_entry(name: &[u8; 11], attr: u8, cluster: u16, size: u32) -> [u8; 32] {
     let mut e = [0u8; 32];
     e[..11].copy_from_slice(name);
@@ -318,6 +370,7 @@ fn write_bareswap_dir(
     part: &mut [u8],
     kernel: Option<(u16, u32)>,
     initrd: Option<(u16, u32)>,
+    config: Option<(u16, u32)>,
 ) {
     let off = cluster_offset(4);
     let s = &mut part[off..off + CLUSTER_SIZE];
@@ -332,6 +385,14 @@ fn write_bareswap_dir(
     if let Some((first_cluster, file_size)) = initrd {
         let clus = if file_size > 0 { first_cluster } else { 0 };
         s[pos..pos + 32].copy_from_slice(&dir_entry(&name83(b"INITRD", b""), 0x20, clus, file_size));
+        pos += 32;
+    }
+    if let Some((first_cluster, file_size)) = config {
+        let clus = if file_size > 0 { first_cluster } else { 0 };
+        let short = name83(b"CONFIG~1", b"JSO");
+        s[pos..pos + 32].copy_from_slice(&lfn_entry("config.json", &short));
+        pos += 32;
+        s[pos..pos + 32].copy_from_slice(&dir_entry(&short, 0x20, clus, file_size));
     }
 }
 
@@ -364,7 +425,7 @@ mod tests {
         let efi = vec![0x4Du8; 5000];
         let kern = vec![0x5Au8; 9000];
         let initrd = vec![0xA5u8; 4096];
-        let img = build_esp_image(&efi, Some(&kern), Some(&initrd)).unwrap();
+        let img = build_esp_image(&efi, Some(&kern), Some(&initrd), None).unwrap();
         assert_eq!(img.len(), (TOTAL_IMAGE_SECTORS as usize) * SECTOR_SIZE);
         assert_eq!(img[446 + 4], 0xEF);
         assert_eq!(img[510], 0x55);
@@ -382,5 +443,25 @@ mod tests {
         assert_eq!(fat_entry(part, 8), 9);
         assert_eq!(fat_entry(part, 9), 0xFFFF);
         assert_eq!(fat_entry(part, 10), 0xFFFF);
+    }
+
+    #[test]
+    fn writes_config_json_with_lfn_entry() {
+        let efi = vec![0x4Du8; 100];
+        let cfg = br#"{"protection":{"demo_mode":true}}"#;
+        let img = build_esp_image(&efi, None, None, Some(cfg)).unwrap();
+        let part = &img[SECTOR_SIZE..];
+        // EFI first cluster 5 (1 cluster), config at cluster 6.
+        assert_eq!(fat_entry(part, 4), 0xFFFF, "BARESWAP dir");
+        assert_eq!(fat_entry(part, 6), 0xFFFF, "config chain");
+        let dir = &part[cluster_offset(4)..cluster_offset(4) + CLUSTER_SIZE];
+        assert_eq!(dir[64], 0x41);
+        assert_eq!(dir[64 + 11], 0x0F);
+        let short = name83(b"CONFIG~1", b"JSO");
+        assert_eq!(dir[64 + 13], lfn_checksum(&short));
+        assert_eq!(&dir[96..107], &short);
+        assert_eq!(read_u32(dir, 96 + 28), cfg.len() as u32);
+        let data = &part[cluster_offset(6)..cluster_offset(6) + cfg.len()];
+        assert_eq!(data, cfg);
     }
 }

@@ -53,6 +53,22 @@ jobs:
       - name: Build tray application
         run: cargo build --locked -p bareswap-app
 
+  dependency-audit:
+    # CI-02: fail on crates with published RustSec advisories.
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.21.2
+
+      - name: Audit Cargo.lock
+        # Vulnerabilities fail the job; "unmaintained" notices (GTK stack) only warn.
+        run: cargo audit
+
   linux-driver-abi:
     name: Linux driver UAPI ABI & agent tests
     runs-on: ubuntu-latest

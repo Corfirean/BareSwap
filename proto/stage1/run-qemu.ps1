@@ -23,7 +23,9 @@ param(
     [string]$WslDistro = '',
     [switch]$Kvm,
     [switch]$Gui,
-    [switch]$Rebuild
+    [switch]$Rebuild,
+    # CI-03: record SHA-256 pins for the OVMF files on the first run.
+    [switch]$TrustOnFirstUse
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,10 +55,14 @@ if ($NeedsMkespBuild) {
     if ($LASTEXITCODE -ne 0) { throw 'rustc mkesp.rs failed' }
 }
 
-# 3) Pack the app into a fresh ESP image.
+# 3) Pack the app into a fresh ESP image. BOOT-02: the self-test demo only runs
+# with an explicit opt-in in \EFI\BARESWAP\config.json.
 $EspImg = Join-Path $WorkDir 'esp.img'
+$ConfigPath = Join-Path $WorkDir 'config.json'
+[System.IO.File]::WriteAllText($ConfigPath, '{"version":1,"protection":{"demo_mode":true}}',
+    (New-Object System.Text.UTF8Encoding($false)))
 Write-Host '==> packing ESP image'
-& $MkespExe $EspImg $EfiPath
+& $MkespExe "--config=$ConfigPath" $EspImg $EfiPath
 if ($LASTEXITCODE -ne 0) { throw 'mkesp failed' }
 
 if (-not (Test-Path $OvmfCode)) {
@@ -65,6 +71,9 @@ if (-not (Test-Path $OvmfCode)) {
 if (-not (Test-Path $OvmfVars)) {
     throw "OVMF_VARS.fd not found at $OvmfVars. See docs/prototype-stage1.md."
 }
+. (Join-Path $PSScriptRoot 'pinned-hashes.ps1')
+Assert-PinnedHash -Path $OvmfCode -TrustOnFirstUse:$TrustOnFirstUse
+Assert-PinnedHash -Path $OvmfVars -TrustOnFirstUse:$TrustOnFirstUse
 
 # 4) Fresh NVRAM copy every run => OVMF loads \EFI\BOOT\BOOTX64.EFI cleanly.
 $Nvram = Join-Path $WorkDir 'OVMF_VARS.fd'
@@ -81,6 +90,10 @@ if ($Kvm) {
     $WslCode = Convert-ToWslPath $OvmfCode
     $WslNvram = Convert-ToWslPath $Nvram
     $WslEsp = Convert-ToWslPath $EspImg
+    foreach ($p in @($WslCode, $WslNvram, $WslEsp)) {
+        # CI-03: these are single-quoted inside a shell command line.
+        if ($p -match "[`'`"``$\r\n]") { throw "Unsupported character in path '$p' (CI-03)" }
+    }
     $KvmCpu = if ($Cpu) { $Cpu } else { 'host' }
     if ($KvmCpu -notmatch '^[A-Za-z0-9_.,+=-]+$') {
         throw "Invalid -Cpu value '$KvmCpu' (CI-03)"
