@@ -25,10 +25,16 @@ cargo build --release -p bareswap-uefi --target x86_64-unknown-uefi
 Format a spare USB flash drive as **FAT32** and create:
 
 ```text
-<USB>:\EFI\BOOT\BOOTX64.EFI   <- copy from target\x86_64-unknown-uefi\release\bareswap-uefi.efi
+<USB>:\EFI\BOOT\BOOTX64.EFI       <- copy from target\x86_64-unknown-uefi\release\bareswap-uefi.efi
+<USB>:\EFI\BARESWAP\config.json  <- {"version":1,"protection":{"demo_mode":true}}
 ```
 
-(Optional) To run the two-Linux AMD-V hot-swap test on bare metal, also place:
+The self-test runs only with `"demo_mode": true` (BOOT-02). Without it the
+app boots the original OS loader or returns to the firmware boot menu.
+
+(Optional) To run the two-Linux AMD-V hot-swap test on bare metal, add
+`"linux_demo": true` next to `demo_mode`, disable Secure Boot (the unsigned
+kernel is refused otherwise, BOOT-08), and also place:
 
 ```text
 <USB>:\EFI\BARESWAP\VMLINUZ   <- x86-64 Linux 6.x bzImage (e.g. Alpine vmlinuz-virt)

@@ -136,10 +136,13 @@ Goal: the AMD B650 target machine.
         `COMPLETION_WAIT` on every slot swap, blocking hidden GPU on Slot 2;
         implemented & unit-tested, pending bare-metal IVRS verification,
         HV-05 / NEW-15).
-      - Preemptive LAPIC periodic NMI watchdog timer in LINUX mode
-        (`INTERCEPT_NMI` + `arm_lapic_periodic_nmi_timer` + benign `iretq`
-        handler on host IDT vector 2 / `IST1`, zero guest IRQ interference;
-        REAL mode intentionally leaves the OS's LAPIC untouched, HV-11 / NEW-14).
+      - Preemptive NMI watchdog in LINUX mode (`INTERCEPT_NMI` + counting
+        `iretq` handler on host IDT vector 2 / `IST1`). The NMI source is
+        AMD `PERF_CTR0` counting guest-only cycles with an `LVTPC` NMI on
+        bare metal (the LVT Timer has no delivery-mode field there), or the
+        LVT Timer NMI when nested under another hypervisor; NMIs that are
+        not the watchdog's are reflected into the guest. REAL mode leaves
+        the OS's LAPIC untouched (HV-11 / NEW-14).
       - Multi-core SMP `INIT`/`SIPI` ICR decoder + real-mode AP VMCB builder
         (`smp.rs`, unit-tested; REAL `chainload_under_hv` remains fail-closed
         gated to 1 CPU pending bare-metal AM5 SMP bring-up, HV-04).
@@ -148,12 +151,27 @@ Goal: the AMD B650 target machine.
         `GetLastError() == 0`), CIM `Win32_EncryptableVolume` probes
         (APP-02/11), headless `bareswap-app --confirm-boot` CLI, UTF-8 Windows
         SYSTEM Task Scheduler XML & quoted Linux systemd unit generators
-        (planned in `InstallPlan::RegisterBootConfirmService` with NSIS
-        `perMachine` Program Files install; actual OS task registration is
-        manual/dry-run only), Reset Boot Guard UI button (NEW-03), fail-closed
+        (executed by `bareswap-app --register-boot-confirm`, which the NSIS
+        `perMachine` install hook runs; it refuses executables outside
+        admin/root-only directories and writes UTF-16 task XML / a root-owned
+        systemd unit), Reset Boot Guard UI button (NEW-03), fail-closed
         `os_family` UI selector (APP-06), Rust-side swap confirmation (APP-05),
         corrupt `profiles.json` blocking (APP-14), and two-phase `BootNext`
-        trial -> `BootOrder` install plan (APP-10).
+        trial -> `BootOrder` install plan built from the real firmware
+        `BootOrder` / `Boot####` variables (APP-10).
+      - Round-6 hardening: the HV image is retyped `EfiReservedMemoryType`
+        in every `GetMemoryMap` result handed to the OS loader (HV-01);
+        LINUX `#NPF` outside the slot is allowed only for MMIO holes
+        (HV-02); per-IOMMU-unit command/event rings with confirmed
+        `COMPLETION_WAIT`, per-DeviceID invalidation when `EFR.IASup` is
+        clear, and refusal to launch (or platform reset on a switch) when a
+        flush is not confirmed (HV-05); each slot is denied the other slot's
+        GPU and NVMe through ECAM, legacy CF8/CFC, sized BAR traps and the
+        IOMMU (HV-06 / HV-07 / HV-19); REAL-mode platform MSR writes are
+        filtered instead of faulting (HV-09); SHUTDOWN and unknown exits
+        reset the platform (HV-12); the agent sends periodic heartbeats
+        (HV-15); guest serial lines carry an `[S1]`/`[S2]` prefix and the
+        OS's own PAT is kept (HV-21).
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

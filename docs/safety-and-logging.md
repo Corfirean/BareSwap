@@ -95,7 +95,8 @@ across all supported v1 OS combinations (**Windows + Linux**,
      `\EFI\BARESWAP\boot-backup.json`).
   2. **Pre-HV Increment**: Before `ExitBootServices`, `bareswap-uefi.efi`
      reads `BareSwapBootState`:
-     - If user holds `Esc` (polled briefly via UEFI `SimpleTextInput`),
+     - If the user presses or holds `Esc` during the 2-second safe-key
+       window (polled via UEFI `SimpleTextInput`),
        immediately bypass HV and return/chainload `fallback_boot_id`.
      - If `fail_count >= max_failures`, log `BYPASS_FAIL_LIMIT`, clear
        `fail_count` or keep recovery flag, and immediately bypass HV to
@@ -144,7 +145,12 @@ BareSwap supports both hardware and software disk isolation:
 
 - **Single Canonical Schema**: `ProfileConfig` (`bareswap-agent::store`)
   extended with:
-  - Per-slot `nvme_pcie_bdfs: Vec<String>` (Mode A hardware disk hiding)
+  - Per-slot `nvme_pcie: Option<String>` (Mode A hardware disk hiding;
+    segment 0, distinct from the GPU and from the other slot's devices,
+    HV-07). Dedicated-NVMe mode without `nvme_pcie` on both slots is a
+    swap blocker (`NVME_ISOLATION_UNCONFIGURED`).
+  - `protection.demo_mode` / `protection.linux_demo`: explicit opt-ins for
+    the UEFI self-test and dual-Linux demo (absent = off, BOOT-02/08).
   - `safety: SafetyConfig` (`max_boot_failures`, `watchdog_timeout_secs`,
     `require_bitlocker_ack`, `allow_shared_disk_mode`, `esp_logging`)
   - `hotkey: String` (e.g. `Ctrl+Alt+S`)
@@ -178,6 +184,11 @@ BareSwap supports both hardware and software disk isolation:
    - `SwapEventLog` JSONL append/rotation and diagnostics export.
 2. **QEMU/OVMF automated tests (`test-qemu.ps1` + `-Linux`)**:
    - Verify boot-guard NVRAM state, ESP log rotation, and `HYPERCALL_READ_LOG`.
+   - Hypervisor markers are anchored at line start (`^[HV]`) and guest
+     markers must carry their slot prefix (`[S1]` / `[S2]`); any
+     `[HV] FATAL` / `ERROR` / `BLOCKED` line fails the run (HV-21).
+   - OVMF and `vmlinuz` are checked against pinned SHA-256 values
+     (`SHA256SUMS`, `-TrustOnFirstUse` on the first run, CI-03).
 3. **Real Hardware (AMD Ryzen 7 7700X / AM5 B650 via USB)**:
    - Safe-key (`Esc`) bypass test.
    - Simulated `fail_count >= 2` automatic recovery bypass test.

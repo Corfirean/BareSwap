@@ -141,7 +141,17 @@ The UEFI application binary:
 - `uefi_app` (UEFI target only): console + COM1 banner, CPUID/SMP probe,
   `EFI_MP_SERVICES_PROTOCOL` per-CPU SVM page allocation, `BootOrder`
   dump, read-only ESP scan, optional `\EFI\BARESWAP\vmlinuz` (+ `initrd`)
-  dual-Linux AMD-V launcher, and full 2-slot self-test suite.
+  dual-Linux AMD-V launcher, and full 2-slot self-test suite. The demos run
+  only with an explicit opt-in in `\EFI\BARESWAP\config.json`:
+  `protection.demo_mode` (self-test) plus `protection.linux_demo`
+  (dual-Linux; refused while Secure Boot is on). With neither
+  `demo_mode` nor `chainload_under_hv` set, the app chainloads the
+  original OS loader (full device path, BOOT-06) or returns
+  `EFI_ABORTED` so firmware continues `BootOrder` (BOOT-02 / BOOT-08).
+  Per-slot devices come from `profiles[i].gpu_pcie` / `nvme_pcie`; each
+  slot is denied the other slot's devices in ECAM, CF8/CFC, BARs and the
+  IOMMU, and a malformed or shared assignment refuses launch (HV-07 /
+  NEW-09).
 
 The `uefi` crate dependency is target-gated so host `cargo test`/
 `clippy` work without a panic-handler clash.
