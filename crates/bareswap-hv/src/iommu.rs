@@ -305,6 +305,10 @@ pub mod iommu_mmio {
     pub const EVT_LOG_TAIL: usize = 0x2018;
     /// IOMMU Status Register (`u64`).
     pub const STATUS: usize = 0x2020;
+    /// Extended Feature Register (`u64`, read-only).
+    pub const EFR: usize = 0x0030;
+    /// `EFR` bit 6: `IASup` (`INVALIDATE_IOMMU_ALL` supported).
+    pub const EFR_IA_SUP: u64 = 1 << 6;
     /// `CONTROL` bit 0: `IommuEn`.
     pub const CTRL_IOMMU_EN: u64 = 1 << 0;
     /// `CONTROL` bit 2: `EvtLogEn`.
@@ -408,19 +412,19 @@ pub const fn build_completion_wait_cmd(store_pa: u64, store_data: u64) -> [u64; 
 }
 
 /// Update every entry in a Device Table to point at `active_slot_dte`, while
-/// explicitly blocking DMA (`blocked_dte`) for all 8 functions of `hidden_bdf`
-/// (if specified) so hidden devices cannot perform DMA while the other slot
-/// runs (NEW-15).
+/// explicitly blocking DMA (`blocked_dte`) for all 8 functions of every
+/// `(bus, device)` in `denied` (the other slot's GPU / NVMe) so those devices
+/// cannot perform DMA while this slot runs (NEW-15 / HV-07).
 pub fn switch_devtab_to_slot(
     dtes: &mut [Dte],
     active_slot_dte: Dte,
-    hidden_bdf: Option<(u8, u8)>,
+    denied: &[(u8, u8)],
     blocked_dte: Dte,
 ) {
     for entry in dtes.iter_mut() {
         *entry = active_slot_dte;
     }
-    if let Some((bus, dev)) = hidden_bdf {
+    for &(bus, dev) in denied {
         let base_dev_id = ((bus as usize) << 8) | (((dev & 0x1F) as usize) << 3);
         for func in 0..8usize {
             if let Some(slot) = dtes.get_mut(base_dev_id + func) {
@@ -430,45 +434,210 @@ pub fn switch_devtab_to_slot(
     }
 }
 
-/// Enqueue `INVALIDATE_IOMMU_ALL` followed by `COMPLETION_WAIT` into a 4 KiB
-/// (256-entry) AMD-Vi command buffer, advance `CMD_BUF_TAIL`, and spin until
-/// `completion_flag_pa` observes `expected_seq` (bounded spin to avoid hangs,
-/// NEW-15).
+/// Pages each IOMMU unit owns after the Device Table: command buffer, event
+/// log and completion-wait flag (one 4 KiB page each, HV-05).
+pub const PER_UNIT_RING_PAGES: usize = 3;
+
+/// Total backing pages for the shared Device Table plus private rings for up
+/// to [`MAX_IOMMU_UNITS`] units (HV-05).
+pub const IOMMU_BACKING_PAGES: usize = FULL_DEVTAB_PAGES + PER_UNIT_RING_PAGES * MAX_IOMMU_UNITS;
+
+/// Physical addresses `(cmd_buf, evt_log, completion_flag)` of unit
+/// `unit_idx`'s private rings inside a backing block that starts with the
+/// full Device Table at `backing_pa`. Every unit needs its own command ring:
+/// sharing one ring makes each unit replay the other units' commands with a
+/// tail pointer it did not advance (HV-05).
+#[must_use]
+pub const fn unit_ring_addrs(backing_pa: u64, unit_idx: usize) -> Option<(u64, u64, u64)> {
+    if unit_idx >= MAX_IOMMU_UNITS {
+        return None;
+    }
+    let base = backing_pa
+        + (FULL_DEVTAB_PAGES as u64) * 4096
+        + (unit_idx as u64) * (PER_UNIT_RING_PAGES as u64) * 4096;
+    Some((base, base + 4096, base + 2 * 4096))
+}
+
+/// Commands per batch in a 256-entry ring: up to 254 commands plus one
+/// `COMPLETION_WAIT`, leaving one slot empty so `tail != head` stays
+/// unambiguous (HV-05).
+pub const MAX_CMDS_PER_BATCH: usize = 254;
+
+/// How the Device Table cache of a unit is flushed (HV-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushMethod {
+    /// One `INVALIDATE_IOMMU_ALL` (`EFR.IASup = 1`).
+    InvalidateAll,
+    /// `INVALIDATE_DEVTAB_ENTRY` for every DeviceID `0..=0xFFFF` (Linux does
+    /// the same when `IASup` is absent).
+    PerDeviceId,
+}
+
+/// Choose the flush method from the unit's Extended Feature Register.
+#[must_use]
+pub const fn flush_method_for_efr(efr: u64) -> FlushMethod {
+    if efr & iommu_mmio::EFR_IA_SUP != 0 {
+        FlushMethod::InvalidateAll
+    } else {
+        FlushMethod::PerDeviceId
+    }
+}
+
+/// Number of entries between `head` and `tail` byte offsets of a 256-entry
+/// (4 KiB) AMD-Vi ring (event log or command buffer).
+#[must_use]
+pub const fn ring_pending_entries(head: u64, tail: u64) -> u32 {
+    let h = ((head >> 4) & 0xFF) as u32;
+    let t = ((tail >> 4) & 0xFF) as u32;
+    t.wrapping_sub(h) & 0xFF
+}
+
+/// Write `cmds` into the 256-entry ring at `cmd_buf_pa` starting at
+/// `*tail_idx`, append `COMPLETION_WAIT(completion_flag_pa, seq)`, publish
+/// the tail and spin until the IOMMU stores `seq`. Returns `false` if the
+/// store does not arrive within the bound (HV-05).
 ///
 /// # Safety
-/// Ring 0, `mmio_base`, `cmd_buf_pa`, and `completion_flag_pa` must be valid
-/// identity-mapped `RESERVED` buffers initialized by [`activate_iommu_unit`].
+/// Ring 0; `mmio_base` and the unit's private rings come from
+/// [`activate_iommu_unit`]; the previous batch on this ring has completed.
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
-pub unsafe fn submit_iommu_invalidate_and_wait(
+unsafe fn submit_batch_and_wait(
     mmio_base: u64,
     cmd_buf_pa: u64,
     completion_flag_pa: u64,
     tail_idx: &mut u32,
-    expected_seq: u64,
+    cmds: &[[u64; 2]],
+    seq: u64,
 ) -> bool {
-    let inv_cmd = build_invalidate_iommu_all_cmd();
-    let wait_cmd = build_completion_wait_cmd(completion_flag_pa, expected_seq);
-    // SAFETY: `cmd_buf_pa` owns 256 16-byte command slots; `completion_flag_pa` is 8B-aligned.
+    debug_assert!(cmds.len() <= MAX_CMDS_PER_BATCH);
+    // SAFETY: caller guarantees a private 256-slot ring and an 8-byte flag.
     unsafe {
-        let slot0 = (*tail_idx & 0xFF) as usize;
-        core::ptr::write_volatile((cmd_buf_pa as *mut [u64; 2]).add(slot0), inv_cmd);
+        core::ptr::write_volatile(completion_flag_pa as *mut u64, 0);
+        for cmd in cmds.iter().take(MAX_CMDS_PER_BATCH) {
+            let slot = (*tail_idx & 0xFF) as usize;
+            core::ptr::write_volatile((cmd_buf_pa as *mut [u64; 2]).add(slot), *cmd);
+            *tail_idx = (*tail_idx + 1) & 0xFF;
+        }
+        let slot = (*tail_idx & 0xFF) as usize;
+        core::ptr::write_volatile(
+            (cmd_buf_pa as *mut [u64; 2]).add(slot),
+            build_completion_wait_cmd(completion_flag_pa, seq),
+        );
         *tail_idx = (*tail_idx + 1) & 0xFF;
-        let slot1 = (*tail_idx & 0xFF) as usize;
-        core::ptr::write_volatile((cmd_buf_pa as *mut [u64; 2]).add(slot1), wait_cmd);
-        *tail_idx = (*tail_idx + 1) & 0xFF;
-        let tail_bytes = u64::from(*tail_idx) * 16;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(
             (mmio_base as usize + iommu_mmio::CMD_BUF_TAIL) as *mut u64,
-            tail_bytes,
+            u64::from(*tail_idx) * 16,
         );
-        for _ in 0..100_000u32 {
-            if core::ptr::read_volatile(completion_flag_pa as *const u64) == expected_seq {
+        // Generous bound (tens of milliseconds); real units finish in microseconds.
+        for _ in 0..20_000_000u32 {
+            if core::ptr::read_volatile(completion_flag_pa as *const u64) == seq {
                 return true;
             }
             core::hint::spin_loop();
         }
     }
     false
+}
+
+/// Flush every cached DTE and I/O TLB entry of one unit and wait for the
+/// hardware to confirm it with `COMPLETION_WAIT` (HV-05 / NEW-15).
+///
+/// Uses `INVALIDATE_IOMMU_ALL` when `EFR.IASup` is set, otherwise one
+/// `INVALIDATE_DEVTAB_ENTRY` per DeviceID in confirmed batches. Returns
+/// `false` if any batch is not confirmed; the caller must then treat DMA
+/// isolation as broken.
+///
+/// # Safety
+/// Same as [`submit_batch_and_wait`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn flush_unit_and_wait(
+    mmio_base: u64,
+    cmd_buf_pa: u64,
+    completion_flag_pa: u64,
+    tail_idx: &mut u32,
+    seq: &mut u64,
+) -> bool {
+    // SAFETY: valid identity-mapped AMD-Vi MMIO aperture (caller).
+    let efr =
+        unsafe { core::ptr::read_volatile((mmio_base as usize + iommu_mmio::EFR) as *const u64) };
+    let next_seq = |s: &mut u64| {
+        *s = s.wrapping_add(1).max(1);
+        *s
+    };
+    match flush_method_for_efr(efr) {
+        FlushMethod::InvalidateAll => {
+            let s = next_seq(seq);
+            // SAFETY: forwarded caller guarantees.
+            unsafe {
+                submit_batch_and_wait(
+                    mmio_base,
+                    cmd_buf_pa,
+                    completion_flag_pa,
+                    tail_idx,
+                    &[build_invalidate_iommu_all_cmd()],
+                    s,
+                )
+            }
+        }
+        FlushMethod::PerDeviceId => {
+            let mut batch = [[0u64; 2]; MAX_CMDS_PER_BATCH];
+            let mut dev: u32 = 0;
+            while dev <= 0xFFFF {
+                let mut n = 0usize;
+                while n < MAX_CMDS_PER_BATCH && dev <= 0xFFFF {
+                    batch[n] = build_invalidate_devtab_entry_cmd(dev as u16);
+                    n += 1;
+                    dev += 1;
+                }
+                let s = next_seq(seq);
+                // SAFETY: forwarded caller guarantees.
+                if !unsafe {
+                    submit_batch_and_wait(
+                        mmio_base,
+                        cmd_buf_pa,
+                        completion_flag_pa,
+                        tail_idx,
+                        &batch[..n],
+                        s,
+                    )
+                } {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Drain the unit's event log: returns `(entries, first_event_code)` and
+/// advances `EVT_LOG_HEAD` to the tail (HV-05). Event codes (bits 63:60 of
+/// the second dword pair) such as `IO_PAGE_FAULT (2)` or
+/// `ILLEGAL_COMMAND_ERROR (5)` reveal blocked DMA or rejected commands.
+///
+/// # Safety
+/// Ring 0, unit activated by [`activate_iommu_unit`] with `evt_log_pa`.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn drain_event_log(mmio_base: u64, evt_log_pa: u64) -> (u32, Option<u8>) {
+    // SAFETY: caller guarantees an active unit and its private event log page.
+    unsafe {
+        let base = mmio_base as usize;
+        let head = core::ptr::read_volatile((base + iommu_mmio::EVT_LOG_HEAD) as *const u64);
+        let tail = core::ptr::read_volatile((base + iommu_mmio::EVT_LOG_TAIL) as *const u64);
+        let n = ring_pending_entries(head, tail);
+        let first = if n > 0 {
+            let idx = ((head >> 4) & 0xFF) as usize;
+            let entry = core::ptr::read_volatile((evt_log_pa as *const [u64; 2]).add(idx));
+            Some((entry[0] >> 60) as u8)
+        } else {
+            None
+        };
+        core::ptr::write_volatile(
+            (base + iommu_mmio::EVT_LOG_HEAD) as *mut u64,
+            tail & 0x7_FFF0,
+        );
+        (n, first)
+    }
 }
 
 /// Enqueue an `INVALIDATE_IOMMU_ALL` command into a 4 KiB (256-entry) AMD-Vi
@@ -626,6 +795,30 @@ pub fn translate_iommu_io_pt(pool: &NptPool<'_>, root: NptRoot, iova: u64) -> Op
 mod tests {
     use super::*;
 
+    #[test]
+    fn per_unit_rings_flush_method_and_ring_math() {
+        let backing = 0x1000_0000u64;
+        let (c0, e0, f0) = unit_ring_addrs(backing, 0).unwrap();
+        assert_eq!(c0, backing + 512 * 4096);
+        assert_eq!(e0, c0 + 4096);
+        assert_eq!(f0, c0 + 2 * 4096);
+        let (c1, _, _) = unit_ring_addrs(backing, 1).unwrap();
+        assert_eq!(c1, c0 + 3 * 4096, "units must not share a command ring");
+        let (_, _, f_last) = unit_ring_addrs(backing, MAX_IOMMU_UNITS - 1).unwrap();
+        assert!(f_last + 4096 <= backing + (IOMMU_BACKING_PAGES as u64) * 4096);
+        assert_eq!(unit_ring_addrs(backing, MAX_IOMMU_UNITS), None);
+
+        assert_eq!(flush_method_for_efr(1 << 6), FlushMethod::InvalidateAll);
+        assert_eq!(flush_method_for_efr(0), FlushMethod::PerDeviceId);
+        assert_eq!(flush_method_for_efr(!(1u64 << 6)), FlushMethod::PerDeviceId);
+
+        assert_eq!(ring_pending_entries(0, 0), 0);
+        assert_eq!(ring_pending_entries(0, 3 * 16), 3);
+        assert_eq!(ring_pending_entries(250 * 16, 2 * 16), 8);
+        // 65,536 DeviceIDs fit in ceil(65536 / 254) confirmed batches.
+        assert_eq!(65_536usize.div_ceil(MAX_CMDS_PER_BATCH), 259);
+    }
+
     fn build_synthetic_ivrs(entries: &[&[u8]]) -> Vec<u8> {
         let total_len = 48 + entries.iter().map(|e| e.len()).sum::<usize>();
         let mut buf = vec![0u8; total_len];
@@ -771,7 +964,7 @@ mod tests {
         let dte2 = Dte::for_slot_npt(0x4000_0000, 2).unwrap();
         let blocked = Dte::blocked(3);
         let mut dtes = vec![Dte::zeroed(); 0x0300]; // covers buses 0, 1, 2
-        switch_devtab_to_slot(&mut dtes, dte2, Some((0x01, 0x00)), blocked);
+        switch_devtab_to_slot(&mut dtes, dte2, &[(0x01, 0x00)], blocked);
         // Bus 2 device 02:00.0 (DeviceID 0x200) gets Slot 2's DTE
         assert_eq!(dtes[0x0200], dte2);
         // Hidden GPU 01:00.0..7 (DeviceIDs 0x100..=0x107) are DMA-blocked!

@@ -39,6 +39,10 @@ pub mod fadt {
     pub const FLAGS: u64 = 0x0070;
     /// `Flags` bit 8: `TMR_VAL_EXT` (1 = 32-bit PM timer, 0 = 24-bit).
     pub const FLAG_TMR_VAL_EXT: u32 = 1 << 8;
+    /// `Flags` bit 10: `RESET_REG_SUP`.
+    pub const FLAG_RESET_REG_SUP: u32 = 1 << 10;
+    /// Offset of `RESET_REG` (12-byte GAS).
+    pub const RESET_REG: u64 = 0x0074;
     /// Offset of 64-bit `X_DSDT` physical address (ACPI 2.0+).
     pub const X_DSDT: u64 = 0x008C;
     /// Offset of `X_PM1a_CNT_BLK` (12-byte GAS, ACPI 2.0+).
@@ -242,6 +246,9 @@ pub struct FadtInfo {
     pub pm_tmr_32bit: bool,
     /// Physical address of the `DSDT` table (prefers `X_DSDT`).
     pub dsdt_pa: u64,
+    /// I/O port of the ACPI `RESET_REG` when supported and in system I/O
+    /// space (HV-19: intercepted so a guest cannot reset the platform).
+    pub reset_reg_port: Option<u16>,
 }
 
 /// Parse and checksum-validate an ACPI `FADT` (`"FACP"`).
@@ -270,6 +277,11 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<FadtInfo> {
 
     let flags = read_u32_le(table, fadt::FLAGS as usize).unwrap_or(0);
     let pm_tmr_32bit = flags & fadt::FLAG_TMR_VAL_EXT != 0;
+    let reset_reg_port = if flags & fadt::FLAG_RESET_REG_SUP != 0 {
+        read_gas_io_port(table, fadt::RESET_REG as usize)
+    } else {
+        None
+    };
 
     let x_dsdt = read_u64_le(table, fadt::X_DSDT as usize).unwrap_or(0);
     let dsdt_pa = if x_dsdt != 0 {
@@ -284,6 +296,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Option<FadtInfo> {
         pm_tmr_port,
         pm_tmr_32bit,
         dsdt_pa,
+        reset_reg_port,
     })
 }
 
@@ -554,6 +567,17 @@ mod tests {
         assert_eq!(info.pm_tmr_port, Some(0x0608));
         assert!(info.pm_tmr_32bit);
         assert_eq!(info.dsdt_pa, 0x0E00_0000);
+        assert_eq!(info.reset_reg_port, None, "RESET_REG_SUP clear");
+
+        // HV-19: RESET_REG in system I/O space with RESET_REG_SUP set.
+        let flags = fadt::FLAG_TMR_VAL_EXT | fadt::FLAG_RESET_REG_SUP;
+        payload[fadt::FLAGS as usize - base..fadt::FLAGS as usize - base + 4]
+            .copy_from_slice(&flags.to_le_bytes());
+        let rr = fadt::RESET_REG as usize - base;
+        payload[rr] = GAS_SPACE_SYSTEM_IO;
+        payload[rr + 4..rr + 12].copy_from_slice(&0x0CF9u64.to_le_bytes());
+        let fadt2 = build_sdt(b"FACP", 6, &payload);
+        assert_eq!(parse_fadt(&fadt2).unwrap().reset_reg_port, Some(0x0CF9));
     }
 
     #[test]

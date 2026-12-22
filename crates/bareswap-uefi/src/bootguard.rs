@@ -236,10 +236,41 @@ pub struct EspConfigOverrides {
     pub fallback_efi_len: usize,
     /// UTF-8 bytes of `fallback_efi_path` (`0..fallback_efi_len`).
     pub fallback_efi_buf: [u8; 128],
-    /// Length of `hidden_gpu_bdf_buf` (HV-07).
-    pub hidden_gpu_bdf_len: usize,
-    /// Optional PCIe GPU BDF to hide from inactive slots (e.g. `"01:00.0"`, HV-07).
-    pub hidden_gpu_bdf_buf: [u8; 16],
+    /// GPU and NVMe controller owned by each slot, from `profiles[0]` and
+    /// `profiles[1]` (HV-07 / NEW-09). Each slot is denied the other slot's
+    /// devices.
+    pub slot_devices: [SlotDevices; 2],
+    /// A `gpu_pcie` / `nvme_pcie` value was present but malformed; the
+    /// two-slot hypervisor must refuse to start instead of guessing (NEW-09).
+    pub devices_invalid: bool,
+    /// Explicit opt-in for the built-in self-test demo (BOOT-02). Without it
+    /// an installed BareSwap never runs the demo and returns to firmware.
+    pub demo_mode: bool,
+    /// Explicit opt-in for the two-Linux demo from `\EFI\BARESWAP\VMLINUZ`
+    /// (BOOT-08). Without it a kernel on the ESP is ignored.
+    pub linux_demo: bool,
+}
+
+/// PCIe function address `(bus, device, function)` in segment 0.
+pub type BdfTuple = (u8, u8, u8);
+
+/// Devices one slot owns (HV-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SlotDevices {
+    /// GPU (all 8 functions are assigned with it).
+    pub gpu: Option<BdfTuple>,
+    /// NVMe controller holding this slot's OS.
+    pub nvme: Option<BdfTuple>,
+}
+
+impl SlotDevices {
+    /// `(bus, device)` pairs owned by this slot.
+    pub fn bus_devs(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.gpu
+            .iter()
+            .chain(self.nvme.iter())
+            .map(|&(b, d, _)| (b, d))
+    }
 }
 
 impl EspConfigOverrides {
@@ -253,8 +284,13 @@ impl EspConfigOverrides {
             chainload_under_hv: false,
             fallback_efi_len: 0,
             fallback_efi_buf: [0; 128],
-            hidden_gpu_bdf_len: 0,
-            hidden_gpu_bdf_buf: [0; 16],
+            slot_devices: [SlotDevices {
+                gpu: None,
+                nvme: None,
+            }; 2],
+            devices_invalid: false,
+            demo_mode: false,
+            linux_demo: false,
         }
     }
 
@@ -267,14 +303,109 @@ impl EspConfigOverrides {
         core::str::from_utf8(&self.fallback_efi_buf[..self.fallback_efi_len]).ok()
     }
 
-    /// Borrow the parsed hidden PCIe GPU BDF string, if present and non-empty (HV-07).
+    /// `true` when no slot has any device configured (demo default applies).
     #[must_use]
-    pub fn hidden_gpu_bdf(&self) -> Option<&str> {
-        if self.hidden_gpu_bdf_len == 0 {
-            return None;
-        }
-        core::str::from_utf8(&self.hidden_gpu_bdf_buf[..self.hidden_gpu_bdf_len]).ok()
+    pub fn no_devices_configured(&self) -> bool {
+        self.slot_devices
+            .iter()
+            .all(|d| d.gpu.is_none() && d.nvme.is_none())
     }
+}
+
+/// Parse a PCIe address `"BB:DD.F"` or `"0000:BB:DD.F"` (segment 0 only).
+#[must_use]
+pub fn parse_bdf_str(s: &str) -> Option<BdfTuple> {
+    let s = s.trim();
+    let rest = match s.split_once(':') {
+        Some((dom, rest)) if rest.contains(':') => {
+            if dom.len() != 4 || u16::from_str_radix(dom, 16).ok()? != 0 {
+                return None;
+            }
+            rest
+        }
+        _ => s,
+    };
+    let (bus, devfn) = rest.split_once(':')?;
+    let (dev, func) = devfn.split_once('.')?;
+    let hex = |t: &str, max: usize| {
+        if t.is_empty() || t.len() > max || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            None
+        } else {
+            u8::from_str_radix(t, 16).ok()
+        }
+    };
+    let (bus, dev, func) = (hex(bus, 2)?, hex(dev, 2)?, hex(func, 1)?);
+    if dev > 0x1F || func > 7 {
+        return None;
+    }
+    Some((bus, dev, func))
+}
+
+/// Byte spans of the first two objects of the top-level `"profiles"` array.
+fn profile_object_spans(json: &str) -> [Option<(usize, usize)>; 2] {
+    let mut spans = [None, None];
+    let Some(rest) = find_json_value(json, "\"profiles\"") else {
+        return spans;
+    };
+    let base = json.len() - rest.len();
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return spans;
+    }
+    let (mut depth, mut in_str, mut esc, mut start, mut n) = (0usize, false, false, 0usize, 0usize);
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                if b == b'{' && depth == 1 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if b == b'}' && depth == 1 {
+                    if n < 2 {
+                        spans[n] = Some((base + start, base + i + 1));
+                    }
+                    n += 1;
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// Parse an optional device address value: `null`/absent -> `Ok(None)`,
+/// valid string -> `Ok(Some)`, anything else -> `Err(())`.
+fn parse_device_value(obj: &str, key: &str) -> Result<Option<BdfTuple>, ()> {
+    let Some(v) = find_json_value(obj, key) else {
+        return Ok(None);
+    };
+    if v.starts_with("null") {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 128];
+    let n = parse_json_string_into(v, &mut buf);
+    let text = core::str::from_utf8(&buf[..n]).map_err(|_| ())?;
+    if n == 0 {
+        return Err(());
+    }
+    parse_bdf_str(text).map(Some).ok_or(())
 }
 
 fn parse_json_string_into(s: &str, out: &mut [u8; 128]) -> usize {
@@ -353,17 +484,31 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
     let mut fallback_efi_buf = [0u8; 128];
     let fallback_efi_len = find_json_value(json, "\"efi_path\"")
         .map_or(0, |v| parse_json_string_into(v, &mut fallback_efi_buf));
-    let mut hidden_gpu_bdf_buf = [0u8; 16];
-    let hidden_gpu_bdf_len = find_json_value(json, "\"gpu_pcie\"").map_or(0, |v| {
-        let mut tmp = [0u8; 128];
-        let n = parse_json_string_into(v, &mut tmp);
-        if n > 0 && n <= hidden_gpu_bdf_buf.len() {
-            hidden_gpu_bdf_buf[..n].copy_from_slice(&tmp[..n]);
-            n
-        } else {
-            0
+    // HV-07 / NEW-09: devices per slot from profiles[0] / profiles[1].
+    let mut slot_devices = [SlotDevices::default(); 2];
+    let mut devices_invalid = false;
+    for (i, span) in profile_object_spans(json).iter().enumerate() {
+        let Some((a, b)) = *span else { continue };
+        let obj = &json[a..b];
+        match (
+            parse_device_value(obj, "\"gpu_pcie\""),
+            parse_device_value(obj, "\"nvme_pcie\""),
+        ) {
+            (Ok(gpu), Ok(nvme)) => slot_devices[i] = SlotDevices { gpu, nvme },
+            _ => devices_invalid = true,
         }
-    });
+    }
+    // A device assigned to both slots cannot be isolated.
+    let (d0, d1) = (slot_devices[0], slot_devices[1]);
+    if d0.bus_devs().any(|x| d1.bus_devs().any(|y| x == y)) {
+        devices_invalid = true;
+    }
+    let demo_mode = find_json_value(json, "\"demo_mode\"")
+        .and_then(parse_bool_prefix)
+        .unwrap_or(false);
+    let linux_demo = find_json_value(json, "\"linux_demo\"")
+        .and_then(parse_bool_prefix)
+        .unwrap_or(false);
     EspConfigOverrides {
         watchdog_timeout_secs,
         boot_guard_max_failures,
@@ -371,8 +516,10 @@ pub fn parse_esp_config_json(json: &str) -> EspConfigOverrides {
         chainload_under_hv,
         fallback_efi_len,
         fallback_efi_buf,
-        hidden_gpu_bdf_len,
-        hidden_gpu_bdf_buf,
+        slot_devices,
+        devices_invalid,
+        demo_mode,
+        linux_demo,
     }
 }
 
@@ -500,5 +647,39 @@ mod tests {
         assert_eq!(clamped.watchdog_timeout_secs, Some(60));
         assert_eq!(clamped.boot_guard_max_failures, Some(1));
         assert_eq!(clamped.esp_boot_logging, None);
+        assert!(!clamped.demo_mode && !clamped.linux_demo);
+        assert!(clamped.no_devices_configured());
+    }
+
+    #[test]
+    fn parses_per_slot_devices_and_rejects_bad_or_shared_ones() {
+        let json = r#"{
+            "profiles": [
+                { "id": 1, "gpu_pcie": "0000:03:00.0", "nvme_pcie": "01:00.0",
+                  "partitions": ["{a}"] },
+                { "id": 2, "gpu_pcie": null, "nvme_pcie": "02:00.0" }
+            ],
+            "protection": { "demo_mode": true, "linux_demo": true }
+        }"#;
+        let ov = parse_esp_config_json(json);
+        assert!(!ov.devices_invalid);
+        assert_eq!(ov.slot_devices[0].gpu, Some((3, 0, 0)));
+        assert_eq!(ov.slot_devices[0].nvme, Some((1, 0, 0)));
+        assert_eq!(ov.slot_devices[1].gpu, None);
+        assert_eq!(ov.slot_devices[1].nvme, Some((2, 0, 0)));
+        assert!(ov.demo_mode && ov.linux_demo);
+
+        // NEW-09: the second profile's gpu_pcie no longer leaks into slot 1, and a
+        // malformed value is an error instead of a silent 01:00.0 default.
+        let bad = r#"{"profiles":[{"gpu_pcie":"01:20.0"},{"gpu_pcie":"05:00.0"}]}"#;
+        assert!(parse_esp_config_json(bad).devices_invalid);
+        let too_long = r#"{"profiles":[{"gpu_pcie":"0000:01:00.0-and-garbage"}]}"#;
+        assert!(parse_esp_config_json(too_long).devices_invalid);
+        let shared = r#"{"profiles":[{"gpu_pcie":"01:00.0"},{"nvme_pcie":"01:00.1"}]}"#;
+        assert!(parse_esp_config_json(shared).devices_invalid);
+
+        assert_eq!(parse_bdf_str("0a:1f.7"), Some((0x0a, 0x1f, 7)));
+        assert_eq!(parse_bdf_str("0001:00:00.0"), None, "segment 0 only");
+        assert_eq!(parse_bdf_str("1:2"), None);
     }
 }

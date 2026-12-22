@@ -292,9 +292,72 @@ pub enum MapError {
     BufferTooSmall,
 }
 
+/// EFI memory types that describe device MMIO rather than memory
+/// (`EfiMemoryMappedIO = 11`, `EfiMemoryMappedIOPortSpace = 12`).
+#[must_use]
+pub const fn is_efi_mmio_type(efi_type: u32) -> bool {
+    matches!(efi_type, 11 | 12)
+}
+
+/// `true` if `pa` lies in any of `regions` (HV-02).
+#[must_use]
+pub fn regions_contain(regions: &[Region], pa: u64) -> bool {
+    regions.iter().any(|r| pa >= r.start && pa < r.end)
+}
+
+/// `true` if `[start, start + len)` intersects any of `regions` (HV-02).
+#[must_use]
+pub fn regions_overlap(regions: &[Region], start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    regions.iter().any(|r| start < r.end && end > r.start)
+}
+
+/// Allow-list decision for a guest nested page fault (HV-02): a slot may map
+/// its own RAM and addresses that the firmware memory map does not describe
+/// as memory (MMIO windows and holes). Every other memory range — the other
+/// slot, hypervisor allocations, firmware/ACPI/runtime memory and spare RAM —
+/// is denied.
+#[must_use]
+pub fn npf_allowed(pa: u64, own_start: u64, own_end: u64, memory_like: &[Region]) -> bool {
+    (pa >= own_start && pa < own_end) || !regions_contain(memory_like, pa)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npf_allow_list_denies_foreign_memory_and_allows_mmio_holes() {
+        let mem = [
+            Region {
+                start: 0,
+                end: 0x8000_0000,
+                kind: RegionType::Usable,
+            },
+            Region {
+                start: 0x1_0000_0000,
+                end: 0x2_0000_0000,
+                kind: RegionType::Reserved,
+            },
+        ];
+        let (own_s, own_e) = (0x1000_0000, 0x2000_0000);
+        assert!(npf_allowed(0x1000_1000, own_s, own_e, &mem), "own slot RAM");
+        assert!(
+            !npf_allowed(0x3000_0000, own_s, own_e, &mem),
+            "other RAM denied"
+        );
+        assert!(
+            !npf_allowed(0x1_8000_0000, own_s, own_e, &mem),
+            "reserved memory denied"
+        );
+        assert!(
+            npf_allowed(0xE000_0000, own_s, own_e, &mem),
+            "MMIO hole allowed"
+        );
+        assert!(regions_overlap(&mem, 0x7FF0_0000, 0x20_0000));
+        assert!(!regions_overlap(&mem, 0xE000_0000, 0x20_0000));
+        assert!(is_efi_mmio_type(11) && is_efi_mmio_type(12) && !is_efi_mmio_type(7));
+    }
 
     fn empty_region() -> Region {
         Region {

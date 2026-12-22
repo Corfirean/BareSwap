@@ -28,6 +28,7 @@ pub mod acpi;
 pub mod bluepill;
 pub mod com;
 pub mod e820;
+pub mod efi_memmap;
 pub mod host_env;
 pub mod iommu;
 pub mod linux_boot;

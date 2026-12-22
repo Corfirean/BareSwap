@@ -23,7 +23,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use uefi::boot::{AllocateType, LoadImageSource, MemoryType, SearchType};
 use uefi::data_types::CStr16;
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapOwned};
@@ -188,18 +188,43 @@ struct BackingPages {
     smp_cpus: usize,
     smp_aps_ready: usize,
     watchdog_timeout_ms: u64,
-    hidden_gpu_bdf_len: usize,
-    hidden_gpu_bdf_buf: [u8; 16],
+    /// Devices owned by Slot 1 / Slot 2 (HV-07); each slot is denied the other's.
+    slot_devices: [bootguard::SlotDevices; 2],
+    /// Malformed or shared device assignment in config.json (NEW-09).
+    devices_invalid: bool,
     linux_kernel: Option<LoadedKernel>,
     linux_initrd: Option<LoadedKernel>,
 }
 
+/// Maximum `(bus, device)` pairs denied to one slot: its peer's GPU + NVMe.
+const MAX_DENIED_DEVS: usize = 2;
+
 impl BackingPages {
-    fn hidden_gpu_bdf(&self) -> Option<&str> {
-        if self.hidden_gpu_bdf_len == 0 {
-            return None;
+    /// `(bus, device)` pairs that `slot` (1 or 2) must not see: the other
+    /// slot's GPU and NVMe. With no devices configured at all, the demo
+    /// default hides `01:00` from Slot 2 only (HV-07).
+    fn denied_devices(&self, slot: u32) -> ([(u8, u8); MAX_DENIED_DEVS], usize) {
+        let mut out = [(0u8, 0u8); MAX_DENIED_DEVS];
+        let none_configured = self
+            .slot_devices
+            .iter()
+            .all(|d| d.gpu.is_none() && d.nvme.is_none());
+        if none_configured {
+            if slot == 2 {
+                out[0] = (0x01, 0x00);
+                return (out, 1);
+            }
+            return (out, 0);
         }
-        core::str::from_utf8(&self.hidden_gpu_bdf_buf[..self.hidden_gpu_bdf_len]).ok()
+        let peer = if slot == 1 { 1 } else { 0 };
+        let mut n = 0;
+        for bd in self.slot_devices[peer].bus_devs() {
+            if n < MAX_DENIED_DEVS {
+                out[n] = bd;
+                n += 1;
+            }
+        }
+        (out, n)
     }
 }
 
@@ -207,6 +232,7 @@ impl BackingPages {
 struct AcpiPlatform {
     pm1a_cnt_port: u16,
     pm1b_cnt_port: Option<u16>,
+    reset_reg_port: Option<u16>,
     pm_tmr_port: Option<u16>,
     pm_tmr_32bit: bool,
     s3_slp_typ: u8,
@@ -256,6 +282,7 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
     let mut platform = AcpiPlatform {
         pm1a_cnt_port: QEMU_Q35_PM1A_CNT_PORT,
         pm1b_cnt_port: None,
+        reset_reg_port: None,
         pm_tmr_port: None,
         pm_tmr_32bit: false,
         s3_slp_typ: QEMU_S3_SLP_TYP,
@@ -315,6 +342,7 @@ unsafe fn discover_acpi(uart: &mut bareswap_hv::com::Uart, rsdp_pa: Option<u64>)
     if let Some(fadt) = fadt_info {
         platform.pm1a_cnt_port = fadt.pm1a_cnt_port;
         platform.pm1b_cnt_port = fadt.pm1b_cnt_port;
+        platform.reset_reg_port = fadt.reset_reg_port;
         platform.pm_tmr_port = fadt.pm_tmr_port;
         platform.pm_tmr_32bit = fadt.pm_tmr_32bit;
         // SAFETY: DSDT address came from validated FADT.
@@ -387,6 +415,22 @@ fn main() -> Status {
     // 2.5) Optional ESP config.json overrides + Anti-brick Boot Guard.
     let esp_cfg = load_esp_config_overrides();
     let esp_logging_enabled = esp_cfg.esp_boot_logging.unwrap_or(true);
+    // BOOT-02: an installed BareSwap only runs the real-OS path or an explicitly
+    // requested demo. Otherwise boot the original OS (or hand control back to
+    // firmware BootOrder) before touching the Boot Guard fail counter, instead of
+    // parking the machine in a self-test.
+    if !esp_cfg.chainload_under_hv && !esp_cfg.demo_mode {
+        log_line("[GUARD] neither chainload_under_hv nor demo_mode set -> booting original OS");
+        let _ = writeln!(boot_log, "mode=none -> fallback");
+        if let Some(loaded_path) = chainload_fallback_os(esp_cfg.fallback_efi_path(), &mut boot_log)
+        {
+            let _ = writeln!(boot_log, "chainloaded={loaded_path}");
+        }
+        if esp_logging_enabled {
+            write_esp_boot_log(boot_log.as_bytes());
+        }
+        return Status::ABORTED;
+    }
     let safe_key = poll_safe_key();
     let guard_decision = evaluate_nvram_boot_guard(safe_key, esp_cfg.boot_guard_max_failures);
     let _ = writeln!(
@@ -425,7 +469,18 @@ fn main() -> Status {
 
     // 5) Read-only ESP bootloader scan (stage 3 discovery; zero writes).
     scan_esp();
-    let linux_kernel = load_esp_linux_kernel();
+    // BOOT-08: a kernel on the ESP runs only with an explicit `linux_demo` opt-in,
+    // and never under Secure Boot (BareSwap cannot verify its signature).
+    let linux_kernel = if !esp_cfg.demo_mode || !esp_cfg.linux_demo {
+        None
+    } else if secure_boot_enabled() {
+        log_err(
+            "[ESP] BLOCKED (BOOT-08): Secure Boot is on; refusing unsigned EFI\\BARESWAP\\VMLINUZ",
+        );
+        None
+    } else {
+        load_esp_linux_kernel()
+    };
     let linux_initrd = if linux_kernel.is_some() {
         load_esp_optional_blob(r"EFI\BARESWAP\INITRD", MAX_LINUX_KERNEL_BYTES)
     } else {
@@ -468,10 +523,10 @@ fn main() -> Status {
     // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack
     // + 2x 4 KiB dedicated shadow LAPIC pages (HV-01, NEW-08)
     // + 6x 4 KiB dedicated host CR3 page tables (HV-01)
-    // + 515x 4 KiB AMD-Vi full 2 MiB Device Table (512 pages = 65,536 DeviceIDs) +
-    //   CmdBuf (1 page) + EvtLog (1 page) + Completion Flag (1 page) (HV-05 / NEW-15).
+    // + AMD-Vi full 2 MiB Device Table (512 pages = 65,536 DeviceIDs) +
+    //   private CmdBuf + EvtLog + Completion Flag pages per IOMMU unit (HV-05 / NEW-15).
     const HOST_CR3_PAGES: usize = 6;
-    const IOMMU_BUF_PAGES: usize = iommu::FULL_DEVTAB_PAGES + 3;
+    const IOMMU_BUF_PAGES: usize = iommu::IOMMU_BACKING_PAGES;
     let host_tables_pages =
         core::mem::size_of::<HostDescriptorTables>().div_ceil(PAGE_SIZE as usize);
     let host_env_total_pages = host_tables_pages + 1;
@@ -604,8 +659,8 @@ fn main() -> Status {
         smp_aps_ready: aps_enabled,
         watchdog_timeout_ms: u64::from(esp_cfg.watchdog_timeout_secs.unwrap_or(15).clamp(5, 60))
             * 1000,
-        hidden_gpu_bdf_len: esp_cfg.hidden_gpu_bdf_len,
-        hidden_gpu_bdf_buf: esp_cfg.hidden_gpu_bdf_buf,
+        slot_devices: esp_cfg.slot_devices,
+        devices_invalid: esp_cfg.devices_invalid,
         linux_kernel,
         linux_initrd,
     };
@@ -637,6 +692,12 @@ fn main() -> Status {
             if esp_logging_enabled {
                 write_esp_boot_log(boot_log.as_bytes());
             }
+            return Status::UNSUPPORTED;
+        }
+        // HV-01: without the image range the OS would not see the resident HV as
+        // reserved memory and would overwrite it.
+        if pages.hv_image_bytes == 0 {
+            log_err("[HV] BLOCKED (HV-01): HV image range unknown; refusing chainload_under_hv");
             return Status::UNSUPPORTED;
         }
         // HV-09 & NEW-13: configure REAL-OS MSRPM before Blue-Pill handoff (intercepts
@@ -820,7 +881,30 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         kind: RegionType::Reserved,
     }; MAX_NORMALIZED_REGIONS];
     let mut raw_count = 0usize;
+    // HV-02: every firmware-described memory range (all types except MMIO),
+    // used as the LINUX-mode #NPF allow-list.
+    let mut memory_like = [Region {
+        start: 0,
+        end: 0,
+        kind: RegionType::Reserved,
+    }; MAX_NORMALIZED_REGIONS];
+    let mut memory_like_count = 0usize;
+    let mut memory_like_truncated = false;
     for desc in mmap.entries() {
+        if !bareswap_hv::e820::is_efi_mmio_type(desc.ty.0) {
+            if memory_like_count < memory_like.len() {
+                memory_like[memory_like_count] = Region {
+                    start: desc.phys_start,
+                    end: desc
+                        .phys_start
+                        .saturating_add(desc.page_count.saturating_mul(PAGE_SIZE)),
+                    kind: RegionType::from_efi(desc.ty.0),
+                };
+                memory_like_count += 1;
+            } else {
+                memory_like_truncated = true;
+            }
+        }
         if raw_count == raw.len() {
             let _ = writeln!(uart, "[HV] WARN: EFI memory map truncated at {raw_count}");
             break;
@@ -876,11 +960,20 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let low4g_bytes: u64 = usable_low4g[..low4g_count].iter().map(Region::size).sum();
 
     if let Some(kern) = pages.linux_kernel {
+        if memory_like_truncated {
+            // HV-02: an incomplete allow-list could expose unlisted memory.
+            let _ = writeln!(
+                uart,
+                "[HV] ERROR (HV-02): memory map too large for NPF allow-list"
+            );
+            return;
+        }
         run_two_linux_demo(
             uart,
             &acpi_plat,
             &usable_low4g[..low4g_count],
             low4g_bytes,
+            &memory_like[..memory_like_count],
             pages,
             kern,
         );
@@ -994,26 +1087,26 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     // gpu_pcie consistently across both the filter table and the DEMO test address).
     let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
     let mut slot2_pcie_filter = PcieFilter::new();
-    let hidden_bdf = if let Some(bdf_str) = pages.hidden_gpu_bdf() {
-        let Some(bdf) = Bdf::parse(bdf_str) else {
-            let _ = writeln!(
-                uart,
-                "[HV] ERROR (HV-07): invalid gpu_pcie '{bdf_str}' in config.json"
-            );
-            return;
-        };
-        if !slot2_pcie_filter.hide_all_functions(bdf.bus, bdf.device) {
-            let _ = writeln!(
-                uart,
-                "[HV] ERROR (HV-07): failed to register gpu_pcie '{bdf_str}' in filter"
-            );
+    if pages.devices_invalid {
+        let _ = writeln!(
+            uart,
+            "[HV] ERROR (NEW-09): invalid gpu_pcie/nvme_pcie in config.json"
+        );
+        return;
+    }
+    let (denied2, denied2_n) = pages.denied_devices(2);
+    let mut hidden_bdf = Bdf::new(1, 0, 0).unwrap();
+    for (i, &(bus, dev)) in denied2[..denied2_n].iter().enumerate() {
+        if !slot2_pcie_filter.hide_all_functions(bus, dev) {
+            let _ = writeln!(uart, "[HV] ERROR (HV-07): device filter full");
             return;
         }
-        bdf
-    } else {
-        let _ = slot2_pcie_filter.hide_all_functions(0x01, 0x00);
-        Bdf::new(1, 0, 0).unwrap()
-    };
+        if i == 0
+            && let Some(b) = Bdf::new(bus, dev, 0)
+        {
+            hidden_bdf = b;
+        }
+    }
     let hidden_gpu_pa = ecam_base + hidden_bdf.ecam_offset(0);
 
     // SAFETY: ring 0 in 64-bit long mode.
@@ -1133,7 +1226,10 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
                 let leaf = rax as u32;
                 let subleaf = regs.rcx as u32;
                 let host_cpuid = svm::cpuid_count(leaf, subleaf);
-                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, shared_pa);
+                // HV-21: the SharedPage address is only disclosed to the guest kernel.
+                let visible_shared = if vmcb.cpl() == 0 { shared_pa } else { 0 };
+                let filtered =
+                    svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, visible_shared);
                 vmcb.set_rax(u64::from(filtered.eax));
                 regs.rbx = u64::from(filtered.ebx);
                 regs.rcx = u64::from(filtered.ecx);
@@ -1432,16 +1528,32 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
             _ => {
                 let _ = writeln!(
                     uart,
-                    "[HV] ERROR: unexpected vmexit code=0x{code:x} slot={active_slot} rip=0x{rip:x} info1=0x{:x} info2=0x{:x}",
+                    "[HV] ERROR: unexpected vmexit code=0x{code:x} slot={active_slot} rip=0x{rip:x} info1=0x{:x} info2=0x{:x} -> platform reset",
                     vmcb.exitinfo1(),
                     vmcb.exitinfo2()
                 );
-                return;
+                // HV-12: controlled reset instead of an endless HLT.
+                // SAFETY: ring 0, unrecoverable exit.
+                unsafe { svm::platform_reset_cf9() };
             }
         }
     }
 
     let _ = writeln!(uart, "[HV] ERROR: exceeded scheduler loop budget");
+}
+
+/// `true` when the firmware reports `SecureBoot = 1` (BOOT-08). An unreadable
+/// variable means the platform has no Secure Boot support.
+fn secure_boot_enabled() -> bool {
+    let mut buf = [0u8; 8];
+    let mut name_buf = [0u16; 16];
+    let Ok(name) = CStr16::from_str_with_buf("SecureBoot", &mut name_buf) else {
+        return true; // fail closed
+    };
+    match uefi::runtime::get_variable(name, &EFI_GLOBAL, &mut buf) {
+        Ok((data, _)) => data.first().copied() == Some(1),
+        Err(_) => false,
+    }
 }
 
 /// Read and print `BootOrder`. Returns the number of ids printed.
@@ -1652,6 +1764,205 @@ unsafe fn setup_linux_slot(
     Some((guest_cr3, kernel_load_pa, boot_params_pa, stack_top_pa))
 }
 
+/// One sized BAR of the hidden GPU (HV-06).
+#[derive(Clone, Copy, Default)]
+struct HiddenBar {
+    /// Physical address of the BAR register in ECAM.
+    reg_pa: u64,
+    /// 64-bit memory BAR (upper half at `reg_pa + 4`).
+    is_64: bool,
+    /// Expansion ROM BAR.
+    rom: bool,
+    size: u64,
+    base: u64,
+}
+
+/// All sized BARs of the hidden GPU's functions (HV-06).
+struct HiddenBarSet {
+    bars: [HiddenBar; bareswap_hv::pcie::BAR_TRAP_CAPACITY],
+    count: usize,
+}
+
+impl HiddenBarSet {
+    const fn new() -> Self {
+        Self {
+            bars: [HiddenBar {
+                reg_pa: 0,
+                is_64: false,
+                rom: false,
+                size: 0,
+                base: 0,
+            }; bareswap_hv::pcie::BAR_TRAP_CAPACITY],
+            count: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn push(&mut self, bar: HiddenBar) -> bool {
+        if self.count >= self.bars.len() {
+            return false;
+        }
+        self.bars[self.count] = bar;
+        self.count += 1;
+        true
+    }
+
+    /// Size every memory BAR and ROM BAR of functions 0..8 of `bus:dev`
+    /// (writes all-ones with memory/I/O decode disabled, then restores).
+    ///
+    /// # Safety
+    /// Ring 0, ECAM at `ecam_base` identity-mapped, no driver using the device.
+    unsafe fn probe(&mut self, ecam_base: u64, bus: u8, dev: u8) -> bool {
+        let rd = |pa: u64| unsafe { core::ptr::read_volatile(pa as *const u32) };
+        let wr = |pa: u64, v: u32| unsafe { core::ptr::write_volatile(pa as *mut u32, v) };
+        for func in 0..8u8 {
+            let Some(bdf) = Bdf::new(bus, dev, func) else {
+                return false;
+            };
+            let cfg = ecam_base + bdf.ecam_offset(0);
+            if rd(cfg) & 0xFFFF == 0xFFFF {
+                continue; // function absent
+            }
+            let header_type = (rd(cfg + 0x0C) >> 16) & 0x7F;
+            let (bar_count, rom_off) = match header_type {
+                0 => (6u64, 0x30u64),
+                1 => (2u64, 0x38u64),
+                _ => continue,
+            };
+            let cmd = rd(cfg + 0x04);
+            wr(cfg + 0x04, cmd & !0x3); // disable I/O + memory decode while sizing
+            let mut ok = true;
+            let mut idx = 0u64;
+            while idx < bar_count {
+                let reg = cfg + 0x10 + idx * 4;
+                let lo = rd(reg);
+                let is_64 = (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0b10 && idx + 1 < bar_count;
+                let hi = if is_64 { rd(reg + 4) } else { 0 };
+                wr(reg, 0xFFFF_FFFF);
+                if is_64 {
+                    wr(reg + 4, 0xFFFF_FFFF);
+                }
+                let probe_lo = rd(reg);
+                let probe_hi = if is_64 { Some(rd(reg + 4)) } else { None };
+                wr(reg, lo);
+                if is_64 {
+                    wr(reg + 4, hi);
+                }
+                if let Some(size) = bareswap_hv::pcie::pci_bar_size(probe_lo, probe_hi) {
+                    let base = bareswap_hv::pcie::decode_pci_mem_bar_base(
+                        lo,
+                        if is_64 { Some(hi) } else { None },
+                    )
+                    .unwrap_or(0);
+                    ok &= self.push(HiddenBar {
+                        reg_pa: reg,
+                        is_64,
+                        rom: false,
+                        size,
+                        base,
+                    });
+                }
+                idx += if is_64 { 2 } else { 1 };
+            }
+            let rom_reg = cfg + rom_off;
+            let rom_raw = rd(rom_reg);
+            wr(rom_reg, 0xFFFF_F800);
+            let rom_probe = rd(rom_reg);
+            wr(rom_reg, rom_raw);
+            let rom_mask = rom_probe & 0xFFFF_F800;
+            if rom_mask != 0 {
+                let size = u64::from((!rom_mask).wrapping_add(1));
+                let base = u64::from(rom_raw & 0xFFFF_F800);
+                ok &= self.push(HiddenBar {
+                    reg_pa: rom_reg,
+                    is_64: false,
+                    rom: true,
+                    size,
+                    base,
+                });
+            }
+            wr(cfg + 0x04, cmd);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Re-read every BAR base; returns `true` if any of them changed.
+    ///
+    /// # Safety
+    /// Ring 0, ECAM identity-mapped.
+    unsafe fn refresh_bases(&mut self) -> bool {
+        let mut moved = false;
+        for bar in &mut self.bars[..self.count] {
+            // SAFETY: `reg_pa` lies in identity-mapped ECAM (caller).
+            let lo = unsafe { core::ptr::read_volatile(bar.reg_pa as *const u32) };
+            let base = if bar.rom {
+                u64::from(lo & 0xFFFF_F800)
+            } else {
+                let hi = if bar.is_64 {
+                    // SAFETY: as above.
+                    Some(unsafe { core::ptr::read_volatile((bar.reg_pa + 4) as *const u32) })
+                } else {
+                    None
+                };
+                bareswap_hv::pcie::decode_pci_mem_bar_base(lo, hi).unwrap_or(0)
+            };
+            if base != bar.base {
+                bar.base = base;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Rebuild the Slot 2 trap table from the current bases.
+    fn rebuild_traps(&self, table: &mut BarTrapTable) -> bool {
+        table.clear();
+        self.bars[..self.count]
+            .iter()
+            .filter(|b| b.base != 0)
+            .all(|b| table.add(b.base, b.size))
+    }
+}
+
+/// AMD-Vi runtime state for the LINUX two-slot mode (HV-05 / NEW-15).
+struct IommuRuntime {
+    ivrs: IvrsInfo,
+    d1: Dte,
+    d2: Dte,
+    /// Private command-ring tail index per unit.
+    tails: [u32; iommu::MAX_IOMMU_UNITS],
+    /// Last `COMPLETION_WAIT` sequence number.
+    seq: u64,
+}
+
+/// Flush every IOMMU unit's DTE/IOTLB caches and require a hardware
+/// `COMPLETION_WAIT` confirmation from each (HV-05).
+fn iommu_flush_all_units(rt: &mut IommuRuntime, backing_pa: u64) -> bool {
+    let mut ok = true;
+    for (idx, unit) in rt.ivrs.units().iter().enumerate() {
+        let Some((cmd_buf_pa, _, flag_pa)) = iommu::unit_ring_addrs(backing_pa, idx) else {
+            return false;
+        };
+        // SAFETY: unit activated with these private RESERVED rings.
+        ok &= unsafe {
+            iommu::flush_unit_and_wait(
+                unit.mmio_base,
+                cmd_buf_pa,
+                flag_pa,
+                &mut rt.tails[idx],
+                &mut rt.seq,
+            )
+        };
+    }
+    ok
+}
+
 /// Boot two real 64-bit Linux kernels in isolated NPT slots under BareSwap
 /// AMD-V and switch between them on `HLT` yield.
 fn run_two_linux_demo(
@@ -1659,6 +1970,7 @@ fn run_two_linux_demo(
     acpi_plat: &AcpiPlatform,
     usable: &[Region],
     total_usable_bytes: u64,
+    memory_like: &[Region],
     pages: &BackingPages,
     kern: LoadedKernel,
 ) {
@@ -1803,7 +2115,7 @@ fn run_two_linux_demo(
     prot_ok &= hv_protected.add(pages.host_cr3_pa, 6 * PAGE_SIZE);
     prot_ok &= hv_protected.add(
         pages.iommu_buf_pa,
-        ((iommu::FULL_DEVTAB_PAGES + 3) as u64) * PAGE_SIZE,
+        (iommu::IOMMU_BACKING_PAGES as u64) * PAGE_SIZE,
     );
     if pages.hv_image_base_pa != 0 && pages.hv_image_bytes != 0 {
         prot_ok &= hv_protected.add(pages.hv_image_base_pa, pages.hv_image_bytes);
@@ -1838,6 +2150,19 @@ fn run_two_linux_demo(
     iopm.set_port(0x0CF9);
     iopm.set_port(0x0064);
     iopm.set_port(0x0092);
+    // HV-19: PM1b SLP_EN and the ACPI RESET_REG are intercepted (writes dropped)
+    // so a slot can neither sleep nor reset the platform behind the hypervisor.
+    if let Some(pm1b) = acpi_plat.pm1b_cnt_port {
+        iopm.set_port(pm1b);
+        iopm.set_port(pm1b.saturating_add(1));
+    }
+    if let Some(reset_port) = acpi_plat.reset_reg_port {
+        iopm.set_port(reset_port);
+    }
+    // HV-19: emulate legacy PCI config mechanism #1 with the slot's device filter.
+    for port in 0x0CF8u16..=0x0CFFu16 {
+        iopm.set_port(port);
+    }
     for port in 0x03F8u16..=0x03FFu16 {
         iopm.set_port(port);
     }
@@ -1846,38 +2171,59 @@ fn run_two_linux_demo(
     // dedicated 4-level AMD-Vi I/O Page Tables for Slot 1 & Slot 2, populate the
     // full 2 MiB (65,536 DeviceID) RESERVED Device Table, and switch DTEs +
     // INVALIDATE_IOMMU_ALL + COMPLETION_WAIT on every slot swap.
-    let hidden_gpu_bus_dev = pages
-        .hidden_gpu_bdf()
-        .and_then(Bdf::parse)
-        .map(|b| (b.bus, b.device))
-        .or(Some((0x01, 0x00)));
-    let mut iommu_ctx: Option<(IvrsInfo, Dte, Dte, u32, u64)> = None;
+    if pages.devices_invalid {
+        let _ = writeln!(
+            uart,
+            "[HV] ERROR (NEW-09): invalid or shared gpu_pcie/nvme_pcie; refusing to launch"
+        );
+        return;
+    }
+    // Devices denied to Slot 1 (index 0) and Slot 2 (index 1) (HV-07).
+    let denied = [pages.denied_devices(1), pages.denied_devices(2)];
+    let mut iommu_ctx: Option<IommuRuntime> = None;
     if let Some(ivrs) = acpi_plat.ivrs
         && ivrs.count > 0
-        && let (Ok(io_pt1), Ok(io_pt2)) = (
+    {
+        let (Ok(io_pt1), Ok(io_pt2)) = (
             iommu::build_iommu_io_pt(&mut pool1, slot1.base, slot1.size),
             iommu::build_iommu_io_pt(&mut pool2, slot2.base, slot2.size),
-        )
-        && let (Some(d1), Some(d2)) = (
+        ) else {
+            let _ = writeln!(
+                uart,
+                "[HV] ERROR (HV-05): cannot build AMD-Vi I/O page tables; refusing to launch"
+            );
+            return;
+        };
+        let (Some(d1), Some(d2)) = (
             Dte::for_slot_npt(io_pt1.phys, 1),
             Dte::for_slot_npt(io_pt2.phys, 2),
-        )
-    {
+        ) else {
+            let _ = writeln!(
+                uart,
+                "[HV] ERROR (HV-05): invalid AMD-Vi DTE; refusing to launch"
+            );
+            return;
+        };
+        let mut rt = IommuRuntime {
+            ivrs,
+            d1,
+            d2,
+            tails: [0; iommu::MAX_IOMMU_UNITS],
+            seq: 0,
+        };
         let devtab_pa = pages.iommu_buf_pa;
-        let cmd_buf_pa = pages.iommu_buf_pa + (iommu::FULL_DEVTAB_PAGES as u64) * PAGE_SIZE;
-        let evt_log_pa = cmd_buf_pa + PAGE_SIZE;
-        let comp_flag_pa = evt_log_pa + PAGE_SIZE;
-        let mut tail = 0u32;
-        let mut seq = 1u64;
         // SAFETY: `devtab_pa` owns 512 contiguous RESERVED pages (65,536 DTEs).
         unsafe {
             let dtes =
                 core::slice::from_raw_parts_mut(devtab_pa as *mut Dte, iommu::FULL_DEVTAB_ENTRIES);
-            iommu::switch_devtab_to_slot(dtes, d1, None, Dte::blocked(3));
+            iommu::switch_devtab_to_slot(dtes, d1, &denied[0].0[..denied[0].1], Dte::blocked(3));
         }
         let mut activated = 0usize;
-        for unit in ivrs.units() {
-            // SAFETY: `unit.mmio_base` came from validated ACPI IVRS; rings are RESERVED.
+        for (idx, unit) in ivrs.units().iter().enumerate() {
+            let Some((cmd_buf_pa, evt_log_pa, _)) = iommu::unit_ring_addrs(devtab_pa, idx) else {
+                break;
+            };
+            // SAFETY: `unit.mmio_base` came from validated ACPI IVRS; rings are private RESERVED pages.
             if unsafe {
                 iommu::activate_iommu_unit(
                     unit.mmio_base,
@@ -1887,26 +2233,29 @@ fn run_two_linux_demo(
                     evt_log_pa,
                 )
             } {
-                let _ = unsafe {
-                    iommu::submit_iommu_invalidate_and_wait(
-                        unit.mmio_base,
-                        cmd_buf_pa,
-                        comp_flag_pa,
-                        &mut tail,
-                        seq,
-                    )
-                };
-                seq = seq.wrapping_add(1);
                 activated += 1;
             }
         }
-        if activated > 0 {
-            iommu_ctx = Some((ivrs, d1, d2, tail, seq));
+        // HV-05: every unit must be active and confirm its flush, otherwise devices
+        // behind a unit we do not control could DMA anywhere. Refuse to launch.
+        if activated != ivrs.count || !iommu_flush_all_units(&mut rt, devtab_pa) {
+            let _ = writeln!(
+                uart,
+                "[HV] ERROR (HV-05): AMD-Vi activation/flush not confirmed (units {activated}/{}); refusing to launch",
+                ivrs.count
+            );
+            return;
         }
         let _ = writeln!(
             uart,
             "[HV] AMD-Vi I/O PT active: units={activated}/{} full_devtab=65536 slot1=0x{:x} slot2=0x{:x}",
             ivrs.count, io_pt1.phys, io_pt2.phys
+        );
+        iommu_ctx = Some(rt);
+    } else {
+        let _ = writeln!(
+            uart,
+            "[HV] WARNING (HV-05): no ACPI IVRS -> no DMA isolation between slots (demo only)"
         );
     }
     let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
@@ -1926,8 +2275,11 @@ fn run_two_linux_demo(
         // SAFETY: `rd.pa` holds `rd.len` bytes of initrd in LOADER_DATA.
         unsafe { core::slice::from_raw_parts(rd.pa as *const u8, rd.len) }
     });
-    let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple bareswap_slot=1";
-    let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple bareswap_slot=2";
+    // The demo assigns no devices, so both slots would share the platform's SATA
+    // controller (in QEMU: the ESP boot disk). PCI enumeration through CF8/CFC
+    // stays on (HV-19); only the AHCI driver is kept away from the shared disk.
+    let cmd1 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple initcall_blacklist=ahci_pci_driver_init bareswap_slot=1";
+    let cmd2 = b"earlycon=uart8250,io,0x3f8,115200n8 console=ttyS0,115200n8 nokaslr acpi=off noapic lpj=1000000 panic=1 reboot=triple initcall_blacklist=ahci_pci_driver_init bareswap_slot=2";
 
     // SAFETY: both slots are owned RAM regions.
     let Some((cr3_1, kload_1, bp_1, rsp_1)) =
@@ -1977,6 +2329,14 @@ fn run_two_linux_demo(
     // without touching guest PIC/APIC IRQs or leaking spurious vectors!
     vmcb1.enable_nmi_intercept();
     vmcb2.enable_nmi_intercept();
+    // With an initrd, a slot yields only through its PID 1 `VMMCALL`. Kernel idle
+    // `HLT` (e.g. while PCI drivers probe now that CF8/CFC works, HV-19) is a
+    // plain wait for the next interrupt, not "booted & yielded". Physical
+    // interrupts are not intercepted in LINUX, so the halted guest wakes normally.
+    if pages.linux_initrd.is_some() {
+        vmcb1.disable_hlt_intercept();
+        vmcb2.disable_hlt_intercept();
+    }
 
     let mut ext1 = ExtendedCpuState::zeroed();
     let mut ext2 = ExtendedCpuState::zeroed();
@@ -1992,19 +2352,22 @@ fn run_two_linux_demo(
         acpi_plat.mcfg.map_or((0xE000_0000, 0u8, 0xFFu8), |m| {
             (m.base_address, m.start_bus, m.end_bus)
         });
+    // HV-07: each slot is denied the other slot's GPU and NVMe controller
+    // (all 8 functions), through ECAM, CF8/CFC, IOMMU and BAR traps alike.
+    let mut slot1_pcie = PcieFilter::new();
     let mut slot2_pcie = PcieFilter::new();
-    if let Some(bdf_str) = pages.hidden_gpu_bdf() {
-        // NEW-09: hide all 8 functions of the configured GPU device (e.g. .0 + .1 audio).
-        let Some(bdf) = Bdf::parse(bdf_str) else {
-            let _ = writeln!(
-                uart,
-                "[HV] ERROR (HV-07): invalid gpu_pcie '{bdf_str}' in config.json"
-            );
-            return;
-        };
-        let _ = slot2_pcie.hide_all_functions(bdf.bus, bdf.device);
-    } else {
-        let _ = slot2_pcie.hide_all_functions(0x01, 0x00);
+    for (slot, filter) in [(1u32, &mut slot1_pcie), (2u32, &mut slot2_pcie)] {
+        let (denied, n) = pages.denied_devices(slot);
+        for &(bus, dev) in &denied[..n] {
+            if !filter.hide_all_functions(bus, dev) {
+                let _ = writeln!(
+                    uart,
+                    "[HV] ERROR (HV-07): device filter full; refusing to launch"
+                );
+                return;
+            }
+            let _ = writeln!(uart, "[HV] Slot {slot} denied device {bus:02x}:{dev:02x}.*");
+        }
     }
 
     let _ = writeln!(
@@ -2031,94 +2394,155 @@ fn run_two_linux_demo(
         let initial = unsafe { acpi::read_pm_timer(port) };
         PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
     });
-    // HV-06: trap pre-programmed BAR MMIO apertures of Slot 2's hidden GPU if present.
-    let mut slot2_bars = BarTrapTable::new();
-    if let Some(mcfg) = acpi_plat.mcfg
-        && let Some(bdf_str) = pages.hidden_gpu_bdf()
-        && let Some(bdf) = Bdf::parse(bdf_str)
-    {
-        let cfg_base = mcfg.base_address + bdf.ecam_offset(0);
-        // SAFETY: ECAM config space is identity-mapped; read vendor ID before probing BARs.
-        let vid = unsafe { core::ptr::read_volatile(cfg_base as *const u32) };
-        if (vid & 0xFFFF) != 0xFFFF {
-            let mut bar_idx = 0u16;
-            while bar_idx < 6 {
-                let off = 0x10 + bar_idx * 4;
-                // SAFETY: valid PCIe config header BAR offset within ECAM.
-                let lo =
-                    unsafe { core::ptr::read_volatile((cfg_base + u64::from(off)) as *const u32) };
-                let is_64 = (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0b10 && bar_idx + 1 < 6;
-                let hi = if is_64 {
-                    Some(unsafe {
-                        core::ptr::read_volatile((cfg_base + u64::from(off + 4)) as *const u32)
-                    })
-                } else {
-                    None
-                };
-                if let Some(bar_pa) = bareswap_hv::pcie::decode_pci_mem_bar_base(lo, hi) {
-                    let _ = slot2_bars.add(bar_pa, 0x10_0000); // trap 1 MiB minimum aperture
+    // HV-06: size every memory BAR and the ROM BAR of all 8 functions of the
+    // hidden GPU and trap the full apertures for Slot 2 (re-read before each
+    // switch to Slot 2 in case Slot 1 reassigned them).
+    // Index 0: apertures denied to Slot 1; index 1: denied to Slot 2.
+    let mut slot_bars = [BarTrapTable::new(), BarTrapTable::new()];
+    let mut hidden_bars = [HiddenBarSet::new(), HiddenBarSet::new()];
+    if let Some(mcfg) = acpi_plat.mcfg {
+        for idx in 0..2 {
+            let (list, n) = denied[idx];
+            for &(bus, dev) in &list[..n] {
+                // SAFETY: ECAM is identity-mapped and no guest runs yet, so BAR sizing
+                // with memory decode disabled cannot race with a driver.
+                if !unsafe { hidden_bars[idx].probe(mcfg.base_address, bus, dev) } {
+                    let _ = writeln!(
+                        uart,
+                        "[HV] ERROR (HV-06): cannot size BARs of {bus:02x}:{dev:02x}; refusing to launch"
+                    );
+                    return;
                 }
-                bar_idx += if is_64 { 2 } else { 1 };
+            }
+            if !hidden_bars[idx].rebuild_traps(&mut slot_bars[idx]) {
+                let _ = writeln!(
+                    uart,
+                    "[HV] ERROR (HV-06): BAR trap table full; refusing to launch"
+                );
+                return;
+            }
+            for &(base, size) in slot_bars[idx].entries() {
+                let _ = writeln!(
+                    uart,
+                    "[HV] Slot {} BAR trap: 0x{base:x} + 0x{size:x}",
+                    idx + 1
+                );
             }
         }
     }
-    // HV-11: arm hardware LAPIC periodic watchdog timer in xAPIC MMIO mode so
-    // even a busy-looping guest triggers periodic VMEXIT_INTR ticks.
+    // HV-11: periodic watchdog NMI that preempts even a `CLI; jmp $` guest.
+    // Bare metal: core performance counter 0 (guest-only cycles) -> LVTPC NMI.
+    // Nested (QEMU/KVM): LVT Timer in NMI mode, which only emulators honour.
     let host_lapic_base = {
         // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
         let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
         svm::decode_apic_base_xapic_mmio(apic_msr)
     };
-    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
-        host_lapic_base,
-        svm::lapic_divide_config(16),
-        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
-    ) {
-        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode;
-        // host IDT vector 2 (NMI on IST1) runs `bareswap_host_watchdog_isr` (`iretq`).
-        unsafe {
-            svm::arm_lapic_periodic_nmi_timer(lapic_base, div_cfg, init_cnt);
+    let nmi_source =
+        svm::select_watchdog_nmi_source(svm::running_under_hypervisor(), host_lapic_base.is_some());
+    // ~50 ms of guest execution at 2-5 GHz.
+    const WATCHDOG_PERF_PERIOD_CYCLES: u64 = 150_000_000;
+    match (nmi_source, host_lapic_base) {
+        (svm::WatchdogNmiSource::PerfCounter, Some(lapic_base)) => {
+            // SAFETY: bare metal (no hypervisor bit), validated xAPIC base, NMI gate on
+            // IST1 installed; LINUX guests use a default-deny MSRPM so they cannot
+            // reach PERF_CTL0/PERF_CTR0.
+            unsafe { svm::arm_perf_counter_nmi_watchdog(lapic_base, WATCHDOG_PERF_PERIOD_CYCLES) };
         }
+        (svm::WatchdogNmiSource::LapicTimerNested, Some(lapic_base)) => {
+            if let (Some(div_cfg), Some(init_cnt)) = (
+                svm::lapic_divide_config(16),
+                svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
+            ) {
+                // SAFETY: validated xAPIC base; guests see a shadow LAPIC page, so the
+                // physical LVT Timer belongs to the hypervisor.
+                unsafe { svm::arm_lapic_periodic_nmi_timer(lapic_base, div_cfg, init_cnt) };
+            }
+        }
+        _ => {}
     }
+    let _ = writeln!(uart, "[HV] watchdog NMI source: {nmi_source:?}");
+    let mut watchdog_nmi_ticks = 0u64;
+    let mut denied_npf = 0u64;
+    let mut guest_line_start = true;
+    let mut serial_last_hv_writes = bareswap_hv::com::hv_log_writes();
+    let mut serial_last_slot = 1u32;
+    // HV-19: per-slot latched CONFIG_ADDRESS (port 0xCF8).
+    let mut conf1_latch = [0u32; 2];
+    let mut foreign_nmis = 0u64;
 
     let mut iommu_current_slot = 1u32;
+    let mut slot_ran = [false; 2];
     for _exit_num in 0..500_000u32 {
         // NEW-15: whenever `active_slot` changes (swap or rollback), switch all 65,536
         // AMD-Vi DTEs to the active slot (blocking hidden GPU on Slot 2) and wait for
         // INVALIDATE_IOMMU_ALL + COMPLETION_WAIT before resuming the guest.
+        let slot_idx = (active_slot as usize).saturating_sub(1).min(1);
+        if active_slot != iommu_current_slot && !hidden_bars[slot_idx].is_empty() {
+            // HV-06: the other slot may have reassigned its devices' BARs.
+            // SAFETY: ECAM identity-mapped; read-only BAR base access.
+            let moved = unsafe { hidden_bars[slot_idx].refresh_bases() };
+            if moved {
+                if slot_ran[slot_idx] {
+                    // This slot may already hold NPT mappings at the new location.
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] FATAL (HV-06): denied BARs moved after slot {active_slot} ran -> platform reset"
+                    );
+                    // SAFETY: ring 0, isolation invariant broken.
+                    unsafe { svm::platform_reset_cf9() };
+                }
+                if !hidden_bars[slot_idx].rebuild_traps(&mut slot_bars[slot_idx]) {
+                    let _ = writeln!(
+                        uart,
+                        "\r\n[HV] FATAL (HV-06): BAR trap table full -> platform reset"
+                    );
+                    // SAFETY: as above.
+                    unsafe { svm::platform_reset_cf9() };
+                }
+            }
+        }
         if active_slot != iommu_current_slot
-            && let Some((ref ivrs, d1, d2, ref mut tail, ref mut seq)) = iommu_ctx
+            && let Some(ref mut rt) = iommu_ctx
         {
             let devtab_pa = pages.iommu_buf_pa;
-            let cmd_buf_pa = pages.iommu_buf_pa + (iommu::FULL_DEVTAB_PAGES as u64) * PAGE_SIZE;
-            let comp_flag_pa = cmd_buf_pa + 2 * PAGE_SIZE;
-            let (slot_dte, hide) = if active_slot == 1 {
-                (d1, None)
-            } else {
-                (d2, hidden_gpu_bus_dev)
-            };
+            let slot_dte = if active_slot == 1 { rt.d1 } else { rt.d2 };
+            let (deny_list, deny_n) = denied[slot_idx];
             // SAFETY: `devtab_pa` owns 512 contiguous RESERVED pages (65,536 DTEs).
-            unsafe {
-                let dtes = core::slice::from_raw_parts_mut(
-                    devtab_pa as *mut Dte,
-                    iommu::FULL_DEVTAB_ENTRIES,
+            let dtes = unsafe {
+                core::slice::from_raw_parts_mut(devtab_pa as *mut Dte, iommu::FULL_DEVTAB_ENTRIES)
+            };
+            iommu::switch_devtab_to_slot(dtes, slot_dte, &deny_list[..deny_n], Dte::blocked(3));
+            if !iommu_flush_all_units(rt, devtab_pa) {
+                // HV-05: stale DTE caches could let the previous slot's devices DMA into
+                // the new slot. Block every device, try once more, then reset.
+                for dte in dtes.iter_mut() {
+                    *dte = Dte::blocked(3);
+                }
+                let _ = iommu_flush_all_units(rt, devtab_pa);
+                let _ = writeln!(
+                    uart,
+                    "\r\n[HV] FATAL (HV-05): AMD-Vi flush not confirmed on slot switch -> platform reset"
                 );
-                iommu::switch_devtab_to_slot(dtes, slot_dte, hide, Dte::blocked(3));
+                // SAFETY: ring 0, unrecoverable isolation failure.
+                unsafe { svm::platform_reset_cf9() };
             }
-            for unit in ivrs.units() {
-                let _ = unsafe {
-                    iommu::submit_iommu_invalidate_and_wait(
-                        unit.mmio_base,
-                        cmd_buf_pa,
-                        comp_flag_pa,
-                        tail,
-                        *seq,
-                    )
-                };
-                *seq = seq.wrapping_add(1);
+            for (idx, unit) in rt.ivrs.units().iter().enumerate() {
+                if let Some((_, evt_log_pa, _)) = iommu::unit_ring_addrs(devtab_pa, idx) {
+                    // SAFETY: unit activated above with this private event log.
+                    let (n, first) = unsafe { iommu::drain_event_log(unit.mmio_base, evt_log_pa) };
+                    if n > 0 {
+                        let _ = writeln!(
+                            uart,
+                            "\r\n[HV] AMD-Vi unit {idx}: {n} event(s), first code {first:?}"
+                        );
+                    }
+                }
             }
-            iommu_current_slot = active_slot;
         }
+        // Slot-switch work above runs once per switch, with or without an IOMMU.
+        iommu_current_slot = active_slot;
+        slot_ran[slot_idx] = true;
         // HV-11: advance hardware PM Timer watchdog on every VMEXIT and roll back on expiry.
         let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, 0);
         if let WatchdogEvent::Expired {
@@ -2183,15 +2607,59 @@ fn run_two_linux_demo(
         let rax = vmcb.rax();
 
         match code {
-            exit_codes::INTR | exit_codes::NMI => {
-                // NEW-14 / HV-11: preemptive LAPIC NMI watchdog exit (NMI is consumed
-                // cleanly on host IDT vector 2 / IST1 via `iretq`; watchdog already ticked).
+            exit_codes::NMI => {
+                // HV-11: the NMI was taken on host IDT vector 2 after `stgi`. Decide
+                // whether it was the watchdog's or a platform NMI for the guest.
+                let watchdog_nmi = match (nmi_source, host_lapic_base) {
+                    (svm::WatchdogNmiSource::PerfCounter, Some(lapic_base)) => {
+                        // SAFETY: same preconditions as the initial arm above.
+                        let raw = unsafe { svm::read_perf_counter0() };
+                        let ours = svm::perf_counter_overflowed(raw);
+                        if ours {
+                            // SAFETY: as above.
+                            unsafe {
+                                svm::arm_perf_counter_nmi_watchdog(
+                                    lapic_base,
+                                    WATCHDOG_PERF_PERIOD_CYCLES,
+                                );
+                            }
+                        }
+                        ours
+                    }
+                    // Nested: the emulated timer is the only NMI source we expect.
+                    (svm::WatchdogNmiSource::LapicTimerNested, _) => true,
+                    _ => false,
+                };
+                if watchdog_nmi {
+                    watchdog_nmi_ticks += 1;
+                    if watchdog_nmi_ticks == 1 {
+                        let _ = writeln!(
+                            uart,
+                            "\r\n[HV] watchdog NMI tick #1 ({nmi_source:?}, host NMIs={})",
+                            host_env::HOST_NMI_COUNT.load(Ordering::Relaxed)
+                        );
+                    }
+                } else {
+                    // Platform NMI (SERR/IOCHK/hardware error): never swallow it.
+                    foreign_nmis += 1;
+                    if foreign_nmis <= 4 {
+                        let _ = writeln!(
+                            uart,
+                            "\r\n[HV] platform NMI #{foreign_nmis} reflected into slot {active_slot}"
+                        );
+                    }
+                    vmcb.inject_nmi();
+                }
             }
+            exit_codes::INTR => {}
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = regs.rcx as u32;
                 let host_cpuid = svm::cpuid_count(leaf, subleaf);
-                let filtered = svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, shared_pa);
+                // HV-21: the SharedPage address is only disclosed to the guest kernel.
+                let visible_shared = if vmcb.cpl() == 0 { shared_pa } else { 0 };
+                let filtered =
+                    svm::filter_cpuid(leaf, subleaf, host_cpuid, active_slot, visible_shared);
                 vmcb.set_rax(u64::from(filtered.eax));
                 regs.rbx = u64::from(filtered.ebx);
                 regs.rcx = u64::from(filtered.ecx);
@@ -2243,7 +2711,7 @@ fn run_two_linux_demo(
                 // backing ranges, AMD FCH reset MMIO, and >48-bit GPAs.
                 if fault_pa >= (1u64 << 48)
                     || hv_protected.contains(fault_pa)
-                    || (active_slot == 2 && slot2_bars.contains(fault_pa))
+                    || slot_bars[(active_slot as usize).saturating_sub(1).min(1)].contains(fault_pa)
                 {
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if (0xFEE0_0000..0xFEE0_1000).contains(&fault_pa) {
@@ -2268,20 +2736,23 @@ fn run_two_linux_demo(
                         "[HV] BLOCKED: Linux slot {active_slot} tried to access foreign slot PA 0x{fault_pa:x}"
                     );
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
-                } else if active_slot == 2
-                    && PcieFilter::is_in_mcfg_bounds(
-                        ecam_base,
-                        mcfg_start_bus,
-                        mcfg_end_bus,
-                        fault_pa,
-                    )
-                    && slot2_pcie.decide_ecam_access_bounded(
-                        ecam_base,
-                        mcfg_start_bus,
-                        mcfg_end_bus,
-                        fault_pa,
-                        is_write,
-                    ) != EcamAction::Passthrough
+                } else if PcieFilter::is_in_mcfg_bounds(
+                    ecam_base,
+                    mcfg_start_bus,
+                    mcfg_end_bus,
+                    fault_pa,
+                ) && (if active_slot == 2 {
+                    &slot2_pcie
+                } else {
+                    &slot1_pcie
+                })
+                .decide_ecam_access_bounded(
+                    ecam_base,
+                    mcfg_start_bus,
+                    mcfg_end_bus,
+                    fault_pa,
+                    is_write,
+                ) != EcamAction::Passthrough
                 {
                     // HV-18 & NEW-12: fetch guest instruction bytes via AMD SVM Decode Assists
                     // first, falling back to a 4-level guest CR3 VA->GPA->HPA walk confined to
@@ -2329,34 +2800,37 @@ fn run_two_linux_demo(
                         &fetched[..count]
                     };
                     if !is_write {
-                        if let Some((gpr, len)) = PcieFilter::decode_ecam_mov_read(code_bytes) {
-                            match gpr {
-                                0 => vmcb.set_rax(0xFFFF_FFFF),
-                                1 => regs.rcx = 0xFFFF_FFFF,
-                                2 => regs.rdx = 0xFFFF_FFFF,
-                                3 => regs.rbx = 0xFFFF_FFFF,
-                                5 => regs.rbp = 0xFFFF_FFFF,
-                                6 => regs.rsi = 0xFFFF_FFFF,
-                                7 => regs.rdi = 0xFFFF_FFFF,
-                                8 => regs.r8 = 0xFFFF_FFFF,
-                                9 => regs.r9 = 0xFFFF_FFFF,
-                                10 => regs.r10 = 0xFFFF_FFFF,
-                                11 => regs.r11 = 0xFFFF_FFFF,
-                                12 => regs.r12 = 0xFFFF_FFFF,
-                                13 => regs.r13 = 0xFFFF_FFFF,
-                                14 => regs.r14 = 0xFFFF_FFFF,
-                                15 => regs.r15 = 0xFFFF_FFFF,
+                        if let Some(read) = PcieFilter::decode_ecam_read(code_bytes) {
+                            // NEW-12: update the destination exactly like the CPU would
+                            // for an all-ones read (byte/word merges, AH..BH, zero-extend).
+                            let merge =
+                                |old: u64| bareswap_hv::pcie::merge_all_ones_read(old, read);
+                            match read.gpr {
+                                0 => vmcb.set_rax(merge(vmcb.rax())),
+                                1 => regs.rcx = merge(regs.rcx),
+                                2 => regs.rdx = merge(regs.rdx),
+                                3 => regs.rbx = merge(regs.rbx),
+                                4 => vmcb.set_rsp(merge(vmcb.rsp())),
+                                5 => regs.rbp = merge(regs.rbp),
+                                6 => regs.rsi = merge(regs.rsi),
+                                7 => regs.rdi = merge(regs.rdi),
+                                8 => regs.r8 = merge(regs.r8),
+                                9 => regs.r9 = merge(regs.r9),
+                                10 => regs.r10 = merge(regs.r10),
+                                11 => regs.r11 = merge(regs.r11),
+                                12 => regs.r12 = merge(regs.r12),
+                                13 => regs.r13 = merge(regs.r13),
+                                14 => regs.r14 = merge(regs.r14),
+                                15 => regs.r15 = merge(regs.r15),
                                 _ => {}
                             }
                             vmcb.set_rip(if nrip != 0 {
                                 nrip
                             } else {
-                                rip + u64::from(len)
+                                rip + u64::from(read.len)
                             });
-                        } else if nrip != 0 {
-                            vmcb.set_rax(0xFFFF_FFFF);
-                            vmcb.set_rip(nrip);
                         } else {
+                            // Undecodable read (AMD provides no nRIP on #NPF).
                             vmcb.inject_exception(13, Some(0));
                         }
                     } else if let Some(len) = PcieFilter::decode_ecam_mov_write(code_bytes) {
@@ -2370,6 +2844,22 @@ fn run_two_linux_demo(
                     } else {
                         vmcb.inject_exception(13, Some(0));
                     }
+                } else if !bareswap_hv::e820::npf_allowed(
+                    fault_pa,
+                    my_slot.base,
+                    my_slot.base + my_slot.size,
+                    memory_like,
+                ) {
+                    // HV-02: allow-list. Memory that is neither this slot's RAM nor
+                    // MMIO (firmware/ACPI/runtime areas, spare RAM) is never mapped.
+                    denied_npf += 1;
+                    if denied_npf <= 8 {
+                        let _ = writeln!(
+                            uart,
+                            "[HV] BLOCKED (HV-02): slot {active_slot} access to non-slot memory PA 0x{fault_pa:x}"
+                        );
+                    }
+                    vmcb.inject_exception(13, Some(0));
                 } else {
                     // HV-06, HV-02, NEW-02 & NEW-11: never 2 MiB-map inside ECAM, low 2 MiB
                     // (0..1 MiB already uses 4 KiB pages), or across any protected
@@ -2383,7 +2873,11 @@ fn run_two_linux_demo(
                         || overlaps_other
                         || in_ecam
                         || hv_protected.overlaps(page_2m, 0x20_0000)
-                        || (active_slot == 2 && slot2_bars.overlaps(page_2m, 0x20_0000));
+                        || slot_bars[(active_slot as usize).saturating_sub(1).min(1)]
+                            .overlaps(page_2m, 0x20_0000)
+                        || (!(page_2m >= my_slot.base
+                            && page_2m + 0x20_0000 <= my_slot.base + my_slot.size)
+                            && bareswap_hv::e820::regions_overlap(memory_like, page_2m, 0x20_0000));
                     let flags = if in_ecam {
                         GUEST_RAM_FLAGS | npt_pte::NO_EXECUTE
                     } else {
@@ -2418,7 +2912,60 @@ fn run_two_linux_demo(
                     rip + 2
                 };
                 vmcb.set_rip(next_rip);
-                if (0x03F8..=0x03FF).contains(&io.port) {
+                if io.port == bareswap_hv::pcie::CONF1_ADDR_PORT && io.access_bytes == 4 {
+                    // HV-19: latch CONFIG_ADDRESS per slot; never touch hardware here.
+                    let idx = (active_slot as usize).saturating_sub(1).min(1);
+                    if io.is_read {
+                        vmcb.set_rax(u64::from(conf1_latch[idx]));
+                    } else if !io.is_string {
+                        conf1_latch[idx] = rax as u32;
+                    }
+                } else if bareswap_hv::pcie::CONF1_DATA_PORTS.contains(&io.port) {
+                    // HV-19: same filter as ECAM; hidden or disabled -> all-ones / dropped.
+                    let idx = (active_slot as usize).saturating_sub(1).min(1);
+                    let latch = conf1_latch[idx];
+                    let filter = if active_slot == 2 {
+                        &slot2_pcie
+                    } else {
+                        &slot1_pcie
+                    };
+                    let forward = !io.is_string
+                        && filter.decide_conf1(latch) == bareswap_hv::pcie::Conf1Decision::Forward;
+                    if io.is_read {
+                        let val = if forward {
+                            // SAFETY: ring 0, single CPU owns CF8/CFC; filter allowed it.
+                            unsafe {
+                                bareswap_hv::pcie::conf1_hw_read(latch, io.port, io.access_bytes)
+                            }
+                        } else {
+                            u32::MAX
+                        };
+                        vmcb.set_rax(bareswap_hv::pcie::merge_port_read(
+                            rax,
+                            io.access_bytes,
+                            val,
+                        ));
+                    } else if forward {
+                        // SAFETY: as above.
+                        unsafe {
+                            bareswap_hv::pcie::conf1_hw_write(
+                                latch,
+                                io.port,
+                                io.access_bytes,
+                                rax as u32,
+                            );
+                        }
+                    }
+                } else if (0x0CF8..=0x0CFB).contains(&io.port) && io.port != 0x0CF9 {
+                    // Non-dword access to CF8/CFA/CFB: not an address latch; ignore.
+                    if io.is_read {
+                        vmcb.set_rax(bareswap_hv::pcie::merge_port_read(
+                            rax,
+                            io.access_bytes,
+                            u32::MAX,
+                        ));
+                    }
+                } else if (0x03F8..=0x03FF).contains(&io.port) {
                     if io.is_read {
                         let val: u8 = match io.port {
                             0x03FD => 0x60, // LSR: THRE | TEMT always ready
@@ -2428,6 +2975,24 @@ fn run_two_linux_demo(
                         vmcb.set_rax((rax & !0xFF) | u64::from(val));
                     } else if io.port == 0x03F8 {
                         let ch = (rax & 0xFF) as u8;
+                        // HV-21: prefix every guest line with its slot, and restart the
+                        // prefix after any hypervisor log output or a slot change, so
+                        // guest text never begins an unprefixed line that could forge
+                        // an `[HV]` marker.
+                        let writes = bareswap_hv::com::hv_log_writes();
+                        if writes != serial_last_hv_writes || active_slot != serial_last_slot {
+                            if !guest_line_start {
+                                uart.write_byte(b'\r');
+                                uart.write_byte(b'\n');
+                            }
+                            guest_line_start = true;
+                        }
+                        if guest_line_start {
+                            let _ = write!(uart, "[S{active_slot}] ");
+                        }
+                        serial_last_hv_writes = bareswap_hv::com::hv_log_writes();
+                        serial_last_slot = active_slot;
+                        guest_line_start = ch == b'\n';
                         if uart.is_transmitter_idle() {
                             uart.write_byte(ch);
                         }
@@ -2480,6 +3045,10 @@ fn run_two_linux_demo(
                 }
             }
             exit_codes::VMMCALL => {
+                // HV-16: the test initrd's PID 1 issues this VMMCALL from ring 3, so
+                // no CPL check here. This loop only runs with the explicit
+                // `demo_mode` + `linux_demo` opt-in (BOOT-08) and never hosts a real
+                // OS; the VMMCALL carries no request beyond "switch slot".
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 3 });
                 if active_slot == 1 && !slot1_booted {
                     slot1_booted = true;
@@ -2544,41 +3113,15 @@ fn run_two_linux_demo(
                 }
             }
             exit_codes::SHUTDOWN => {
-                if active_slot == 1 && !slot1_booted {
-                    slot1_booted = true;
-                    let _ = writeln!(
-                        uart,
-                        "\r\n[HV] === Linux Slot 1 booted & yielded (SHUTDOWN) -> switching to Linux Slot 2 (RIP=0x{:x}) ===",
-                        vmcb2.rip()
-                    );
-                    fb_con.set_fg(0x00FA_CC15);
-                    let _ = writeln!(
-                        fb_con,
-                        "\n[HV] === Linux Slot 1 OK (SHUTDOWN) -> switching to Linux Slot 2 ==="
-                    );
-                    fb_con.set_fg(0x00E2_E8F0);
-                    draw_status_bar(pages.gop_fb, 0x00EA_B308, 4);
-                    // SAFETY: ring 0, OSFXSR active.
-                    unsafe {
-                        svm::save_extended_state(&mut ext1);
-                        svm::restore_extended_state(&ext2);
-                        svm::issue_ibpb();
-                    }
-                    active_slot = 2;
-                    vmcb2.set_tlb_control(vmcb_ctrl::TLB_FLUSH_ASID);
-                } else if active_slot == 2 && !slot2_booted {
-                    let _ = writeln!(
-                        uart,
-                        "\r\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped under BareSwap AMD-V)!"
-                    );
-                    fb_con.set_fg(0x004A_DE80);
-                    let _ = writeln!(
-                        fb_con,
-                        "\n[HV] TWO-LINUX DEMO OK (Slot 1 + Slot 2 both booted & swapped)!"
-                    );
-                    draw_status_bar(pages.gop_fb, 0x0022_C55E, 6);
-                    return;
-                }
+                // HV-12: a triple fault (e.g. `panic=1 reboot=triple`) is a crash, never
+                // a successful boot/yield. Log it and reset the platform.
+                let _ = writeln!(
+                    uart,
+                    "\r\n[HV] FATAL (HV-12): Linux slot {active_slot} triple fault (SHUTDOWN) at rip=0x{rip:x} -> platform reset"
+                );
+                draw_status_bar(pages.gop_fb, 0x00EF_4444, 7);
+                // SAFETY: ring 0, unrecoverable guest state.
+                unsafe { svm::platform_reset_cf9() };
             }
             exit_codes::HLT => {
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 1 });
@@ -2657,14 +3200,21 @@ fn run_two_linux_demo(
                     vmcb.exitinfo2()
                 );
                 draw_status_bar(pages.gop_fb, 0x00EF_4444, 7); // Red (7): unexpected VMEXIT
-                return;
+                // HV-12: controlled reset instead of an endless HLT.
+                // SAFETY: ring 0, unrecoverable exit.
+                unsafe { svm::platform_reset_cf9() };
             }
         }
     }
-    let _ = writeln!(uart, "[HV] ERROR: Linux scheduler exit budget exceeded");
+    let _ = writeln!(
+        uart,
+        "[HV] ERROR: Linux scheduler exit budget exceeded -> platform reset"
+    );
     fb_con.set_fg(0x00F8_7171);
     let _ = writeln!(fb_con, "\n[HV] ERROR: Linux scheduler exit budget exceeded");
     draw_status_bar(pages.gop_fb, 0x00EF_4444, 8); // Red (8): exit budget exceeded
+    // SAFETY: ring 0; HV-12: never park the machine in an endless HLT.
+    unsafe { svm::platform_reset_cf9() };
 }
 
 /// Read an optional binary file from the ESP into a `LOADER_DATA` buffer.
@@ -2829,6 +3379,38 @@ fn bring_up_ap_svm(per_cpu: &[PerCpuPages]) -> usize {
     ctx.ready.load(Ordering::Acquire)
 }
 
+/// Full device path of `file` on the volume behind `volume` (BOOT-06).
+fn file_device_path<'a>(
+    volume: uefi::Handle,
+    file: &CStr16,
+    storage: &'a mut [core::mem::MaybeUninit<u8>],
+) -> Option<&'a uefi::proto::device_path::DevicePath> {
+    use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams};
+    use uefi::proto::device_path::DevicePath;
+    use uefi::proto::device_path::build::{self, DevicePathBuilder};
+    // SAFETY: `GetProtocol` takes no ownership; the handle stays valid during the
+    // call and every node is copied into `storage` before the scope ends.
+    let vol_dp = unsafe {
+        uefi::boot::open_protocol::<DevicePath>(
+            OpenProtocolParams {
+                handle: volume,
+                agent: uefi::boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    let mut builder = DevicePathBuilder::with_buf(storage);
+    for node in vol_dp.node_iter() {
+        builder = builder.push(&node).ok()?;
+    }
+    builder = builder
+        .push(&build::media::FilePath { path_name: file })
+        .ok()?;
+    builder.finalize().ok()
+}
+
 /// Attempt to chainload an existing UEFI OS bootloader (from `preferred_path`
 /// or standard ESP locations across all mounted FAT volumes) via
 /// `BootServices::load_image` + `start_image`.
@@ -2927,11 +3509,27 @@ fn chainload_fallback_os<'a>(
                 image_bytes.len() / 1024
             ));
             let _ = writeln!(boot_log, "chainload_attempt={rel_path}");
+            // BOOT-06: pass the full volume + file device path so the loader's
+            // `LoadedImage.DeviceHandle` / `FilePath` identify its own partition.
+            let mut dp_storage = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+            // Media FilePath nodes are absolute (`\EFI\...`); the loader derives
+            // its own directory (e.g. bootmgr -> BCD) from it.
+            let mut abs_buf = [0u16; 130];
+            let mut abs_text = alloc::string::String::with_capacity(rel_path.len() + 1);
+            abs_text.push('\\');
+            abs_text.push_str(rel_path.trim_start_matches('\\'));
+            let Ok(abs_path) = CStr16::from_str_with_buf(&abs_text, &mut abs_buf) else {
+                continue;
+            };
+            let Some(full_dp) = file_device_path(handle, abs_path, &mut dp_storage) else {
+                let _ = writeln!(boot_log, "chainload_skip_no_device_path={rel_path}");
+                continue;
+            };
             let Ok(child) = uefi::boot::load_image(
                 uefi::boot::image_handle(),
                 LoadImageSource::FromBuffer {
                     buffer: &image_bytes,
-                    file_path: None,
+                    file_path: Some(full_dp),
                 },
             ) else {
                 continue;
@@ -2951,14 +3549,19 @@ fn chainload_fallback_os<'a>(
     FALLBACK_CANDIDATES.into_iter().find(|&cand| try_path(cand))
 }
 
-/// Poll UEFI `SimpleTextInput` over a short 200 ms window for the `Esc`
-/// safe-key escape hatch (BOOT-09).
+/// Safe-key window: long enough for a human to react to the prompt (BOOT-09).
+const SAFE_KEY_WINDOW_STEPS: u32 = 20;
+const SAFE_KEY_STEP_MS: u64 = 100;
+
+/// Poll UEFI `SimpleTextInput` for the `Esc` safe-key escape hatch over a
+/// 2-second window (BOOT-09). Firmware key repeat turns a held key into a
+/// stream of key events, so "hold Esc while booting" works too.
 fn poll_safe_key() -> bool {
-    log_line("[GUARD] Press Esc to bypass hypervisor...");
-    for step in 0..4 {
+    log_line("[GUARD] Press or hold Esc within 2 s to bypass the hypervisor...");
+    for step in 0..SAFE_KEY_WINDOW_STEPS {
         let pressed = uefi::system::with_stdin(|stdin| {
             let mut saw_esc = false;
-            for _ in 0..8 {
+            for _ in 0..16 {
                 match stdin.read_key() {
                     Ok(Some(Key::Special(ScanCode::ESCAPE))) => saw_esc = true,
                     Ok(Some(_)) => {}
@@ -2970,8 +3573,8 @@ fn poll_safe_key() -> bool {
         if pressed {
             return true;
         }
-        if step < 3 {
-            uefi::boot::stall(core::time::Duration::from_millis(50));
+        if step + 1 < SAFE_KEY_WINDOW_STEPS {
+            uefi::boot::stall(core::time::Duration::from_millis(SAFE_KEY_STEP_MS));
         }
     }
     false
@@ -3002,6 +3605,86 @@ struct ExitBsHookState {
 
 type RawExitBootServicesFn =
     unsafe extern "efiapi" fn(*mut core::ffi::c_void, usize) -> uefi::Status;
+
+type RawGetMemoryMapFn = unsafe extern "efiapi" fn(
+    *mut usize,
+    *mut uefi::mem::memory_map::MemoryDescriptor,
+    *mut usize,
+    *mut usize,
+    *mut u32,
+) -> uefi::Status;
+
+static ORIG_GET_MEMORY_MAP: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// HV image range reported as `EfiReservedMemoryType` to the OS loader (HV-01).
+static HV_IMAGE_RESERVE_BASE: AtomicU64 = AtomicU64::new(0);
+static HV_IMAGE_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Extra descriptors requested on top of the firmware's size so one split
+/// of the image range always fits.
+const MEMMAP_SPLIT_SLACK_DESCS: usize = 4;
+
+/// `GetMemoryMap` hook for real-OS Blue-Pill mode (HV-01): every memory map
+/// the OS loader receives reports the hypervisor image as
+/// `EfiReservedMemoryType` instead of reclaimable `EfiLoaderCode`, so the OS
+/// never reuses the resident hypervisor's code and statics. The firmware's
+/// map key is unchanged, so `ExitBootServices(map_key)` still validates.
+unsafe extern "efiapi" fn bareswap_get_memory_map_hook(
+    size: *mut usize,
+    map: *mut uefi::mem::memory_map::MemoryDescriptor,
+    key: *mut usize,
+    desc_size: *mut usize,
+    desc_version: *mut u32,
+) -> uefi::Status {
+    let orig_ptr = ORIG_GET_MEMORY_MAP.load(Ordering::Acquire);
+    if orig_ptr.is_null() || size.is_null() {
+        return uefi::Status::INVALID_PARAMETER;
+    }
+    // SAFETY: `orig_ptr` was saved from `BootServices.get_memory_map`.
+    let orig: RawGetMemoryMapFn = unsafe { core::mem::transmute(orig_ptr) };
+    // SAFETY: `size` checked non-null; the caller owns it.
+    let capacity = unsafe { *size };
+    // SAFETY: forwarding the caller's arguments unchanged.
+    let status = unsafe { orig(size, map, key, desc_size, desc_version) };
+    let ds = if desc_size.is_null() {
+        0
+    } else {
+        unsafe { *desc_size }
+    };
+    if status == uefi::Status::BUFFER_TOO_SMALL {
+        // SAFETY: `size` is valid; leave room for the split descriptors.
+        unsafe { *size += MEMMAP_SPLIT_SLACK_DESCS * ds };
+        return status;
+    }
+    if status != uefi::Status::SUCCESS || map.is_null() || ds == 0 {
+        return status;
+    }
+    let base = HV_IMAGE_RESERVE_BASE.load(Ordering::Acquire);
+    let bytes = HV_IMAGE_RESERVE_BYTES.load(Ordering::Acquire);
+    if bytes == 0 {
+        return status;
+    }
+    // SAFETY: firmware filled `*size` bytes of the caller's `capacity`-byte buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(map.cast::<u8>(), capacity) };
+    match bareswap_hv::efi_memmap::reserve_range_in_memory_map(
+        buf,
+        unsafe { *size },
+        ds,
+        base,
+        bytes,
+    ) {
+        Ok(new_size) => {
+            // SAFETY: `size` is valid.
+            unsafe { *size = new_size };
+            status
+        }
+        Err(bareswap_hv::efi_memmap::MemMapError::BufferTooSmall(need)) => {
+            // SAFETY: `size` is valid; the OS retries with a larger buffer.
+            unsafe { *size = need + MEMMAP_SPLIT_SLACK_DESCS * ds };
+            uefi::Status::BUFFER_TOO_SMALL
+        }
+        // Never hand the OS a map that still marks the HV image as free.
+        Err(bareswap_hv::efi_memmap::MemMapError::Invalid) => uefi::Status::DEVICE_ERROR,
+    }
+}
 
 static ORIG_EXIT_BOOT_SERVICES: AtomicPtr<core::ffi::c_void> =
     AtomicPtr::new(core::ptr::null_mut());
@@ -3158,6 +3841,9 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         st.iopm_pa,
         st.msrpm_pa,
     );
+    // HV-21: keep the OS's own PAT (memory types) instead of the reset default.
+    // SAFETY: ring 0, IA32_PAT is architectural.
+    vmcb.set_g_pat(unsafe { svm::rdmsr(msr::IA32_PAT) });
     unsafe { svm::vmsave(ctx.guest_vmcb_pa) };
     draw_status_bar(st.gop_fb, 0x0022_C55E, 6); // Green: real OS running inside AMD-V Slot 1
 
@@ -3189,6 +3875,27 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                 let is_write = vmcb.exitinfo1() != 0;
                 let msr_id = ctx.regs.rcx as u32;
                 let write_val = (ctx.regs.rdx << 32) | (rax & 0xFFFF_FFFF);
+                if is_write {
+                    // HV-09: filter platform MSR writes instead of injecting #GP.
+                    // SAFETY: ring 0; SYSCFG and HWCR exist on every AMD64 CPU.
+                    let current = match msr_id {
+                        msr::SYSCFG | msr::HWCR => unsafe { svm::rdmsr(msr_id) },
+                        _ => 0,
+                    };
+                    match svm::real_os_platform_msr_write(msr_id, write_val, current) {
+                        svm::PlatformMsrWrite::NotPlatform => {}
+                        svm::PlatformMsrWrite::Ignore => {
+                            vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+                            continue;
+                        }
+                        svm::PlatformMsrWrite::Write(v) => {
+                            // SAFETY: only allow-listed benign bits differ from hardware.
+                            unsafe { svm::wrmsr(msr_id, v) };
+                            vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
+                            continue;
+                        }
+                    }
+                }
                 match svm::emulate_msr_with_cr0(
                     msr_id,
                     is_write,
@@ -3348,6 +4055,12 @@ fn install_exit_boot_services_hook(pages: &BackingPages) -> bool {
         let orig = (*bs).exit_boot_services as *mut core::ffi::c_void;
         ORIG_EXIT_BOOT_SERVICES.store(orig, Ordering::Release);
         (*bs).exit_boot_services = bareswap_exit_boot_services_hook;
+        // HV-01: report the HV image as reserved in every map the OS loader reads.
+        HV_IMAGE_RESERVE_BASE.store(pages.hv_image_base_pa, Ordering::Release);
+        HV_IMAGE_RESERVE_BYTES.store(pages.hv_image_bytes, Ordering::Release);
+        let orig_gmm = (*bs).get_memory_map as *mut core::ffi::c_void;
+        ORIG_GET_MEMORY_MAP.store(orig_gmm, Ordering::Release);
+        (*bs).get_memory_map = bareswap_get_memory_map_hook;
         (*bs).header.crc = 0;
         let hdr_size = (*bs).header.size as usize;
         if (24..=4096).contains(&hdr_size) {
@@ -3379,6 +4092,11 @@ fn uninstall_exit_boot_services_hook() {
         }
         let orig: RawExitBootServicesFn = core::mem::transmute(orig_ptr);
         (*bs).exit_boot_services = orig;
+        let orig_gmm_ptr = ORIG_GET_MEMORY_MAP.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !orig_gmm_ptr.is_null() {
+            let orig_gmm: RawGetMemoryMapFn = core::mem::transmute(orig_gmm_ptr);
+            (*bs).get_memory_map = orig_gmm;
+        }
         (*bs).header.crc = 0;
         let hdr_size = (*bs).header.size as usize;
         if (24..=4096).contains(&hdr_size) {
@@ -3437,6 +4155,9 @@ extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         st.iopm_pa,
         st.msrpm_pa,
     );
+    // HV-21: keep the OS's own PAT (memory types) instead of the reset default.
+    // SAFETY: ring 0, IA32_PAT is architectural.
+    vmcb.set_g_pat(unsafe { svm::rdmsr(msr::IA32_PAT) });
     unsafe { svm::vmsave(ctx.guest_vmcb_pa) };
 
     for _ in 0..1024u32 {

@@ -308,19 +308,26 @@ pub fn host_default_isr_addr() -> u64 {
     bareswap_host_default_isr as *const () as usize as u64
 }
 
-// Benign non-resetting IDT handler for preemptive LAPIC NMI watchdog ticks
-// (vector 2 on `IST1`, HV-11 / NEW-14).
+/// Number of NMIs the host has taken on IDT vector 2 (HV-11). Gives the
+/// serial log hard evidence that the watchdog NMI source actually fires.
+pub static HOST_NMI_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+// Benign non-resetting IDT handler for watchdog NMIs (vector 2 on `IST1`,
+// HV-11 / NEW-14).
 //
-// When the hypervisor arms the LAPIC periodic timer in NMI delivery mode with
-// `INTERCEPT_NMI` enabled in the guest VMCB, a tick preempts even a `CLI`-hung
-// guest via `VMEXIT_NMI (0x61)` without interfering with guest PIC/APIC IRQs.
-// On `stgi` after `vmrun`, the CPU delivers vector 2 to this handler on `IST1`,
-// consuming the NMI cleanly via `iretq` with zero EOI required.
+// With `INTERCEPT_NMI` set in the guest VMCB, a watchdog NMI (performance
+// counter overflow on bare metal, LVT Timer when nested) preempts even a
+// `CLI`-hung guest via `VMEXIT_NMI (0x61)` without touching guest IRQs. On
+// `stgi` after `vmrun` the CPU delivers vector 2 here on `IST1`; the handler
+// counts it and returns. The VMEXIT handler decides whether the NMI was the
+// watchdog's or must be reflected into the guest.
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 core::arch::global_asm!(
     ".global bareswap_host_watchdog_isr",
     "bareswap_host_watchdog_isr:",
+    "lock inc qword ptr [rip + {cnt}]",
     "iretq",
+    cnt = sym HOST_NMI_COUNT,
 );
 
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]

@@ -300,29 +300,49 @@ impl PcieFilter {
     /// `(dest_gpr_idx, instr_len)` (HV-18 / NEW-12).
     ///
     /// `dest_gpr_idx` uses standard x86-64 register numbering (`0=RAX, 1=RCX, 2=RDX,
-    /// 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..=15=R8..=R15`).
+    /// 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..=15=R8..=R15`). For the legacy
+    /// high-byte registers (`AH/CH/DH/BH`) it returns the containing register
+    /// (`RAX..RBX`); use [`Self::decode_ecam_read`] to learn the width.
     #[must_use]
     pub const fn decode_ecam_mov_read(bytes: &[u8]) -> Option<(u8, u8)> {
+        match Self::decode_ecam_read(bytes) {
+            Some(r) => Some((r.gpr, r.len)),
+            None => None,
+        }
+    }
+
+    /// Full decode of an ECAM `mov reg, [mem]` read: destination register,
+    /// instruction length, operand width and the legacy high-byte form
+    /// (NEW-12). Combine with [`merge_all_ones_read`] to update the register
+    /// exactly as the CPU would for an all-ones read of a hidden device.
+    #[must_use]
+    pub const fn decode_ecam_read(bytes: &[u8]) -> Option<EcamRead> {
         if bytes.is_empty() {
             return None;
         }
         let mut pos = 0usize;
+        let mut opsize16 = false;
         if bytes[pos] == 0x66 {
+            opsize16 = true;
             pos += 1;
         }
         let mut rex = 0u8;
+        let mut has_rex = false;
         if pos < bytes.len() && bytes[pos] >= 0x40 && bytes[pos] <= 0x4F {
             rex = bytes[pos];
+            has_rex = true;
             pos += 1;
         }
         if pos + 2 > bytes.len() || (bytes[pos] != 0x8A && bytes[pos] != 0x8B) {
             return None;
         }
+        let byte_op = bytes[pos] == 0x8A;
         pos += 1;
         let modrm = bytes[pos];
         pos += 1;
         let mod_bits = modrm >> 6;
-        let reg = ((modrm >> 3) & 0x7) | if (rex & 0x04) != 0 { 8 } else { 0 };
+        let reg_lo = (modrm >> 3) & 0x7;
+        let reg = reg_lo | if (rex & 0x04) != 0 { 8 } else { 0 };
         let rm = modrm & 0x7;
 
         if mod_bits == 0b11 {
@@ -348,7 +368,24 @@ impl PcieFilter {
         if pos > 15 {
             return None;
         }
-        Some((reg, pos as u8))
+        // Without any REX prefix, byte registers 4..7 are AH, CH, DH, BH.
+        let high_byte = byte_op && !has_rex && reg_lo >= 4;
+        let gpr = if high_byte { reg - 4 } else { reg };
+        let width = if byte_op {
+            1
+        } else if (rex & 0x08) != 0 {
+            8
+        } else if opsize16 {
+            2
+        } else {
+            4
+        };
+        Some(EcamRead {
+            gpr,
+            len: pos as u8,
+            width,
+            high_byte,
+        })
     }
 
     /// Decide how to handle a guest ECAM access at `fault_pa`.
@@ -375,12 +412,50 @@ impl PcieFilter {
     }
 }
 
+/// Decoded ECAM read instruction (NEW-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcamRead {
+    /// Destination GPR index (`0=RAX .. 15=R15`; containing register for `AH..BH`).
+    pub gpr: u8,
+    /// Instruction length in bytes.
+    pub len: u8,
+    /// Operand width in bytes (`1`, `2`, `4` or `8`).
+    pub width: u8,
+    /// `true` for the legacy high-byte registers `AH`, `CH`, `DH`, `BH`.
+    pub high_byte: bool,
+}
+
+/// New value of the destination register after reading all-ones from a
+/// hidden device, following x86 rules: 8- and 16-bit loads only replace
+/// their byte/word (bits 15:8 for `AH..BH`), 32-bit loads zero-extend,
+/// 64-bit loads replace everything (NEW-12).
+#[must_use]
+pub const fn merge_all_ones_read(old: u64, read: EcamRead) -> u64 {
+    match (read.width, read.high_byte) {
+        (1, true) => old | 0xFF00,
+        (1, false) => old | 0xFF,
+        (2, _) => old | 0xFFFF,
+        (8, _) => u64::MAX,
+        _ => 0xFFFF_FFFF,
+    }
+}
+
 /// Fixed-capacity `no_std` table of hidden PCIe device BAR MMIO apertures
 /// trapped on `#NPF` alongside ECAM config space (HV-06).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct BarTrapTable {
-    entries: [(u64, u64); 16],
+    entries: [(u64, u64); BAR_TRAP_CAPACITY],
     count: usize,
+}
+
+/// Capacity of [`BarTrapTable`]: 8 functions x (6 BARs + ROM) for each of the
+/// two devices (GPU + NVMe) a slot can be denied (HV-07).
+pub const BAR_TRAP_CAPACITY: usize = 112;
+
+impl Default for BarTrapTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BarTrapTable {
@@ -388,9 +463,20 @@ impl BarTrapTable {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: [(0, 0); 16],
+            entries: [(0, 0); BAR_TRAP_CAPACITY],
             count: 0,
         }
+    }
+
+    /// Remove every registered aperture.
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    /// Registered `(base, size)` apertures.
+    #[must_use]
+    pub fn entries(&self) -> &[(u64, u64)] {
+        &self.entries[..self.count]
     }
 
     /// Register a hidden PCIe BAR MMIO aperture `[base, base + size)`.
@@ -458,9 +544,218 @@ pub const fn decode_pci_mem_bar_base(bar_low: u32, bar_high: Option<u32>) -> Opt
     if base == 0 { None } else { Some(base) }
 }
 
+/// Size in bytes of a PCI memory BAR from the value read back after writing
+/// all-ones (`probe_lo`, plus `probe_hi` for the upper half of a 64-bit
+/// BAR). Returns `None` for I/O BARs, unimplemented BARs (probe reads 0) or
+/// malformed probes (HV-06).
+#[must_use]
+pub const fn pci_bar_size(probe_lo: u32, probe_hi: Option<u32>) -> Option<u64> {
+    if (probe_lo & 1) != 0 {
+        return None; // I/O space BAR
+    }
+    let is_64 = ((probe_lo >> 1) & 0x3) == 0b10;
+    let mask = match (is_64, probe_hi) {
+        (true, Some(hi)) => ((hi as u64) << 32) | (probe_lo & !0xF) as u64,
+        (true, None) => return None,
+        (false, _) => 0xFFFF_FFFF_0000_0000 | (probe_lo & !0xF) as u64,
+    };
+    if mask == 0xFFFF_FFFF_0000_0000 || mask == 0 {
+        return None; // BAR not implemented
+    }
+    let size = (!mask).wrapping_add(1);
+    if size.is_power_of_two() {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+/// Base and size of an expansion ROM BAR from its current value `raw` and
+/// the value read back after writing `0xFFFF_F800` (HV-06).
+#[must_use]
+pub const fn pci_rom_bar(raw: u32, probe: u32) -> Option<(u64, u64)> {
+    let mask = probe & 0xFFFF_F800;
+    let base = (raw & 0xFFFF_F800) as u64;
+    if mask == 0 || base == 0 {
+        return None;
+    }
+    let size = ((!mask).wrapping_add(1)) as u64;
+    if size.is_power_of_two() {
+        Some((base, size))
+    } else {
+        None
+    }
+}
+
+/// Legacy PCI configuration mechanism #1 address port (`CONFIG_ADDRESS`).
+pub const CONF1_ADDR_PORT: u16 = 0x0CF8;
+/// Legacy PCI configuration mechanism #1 data ports (`CONFIG_DATA`).
+pub const CONF1_DATA_PORTS: core::ops::RangeInclusive<u16> = 0x0CFC..=0x0CFF;
+
+/// Decode a latched `CONFIG_ADDRESS` value into the target function and
+/// register (AMD extended register bits 27:24 included). `None` when the
+/// enable bit (31) is clear (HV-19).
+#[must_use]
+pub const fn conf1_target(latch: u32) -> Option<(Bdf, u16)> {
+    if latch & (1 << 31) == 0 {
+        return None;
+    }
+    let bus = ((latch >> 16) & 0xFF) as u8;
+    let dev = ((latch >> 11) & 0x1F) as u8;
+    let func = ((latch >> 8) & 0x7) as u8;
+    let reg = (((latch >> 16) & 0xF00) | (latch & 0xFC)) as u16;
+    match Bdf::new(bus, dev, func) {
+        Some(bdf) => Some((bdf, reg)),
+        None => None,
+    }
+}
+
+/// What the hypervisor does with a guest access to a `CONFIG_DATA` port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conf1Decision {
+    /// Reads return all-ones, writes are dropped (hidden device or disabled
+    /// address).
+    Hide,
+    /// Replay the access on hardware with the guest's latched address.
+    Forward,
+}
+
+impl PcieFilter {
+    /// Apply the same per-slot device filter to legacy port `0xCF8/0xCFC`
+    /// configuration accesses as to ECAM, so a slot cannot bypass the ECAM
+    /// filter through the legacy mechanism (HV-19).
+    #[must_use]
+    pub fn decide_conf1(&self, latch: u32) -> Conf1Decision {
+        match conf1_target(latch) {
+            Some((bdf, _)) if !self.is_hidden(bdf) => Conf1Decision::Forward,
+            _ => Conf1Decision::Hide,
+        }
+    }
+}
+
+/// Merge an `IN` result of `width` bytes into `rax` like the CPU does
+/// (`IN AL`/`IN AX` keep the upper bits, `IN EAX` zero-extends) (HV-19).
+#[must_use]
+pub const fn merge_port_read(rax: u64, width: u8, value: u32) -> u64 {
+    match width {
+        1 => (rax & !0xFF) | (value as u64 & 0xFF),
+        2 => (rax & !0xFFFF) | (value as u64 & 0xFFFF),
+        _ => value as u64,
+    }
+}
+
+/// Replay a guest `CONFIG_DATA` read on hardware: write `latch` to `0xCF8`,
+/// then read `width` bytes from `port` (HV-19).
+///
+/// # Safety
+/// Ring 0, single CPU owns legacy configuration ports.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn conf1_hw_read(latch: u32, port: u16, width: u8) -> u32 {
+    // SAFETY: caller guarantees ring 0 and exclusive access.
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") CONF1_ADDR_PORT, in("eax") latch, options(nomem, nostack, preserves_flags));
+        let v: u32;
+        match width {
+            1 => {
+                let b: u8;
+                core::arch::asm!("in al, dx", out("al") b, in("dx") port, options(nomem, nostack, preserves_flags));
+                v = u32::from(b);
+            }
+            2 => {
+                let w: u16;
+                core::arch::asm!("in ax, dx", out("ax") w, in("dx") port, options(nomem, nostack, preserves_flags));
+                v = u32::from(w);
+            }
+            _ => {
+                core::arch::asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack, preserves_flags));
+            }
+        }
+        v
+    }
+}
+
+/// Replay a guest `CONFIG_DATA` write on hardware (HV-19).
+///
+/// # Safety
+/// Ring 0, single CPU owns legacy configuration ports.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn conf1_hw_write(latch: u32, port: u16, width: u8, value: u32) {
+    // SAFETY: caller guarantees ring 0 and exclusive access.
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") CONF1_ADDR_PORT, in("eax") latch, options(nomem, nostack, preserves_flags));
+        match width {
+            1 => {
+                core::arch::asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack, preserves_flags))
+            }
+            2 => {
+                core::arch::asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack, preserves_flags))
+            }
+            _ => {
+                core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conf1_filter_matches_ecam_filter() {
+        let mut f = PcieFilter::new();
+        assert!(f.hide_all_functions(0x01, 0x00));
+        // 0x8001_0000 = enable | bus 1 dev 0 fn 0 reg 0.
+        assert_eq!(
+            conf1_target(0x8001_0000),
+            Some((Bdf::new(1, 0, 0).unwrap(), 0))
+        );
+        assert_eq!(f.decide_conf1(0x8001_0000), Conf1Decision::Hide);
+        assert_eq!(
+            f.decide_conf1(0x8001_0110),
+            Conf1Decision::Hide,
+            "fn 1 hidden too"
+        );
+        assert_eq!(
+            f.decide_conf1(0x8000_F800),
+            Conf1Decision::Forward,
+            "00:1f.0 visible"
+        );
+        assert_eq!(
+            f.decide_conf1(0x0001_0000),
+            Conf1Decision::Hide,
+            "enable bit clear"
+        );
+        // AMD extended register number bits 27:24.
+        assert_eq!(conf1_target(0x8F00_0004).map(|(_, r)| r), Some(0xF04));
+        assert_eq!(merge_port_read(0x1234_5678, 1, 0xFF), 0x1234_56FF);
+        assert_eq!(merge_port_read(0x1234_5678, 2, 0xFFFF), 0x1234_FFFF);
+        assert_eq!(merge_port_read(u64::MAX, 4, 0xFFFF_FFFF), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn bar_sizing_from_all_ones_probe() {
+        // 32-bit 16 MiB non-prefetchable BAR.
+        assert_eq!(pci_bar_size(0xFF00_0000, None), Some(16 << 20));
+        // 64-bit prefetchable 8 GiB BAR (type 10b, prefetch bit 3).
+        assert_eq!(pci_bar_size(0x0000_000C, Some(0xFFFF_FFFE)), Some(8 << 30));
+        // 64-bit 256 MiB.
+        assert_eq!(
+            pci_bar_size(0xF000_000C, Some(0xFFFF_FFFF)),
+            Some(256 << 20)
+        );
+        // I/O BAR, unimplemented BAR, missing upper half.
+        assert_eq!(pci_bar_size(0xFFFF_FF01, None), None);
+        assert_eq!(pci_bar_size(0, None), None);
+        assert_eq!(pci_bar_size(0xF000_000C, None), None);
+        // ROM BAR: 128 KiB at 0xFE00_0000 (enable bit ignored for the base).
+        assert_eq!(
+            pci_rom_bar(0xFE00_0001, 0xFFFE_0001),
+            Some((0xFE00_0000, 128 << 10))
+        );
+        assert_eq!(pci_rom_bar(0, 0xFFFE_0000), None);
+        assert_eq!(pci_rom_bar(0xFE00_0000, 0), None);
+    }
 
     #[test]
     fn parse_bdf_short_and_domain_forms() {
@@ -556,6 +851,32 @@ mod tests {
         );
         // Non-MOV opcode rejected.
         assert_eq!(PcieFilter::decode_ecam_mov_read(&[0x90, 0x90]), None);
+
+        // NEW-12: high-byte registers and width-correct merges.
+        // `8A 2A` = `mov ch, [rdx]` -> RCX bits 15:8, not RBP.
+        let ch = PcieFilter::decode_ecam_read(&[0x8A, 0x2A]).unwrap();
+        assert_eq!((ch.gpr, ch.width, ch.high_byte, ch.len), (1, 1, true, 2));
+        assert_eq!(
+            merge_all_ones_read(0x1234_5678_0000_0011, ch),
+            0x1234_5678_0000_FF11
+        );
+        // `40 8A 2A` = `mov bpl, [rdx]` -> RBP low byte.
+        let bpl = PcieFilter::decode_ecam_read(&[0x40, 0x8A, 0x2A]).unwrap();
+        assert_eq!((bpl.gpr, bpl.high_byte), (5, false));
+        assert_eq!(merge_all_ones_read(0xAA00, bpl), 0xAAFF);
+        // `66 8B 02` = `mov ax, [rdx]` keeps RAX bits 63:16.
+        let ax = PcieFilter::decode_ecam_read(&[0x66, 0x8B, 0x02]).unwrap();
+        assert_eq!((ax.gpr, ax.width), (0, 2));
+        assert_eq!(
+            merge_all_ones_read(0xDEAD_0000_BEEF_0000, ax),
+            0xDEAD_0000_BEEF_FFFF
+        );
+        // `8B 02` = `mov eax, [rdx]` zero-extends.
+        let eax = PcieFilter::decode_ecam_read(&[0x8B, 0x02]).unwrap();
+        assert_eq!(merge_all_ones_read(u64::MAX, eax), 0xFFFF_FFFF);
+        // `48 8B 02` = `mov rax, [rdx]` replaces all 64 bits.
+        let rax = PcieFilter::decode_ecam_read(&[0x48, 0x8B, 0x02]).unwrap();
+        assert_eq!(merge_all_ones_read(0, rax), u64::MAX);
 
         // NEW-12: ECAM write instruction lengths + /0 reg check for C6/C7.
         // `89 07` = `mov dword ptr [rdi], eax` -> len 2.

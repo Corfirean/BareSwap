@@ -119,6 +119,7 @@ impl Uart {
     /// Write a string. Bare LF bytes are expanded to CR+LF without doubling
     /// existing CR+LF sequences.
     pub fn write_str(&self, s: &str) {
+        HV_LOG_WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut prev = 0u8;
         for b in s.bytes() {
             if b == b'\n' && prev != b'\r' {
@@ -135,6 +136,18 @@ impl Uart {
         // SAFETY: `Uart::new` guarantees ring-0 and valid 16550 port ownership.
         unsafe { inb(self.base + reg::LSR) & (LSR_THRE | LSR_TEMT) == (LSR_THRE | LSR_TEMT) }
     }
+}
+
+/// Count of hypervisor log writes ([`Uart::write_str`] / `fmt::Write`; raw
+/// [`Uart::write_byte`] is reserved for relaying guest bytes), so a relay of guest serial
+/// output can tell that the hypervisor printed in between and restart its line
+/// prefix (HV-21).
+static HV_LOG_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Current value of the hypervisor log-write counter (see [`HV_LOG_WRITES`]).
+#[must_use]
+pub fn hv_log_writes() -> u32 {
+    HV_LOG_WRITES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 impl fmt::Write for Uart {
