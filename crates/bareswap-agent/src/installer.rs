@@ -208,6 +208,72 @@ pub fn plan_uninstall(backup: &BootBackup, current_boot_order: &[u16]) -> Uninst
     }
 }
 
+/// Generate a Windows Task Scheduler XML manifest that runs
+/// `<exe_path> --confirm-boot` as `NT AUTHORITY\SYSTEM` at OS boot to disarm
+/// the UEFI `BareSwapBootState` failure counter unattended (NEW-03).
+#[must_use]
+pub fn generate_windows_boot_confirm_task_xml(exe_path: &str) -> String {
+    let escaped = exe_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>BareSwap Boot Guard healthy-boot confirmation (resets UEFI fail_count)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escaped}</Command>
+      <Arguments>--confirm-boot</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// Generate a Linux `systemd` oneshot unit that runs `<exe_path> --confirm-boot`
+/// as `root` at `multi-user.target` to disarm `BareSwapBootState` via `efivarfs`
+/// unattended (NEW-03).
+#[must_use]
+pub fn generate_linux_boot_confirm_systemd_unit(exe_path: &str) -> String {
+    let clean = exe_path.replace(['\r', '\n'], "");
+    format!(
+        "[Unit]\n\
+Description=BareSwap Boot Guard healthy-boot confirmation\n\
+After=local-fs.target\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+User=root\n\
+ExecStart={clean} --confirm-boot\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +332,19 @@ mod tests {
         let all_ids: Vec<u16> = (1u16..=0xFFFE).collect();
         let err = plan_install(&[], &all_ids, &cfg, Some(false), "backup.json").unwrap_err();
         assert_eq!(err, ConfigError::NoFreeBootId);
+    }
+
+    #[test]
+    fn boot_confirm_service_manifests_contain_system_and_confirm_flag() {
+        let xml =
+            generate_windows_boot_confirm_task_xml(r"C:\Program Files\BareSwap\bareswap-app.exe");
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<Arguments>--confirm-boot</Arguments>"));
+        assert!(xml.contains("<BootTrigger>"));
+
+        let unit = generate_linux_boot_confirm_systemd_unit("/usr/bin/bareswap-app");
+        assert!(unit.contains("User=root"));
+        assert!(unit.contains("ExecStart=/usr/bin/bareswap-app --confirm-boot"));
+        assert!(unit.contains("Type=oneshot"));
     }
 }

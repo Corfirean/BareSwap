@@ -286,6 +286,13 @@ fn get_safety_audit(state: tauri::State<AppState>) -> Result<SafetyReport, Strin
     Ok(build_safety_report(&platform, &config, load_err))
 }
 
+/// Headless CLI entry point for elevated boot-guard confirmation
+/// (`bareswap-app --confirm-boot`, invoked by Windows SYSTEM Scheduled Task
+/// or Linux systemd oneshot service, NEW-03).
+pub fn run_confirm_boot_cli() -> Result<String, String> {
+    confirm_boot_healthy()
+}
+
 /// Confirm a healthy OS boot and reset Boot Guard NVRAM failure counter (NEW-03).
 #[tauri::command]
 fn confirm_boot_healthy() -> Result<String, String> {

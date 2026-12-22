@@ -84,21 +84,26 @@ machines from hardware access:
   `IoioExitInfo` decoder, `GuestRegs`, `HostState`, `enable_svm`,
   `platform_reset_cf9`, and `vmrun_full` (`VMSAVE`/`VMLOAD` + `VMRUN`)
   assembly trampoline behind the `amdsvm` feature (verified end-to-end in
-  4-CPU QEMU). Also includes `TODO(stage-4)` building blocks for
-  preemptive `INTERCEPT_INTR` / `V_INTR_MASKING` and LAPIC timer math.
+  4-CPU QEMU). Also provides hardware preemptive `INTERCEPT_INTR` /
+  `V_INTR_MASKING` and xAPIC periodic timer programming
+  (`arm_lapic_periodic_timer`, `lapic_eoi`, `compute_apic_timer_initial_count`).
 - `iommu`: ACPI `IVRS` parser (`IVHD` `0x10`/`0x11`/`0x40` with MMIO
   deduplication; wired in `discover_acpi()` so discovered IOMMU MMIO
   apertures are added to `ProtectedRanges`), dedicated 4-level AMD-Vi
   I/O Page Table builder (`build_iommu_io_pt` with `Next Level` + `IR` +
-  `IW` on every level), and 256-bit AMD-Vi `Dte` + `DEVTAB_BASE` encoder
-  (built per slot when `IVRS` is present).
+  `IW` on every level), 256-bit AMD-Vi `Dte` + `DEVTAB_BASE`/`CMDBUF_BASE`/
+  `EVTBUF_BASE` encoders, invalidation command builders, and hardware
+  MMIO activation (`activate_iommu_unit`, `submit_iommu_invalidate_all`).
 - `host_env`: 4 KiB-aligned hypervisor host `GDT`, 104-byte `Tss64`
-  (`IST1` `#DF`/`NMI`), 256-entry `IDT`, and full `CS`/`DS`/`ES`/`SS`/
-  `TR`/`IDTR` loader (`HostDescriptorTables::load()`, wired post-
-  `ExitBootServices` in `stage2_main` and verified live in QEMU).
+  (`IST1` `#DF`/`NMI`), 256-entry `IDT` with non-resetting
+  `WATCHDOG_IRQ_VECTOR` (`0xEE`), dedicated `RESERVED` host `CR3` loader
+  (`load_host_cr3`), and full `CS`/`DS`/`ES`/`SS`/`TR`/`IDTR` loader
+  (`HostDescriptorTables::load()`, wired post-`ExitBootServices` in
+  `stage2_main` and `resident_os_host_loop`).
 - `smp`: pure `no_std` multi-core SMP AP guest coordinator (`INIT`/`SIPI`,
-  freeze/resume, TLB shootdown for up to 32 CPUs; wired in `stage2_main`
-  tracking BSP + UEFI MP Services AP bring-up).
+  freeze/resume, TLB shootdown for up to 32 CPUs), xAPIC ICR decoder
+  (`decode_lapic_icr`), and real-mode AP VMCB initializer
+  (`init_ap_real_mode_vmcb`).
 - `npt`: pure 4-level AMD NPT builder/walker over per-slot `NptPool`
   instances supporting 4 KiB and 2 MiB huge pages,
   `build_guest_identity_pt_4gib` (covering ECAM MMIO), `ProtectedRanges`,
