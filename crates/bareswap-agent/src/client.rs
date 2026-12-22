@@ -335,7 +335,7 @@ pub struct LinuxDeviceTransport {
 
 #[cfg(target_os = "linux")]
 mod linux_ffi {
-    use core::ffi::{c_int, c_ulong, c_void};
+    use core::ffi::{c_int, c_ulong};
 
     unsafe extern "C" {
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;

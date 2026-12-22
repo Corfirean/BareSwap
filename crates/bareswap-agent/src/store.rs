@@ -532,10 +532,19 @@ mod tests {
         ));
         assert!(!is_safe_esp_mirror_path(r"C:\Windows\System32\cmd.exe"));
         assert!(!is_safe_esp_mirror_path(r"S:\EFI\BARESWAP\..\config.json"));
+        assert!(!is_safe_esp_mirror_path(
+            "/boot/efi/EFI/BARESWAP/../config.json"
+        ));
+        assert!(!is_safe_esp_mirror_path("/boot/efi/EFI/config.json"));
         // Valid ESP mirror paths pass.
-        assert!(is_safe_esp_mirror_path(r"S:\EFI\BARESWAP\config.json"));
         assert!(is_safe_esp_mirror_path(
             "/boot/efi/EFI/BARESWAP/config.json"
         ));
+        // A drive-letter path is absolute only on Windows; elsewhere it is a
+        // relative file name and must be rejected.
+        assert_eq!(
+            is_safe_esp_mirror_path(r"S:\EFI\BARESWAP\config.json"),
+            cfg!(windows)
+        );
     }
 }

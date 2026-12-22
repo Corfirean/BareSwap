@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked --version 0.21.2
+        run: cargo install cargo-audit --locked --version 0.23.0
 
       - name: Audit Cargo.lock
         # Vulnerabilities fail the job; "unmaintained" notices (GTK stack) only warn.
