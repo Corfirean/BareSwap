@@ -95,18 +95,21 @@ across all supported v1 OS combinations (**Windows + Linux**,
      `\EFI\BARESWAP\boot-backup.json`).
   2. **Pre-HV Increment**: Before `ExitBootServices`, `bareswap-uefi.efi`
      reads `BareSwapBootState`:
-     - If user holds `Esc` or `Shift` (polled briefly via UEFI
-       `SimpleTextInput`), immediately bypass HV and return/chainload
-       `fallback_boot_id`.
+     - If user holds `Esc` (polled briefly via UEFI `SimpleTextInput`),
+       immediately bypass HV and return/chainload `fallback_boot_id`.
      - If `fail_count >= max_failures`, log `BYPASS_FAIL_LIMIT`, clear
        `fail_count` or keep recovery flag, and immediately bypass HV to
        boot the original OS.
      - Otherwise increment `fail_count += 1` and persist to NVRAM before
        entering SVM.
   3. **Post-Boot Disarm**: Once the guest OS reaches userspace,
-     `bareswap-agent` confirms system health and resets `fail_count = 0`
-     (via `efivarfs` on Linux / `SetFirmwareEnvironmentVariableW` on
-     Windows, or via HV mailbox).
+     `bareswap-agent` can reset `fail_count = 0` via `efivarfs` on Linux
+     or `SetFirmwareEnvironmentVariableW` (with `SeSystemEnvironmentPrivilege`
+     verified via `GetLastError() == 0`) on Windows. Currently triggered via
+     the **Reset Boot Guard** button (requires Administrator on Windows /
+     root on Linux) and attempted on startup when running under a live HV;
+     unattended confirmation via an elevated background service / scheduled
+     task is `TODO(stage-4)`.
 
 ### 3.2 Storage & Filesystem Isolation (Dual Mode)
 BareSwap supports both hardware and software disk isolation:

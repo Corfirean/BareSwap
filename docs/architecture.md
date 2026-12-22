@@ -72,12 +72,15 @@ machines from hardware access:
 - `com`: 16550 UART driver (stage-1 observability and stage-2
   post-`ExitBootServices` console via QEMU serial).
 - `svm`: CPUID feature decode + hypervisor discovery leaf filter
-  (`0x4000_0000` `"BareSwapHV\0\0"`, `0x4000_0001` slot/SharedPage PA),
-  4 KiB `Vmcb` layout builder + `EVENTINJ`, 12 KiB `Iopm` bitmap, 8 KiB
-  default-deny `Msrpm` (`allow_safe_guest_msrs`, wired in all 3 UEFI
-  modes) + `emulate_msr_with_cr0`, `ExtendedCpuState` (host `CR4.OSXSAVE`
-  + 64B-aligned `XSAVE64`/`XRSTOR64` + `XCR0` + `DR0..=DR3` + `IBPB`,
-  wired on slot swaps), SMP `PerCpuPages` / `detect_logical_cpus`,
+  (`0x4000_0000` `"BareSwapHV\0\0"`, `0x4000_0001` slot/SharedPage PA,
+  Spectre `IBRS`/`STIBP`/`STIBP_ALWAYS_ON`/`SSBD` masking),
+  4 KiB `Vmcb` layout builder + `EVENTINJ` + Decode Assists
+  (`guest_instr_bytes`), 12 KiB `Iopm` bitmap, 8 KiB `Msrpm`
+  (`allow_safe_guest_msrs` default-deny in DEMO/LINUX with native
+  `WRMSR IA32_PRED_CMD` passthrough for guest IBPB; `allow_real_os_msrs`
+  in REAL mode) + `emulate_msr_with_cr0`, `ExtendedCpuState` (host
+  `CR4.OSXSAVE` + 64B-aligned `XSAVE64`/`XRSTOR64` + `XCR0` + `DR0..=DR3`
+  + `IBPB`, wired on slot swaps), SMP `PerCpuPages` / `detect_logical_cpus`,
   `IoioExitInfo` decoder, `GuestRegs`, `HostState`, `enable_svm`,
   `platform_reset_cf9`, and `vmrun_full` (`VMSAVE`/`VMLOAD` + `VMRUN`)
   assembly trampoline behind the `amdsvm` feature (verified end-to-end in
@@ -96,10 +99,13 @@ machines from hardware access:
 - `smp`: pure `no_std` multi-core SMP AP guest coordinator (`INIT`/`SIPI`,
   freeze/resume, TLB shootdown for up to 32 CPUs; wired in `stage2_main`
   tracking BSP + UEFI MP Services AP bring-up).
-- `npt`: pure 4-level AMD NPT builder/walker over `NptPool` supporting
-  4 KiB and 2 MiB huge pages, `build_guest_identity_pt_4gib` (covering
-  ECAM MMIO), and software translation checking `VALID` + `USER` at
-  every level (verified live with `VMEXIT_NPF` isolation in QEMU).
+- `npt`: pure 4-level AMD NPT builder/walker over per-slot `NptPool`
+  instances supporting 4 KiB and 2 MiB huge pages,
+  `build_guest_identity_pt_4gib` (covering ECAM MMIO), `ProtectedRanges`,
+  4-level guest `CR3` virtual-to-physical translator
+  (`translate_guest_va_4level`), and software translation checking
+  `VALID` + `USER` at every level (verified live with `VMEXIT_NPF`
+  isolation in QEMU).
 - `linux_boot`: pure `no_std` 64-bit Linux `bzImage` parser, `BootParams`
   ("zero page") builder with slot E820 + cmdline + optional `initrd`, and
   `init_linux_guest_vmcb` (`startup_64`, verified live with two Alpine
@@ -108,7 +114,9 @@ machines from hardware access:
   for serial-less hardware diagnostics.
 - `mailbox`: pure `no_std` 4 KiB `SharedPage` hypercall dispatcher
   implementing the `bareswap-protocol` mailbox ABI with `seq` echoing.
-- `pcie`: pure PCIe `Bdf` parser, ECAM offset decoder, and per-slot
+- `pcie`: pure PCIe `Bdf` parser, MCFG-bounded ECAM offset decoder,
+  x86-64 ECAM `MOV` read/write instruction decoders
+  (`decode_ecam_mov_read`, `decode_ecam_mov_write`), and per-slot
   `PcieFilter` (hides inactive GPU and companion functions returning
   `0xFFFF_FFFF`).
 - `acpi`: checksum-validated `RSDP`/`XSDT`/`RSDT`/`FADT`/`MCFG`/DSDT

@@ -112,23 +112,33 @@ Goal: the AMD B650 target machine.
       - Extended CPU state isolation (`ExtendedCpuState`: host `CR4.OSXSAVE`
         + `CPUID 0xD` size check, 64-byte-aligned `XSAVE64`/`XRSTOR64` +
         `XCR0` + `DR0..=DR3` + `IBPB` on swap, HV-13).
-      - Default-deny `MSRPM` (`Msrpm::allow_safe_guest_msrs()`) wired across
-        DEMO, LINUX, and REAL + `emulate_msr_with_cr0` (HV-09/10) +
-        consistent CPUID/MSR Spectre bit filtering (`NEW-10`).
+      - `MSRPM` isolation (`Msrpm::allow_safe_guest_msrs()` default-deny in
+        DEMO/LINUX; `Msrpm::allow_real_os_msrs()` in REAL single-OS mode so
+        architectural OS MSRs pass through without `#GP`, NEW-13) +
+        `emulate_msr_with_cr0` (HV-09/10) + CPUID/MSR Spectre bit filtering
+        (`IBRS`/`STIBP`/`STIBP_ALWAYS_ON`/`SSBD` masked; `WRMSR IA32_PRED_CMD`
+        passes directly to hardware so guest IBPB executes natively, NEW-10).
       - Zero-aliasing low-1 MiB shadow (`NEW-01`), 4 KiB fallback on
         `SmallPageConflict` (`NEW-02`), dedicated `RESERVED` per-slot shadow
         LAPIC pages (`NEW-08`), separate per-slot NPT pools (`NEW-11`),
-        MCFG `start_bus..=end_bus` bounds (HV-06), `PcieFilter::decode_ecam_mov_read`
-        in `#NPF` ECAM spoofing (HV-18), and HV-private `HvMailboxState` (HV-17).
+        MCFG `start_bus..=end_bus` bounds (HV-06), `PcieFilter` ECAM `#NPF`
+        read/write instruction decoding via AMD SVM Decode Assists with
+        4-level guest `CR3` VA-walk fallback (HV-18 / NEW-12), consistent
+        `gpu_pcie` BDF hiding across DEMO and LINUX (HV-07 / NEW-09), and
+        HV-private `HvMailboxState` (HV-17).
       - Direct Win32 `CallNtPowerInformation` + `SetSuspendState` FFI (with
-        `SeShutdownPrivilege` / `SeSystemEnvironmentPrivilege`), CIM
-        `Win32_EncryptableVolume` probes (APP-02/11), automatic healthy-boot
-        confirmation when running under live HV + Reset Boot Guard UI button
-        (NEW-03), fail-closed `os_family` UI selector (APP-06), Rust-side swap
-        confirmation (APP-05), corrupt `profiles.json` blocking (APP-14), and
-        two-phase `BootNext` trial -> `BootOrder` install plan (APP-10).
+        `SeShutdownPrivilege` / `SeSystemEnvironmentPrivilege` verified via
+        `GetLastError() == 0`), CIM `Win32_EncryptableVolume` probes
+        (APP-02/11), Reset Boot Guard UI button + live-HV auto-confirm attempt
+        (requires Administrator on Windows / root on Linux; elevated background
+        service is `TODO(stage-4)`, NEW-03), fail-closed `os_family` UI
+        selector (APP-06), Rust-side swap confirmation (APP-05), corrupt
+        `profiles.json` blocking (APP-14), and two-phase `BootNext` trial ->
+        `BootOrder` install plan (APP-10).
 - [ ] Remaining bare-metal & architectural items (`TODO(stage-4)`):
       - Dedicated hypervisor host `CR3` page tables in `RESERVED` memory (HV-01).
+      - Elevated background service / scheduled task for unattended Boot Guard
+        `fail_count` confirmation on non-admin desktop sessions (NEW-03).
       - Live multi-core real-OS Blue-Pill AP transition (`smp.rs` tracks
         bring-up; real-OS `chainload_under_hv` remains fail-closed gated to
         1 CPU until per-AP `INIT`/`SIPI` interception is tested on AM5, HV-04).

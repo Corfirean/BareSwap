@@ -318,6 +318,7 @@ fn enable_win_privilege(priv_name: &str) -> bool {
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -372,6 +373,8 @@ fn enable_win_privilege(priv_name: &str) -> bool {
             }],
         };
         // SAFETY: `token` is a valid process token handle and `tp` is initialized.
+        // NEW-03: `AdjustTokenPrivileges` returns non-zero even when the privilege is not
+        // held (`ERROR_NOT_ALL_ASSIGNED = 1300`), so `GetLastError() == 0` MUST be checked.
         unsafe {
             AdjustTokenPrivileges(
                 token,
@@ -381,6 +384,7 @@ fn enable_win_privilege(priv_name: &str) -> bool {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ) != 0
+                && GetLastError() == 0
         }
     } else {
         false
@@ -997,5 +1001,11 @@ mod tests {
         corrupt[15] ^= 0xFF;
         assert_eq!(decode_boot_guard_fail_count(&corrupt), None);
         assert_eq!(reset_boot_guard_blob(&corrupt), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enable_win_privilege_rejects_unknown_privilege() {
+        assert!(!enable_win_privilege("SeBareSwapNonExistentPrivilege"));
     }
 }

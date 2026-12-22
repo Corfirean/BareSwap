@@ -293,7 +293,12 @@ fn confirm_boot_healthy() -> Result<String, String> {
     platform
         .confirm_healthy_boot()
         .map(|()| "Boot Guard confirmed healthy (fail_count reset).".into())
-        .map_err(|e| format!("Failed to confirm Boot Guard state: {e}"))
+        .map_err(|e| match e {
+            bareswap_agent::platform::PlatformError::PermissionDenied => {
+                "Administrator privileges required (SeSystemEnvironmentPrivilege on Windows / root on Linux) to reset Boot Guard NVRAM.".into()
+            }
+            other => format!("Failed to confirm Boot Guard state: {other}"),
+        })
 }
 
 /// Return recent swap/boot events from `swap-events.jsonl`.
