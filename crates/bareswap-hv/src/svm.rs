@@ -92,11 +92,11 @@ pub const fn filter_cpuid(
             ecx: 0,
             edx: 0,
         },
-        // NEW-10: hide Spectre MSR bits (IBRS=14, STIBP=15, SSBD=24) whose MSR
-        // (IA32_SPEC_CTRL=0x48) is not per-slot virtualized; keep IBPB=12 since
-        // WRMSR(IA32_PRED_CMD=0x49) is supported in emulate_msr_with_cr0.
+        // NEW-10: hide Spectre MSR bits (IBRS=14, STIBP=15, STIBP_ALWAYS_ON=17, SSBD=24)
+        // whose MSR (IA32_SPEC_CTRL=0x48) is not per-slot virtualized; keep IBPB=12
+        // since WRMSR(IA32_PRED_CMD=0x49) passes directly to hardware in MSRPM.
         0x8000_0008 => CpuidResult {
-            ebx: host.ebx & !((1 << 14) | (1 << 15) | (1 << 24)),
+            ebx: host.ebx & !((1 << 14) | (1 << 15) | (1 << 17) | (1 << 24)),
             ..host
         },
         _ => host,
@@ -397,6 +397,10 @@ pub mod vmcb_ctrl {
     pub const N_CR3: usize = 0x00B0;
     /// Next sequential RIP saved on VMEXIT (when `NRIPS` is supported).
     pub const NRIP: usize = 0x00C8;
+    /// Decode Assists: number of valid guest instruction bytes (`u8`, 0..=15, NEW-12).
+    pub const NUM_GUEST_INSTR_BYTES: usize = 0x00D0;
+    /// Decode Assists: up to 15 fetched guest instruction bytes (`0x0D1..=0x0DF`, NEW-12).
+    pub const GUEST_INSTR_BYTES: usize = 0x00D1;
 
     /// `INTERCEPT_MISC1` bit 0: intercept physical external interrupts (`INTR`, HV-11).
     pub const INTERCEPT_INTR: u32 = 1 << 0;
@@ -634,6 +638,21 @@ impl Vmcb {
     #[must_use]
     pub fn nrip(&self) -> u64 {
         self.read_u64(vmcb_ctrl::NRIP)
+    }
+
+    /// Borrow guest instruction bytes captured by AMD SVM Decode Assists
+    /// (`VMCB + 0x0D0..=0x0DF`, NEW-12). Returns an empty slice if Decode
+    /// Assists is unavailable or did not populate bytes for this exit.
+    #[must_use]
+    pub fn guest_instr_bytes(&self) -> &[u8] {
+        let len = (self.bytes[vmcb_ctrl::NUM_GUEST_INSTR_BYTES] as usize).min(15);
+        &self.bytes[vmcb_ctrl::GUEST_INSTR_BYTES..vmcb_ctrl::GUEST_INSTR_BYTES + len]
+    }
+
+    /// Read guest `CR3`.
+    #[must_use]
+    pub fn cr3(&self) -> u64 {
+        self.read_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::CR3) as usize)
     }
 
     /// Read guest `RIP`.
@@ -921,6 +940,26 @@ impl Msrpm {
         }
         // HV-09: allow fast guest RDMSR(IA32_TSC) but trap WRMSR so a guest
         // cannot clobber the host CPU's Time Stamp Counter.
+        self.set_intercept(msr::IA32_TSC, false, true);
+        // NEW-10: allow direct guest WRMSR(IA32_PRED_CMD=0x49) so guest IBPB
+        // executes directly on hardware without VMEXIT (read stays trapped).
+        self.set_intercept(msr::IA32_PRED_CMD, true, false);
+    }
+
+    /// Configure an MSRPM tailored for single-OS real-OS Blue-Pill mode (NEW-13):
+    /// allows standard architectural/OS MSRs (`MCG_CAP`, `PATCH_LEVEL`, `x2APIC`,
+    /// `SPEC_CTRL`, `PRED_CMD`, `MTRR`, `PERF`) natively so Windows/Linux boot
+    /// without `#GP` storms, while trapping hypervisor- and platform-sensitive
+    /// MSRs (`EFER`, `VM_CR`, `VM_HSAVE_PA`, `SYSCFG`, `TOP_MEM`, `TOP_MEM2`,
+    /// `IA32_TSC` writes).
+    pub fn allow_real_os_msrs(&mut self) {
+        self.zero();
+        self.set_intercept(msr::EFER, true, true);
+        self.set_intercept(msr::VM_CR, true, true);
+        self.set_intercept(msr::VM_HSAVE_PA, true, true);
+        self.set_intercept(msr::SYSCFG, true, true);
+        self.set_intercept(msr::TOP_MEM, true, true);
+        self.set_intercept(msr::TOP_MEM2, true, true);
         self.set_intercept(msr::IA32_TSC, false, true);
     }
 
@@ -2296,8 +2335,42 @@ mod tests {
         assert_eq!(msrpm.is_intercepted(msr::KERNEL_GS_BASE), (false, false));
         assert_eq!(msrpm.is_intercepted(msr::LSTAR), (false, false));
         assert_eq!(msrpm.is_intercepted(msr::IA32_PAT), (false, false));
-        // HV-09: IA32_TSC reads pass through, writes are trapped.
+        // HV-09: allow fast RDMSR(IA32_TSC), trap WRMSR; NEW-10: direct WRMSR(IA32_PRED_CMD).
         assert_eq!(msrpm.is_intercepted(msr::IA32_TSC), (false, true));
+        assert_eq!(msrpm.is_intercepted(msr::IA32_PRED_CMD), (true, false));
+
+        // NEW-10: STIBP_ALWAYS_ON (bit 17) + IBRS/STIBP/SSBD masked; IBPB (bit 12) kept.
+        let ext8 = filter_cpuid(
+            0x8000_0008,
+            0,
+            CpuidResult {
+                eax: 0,
+                ebx: (1 << 12) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 24),
+                ecx: 0,
+                edx: 0,
+            },
+            1,
+            0,
+        );
+        assert_eq!(ext8.ebx, 1 << 12);
+
+        // NEW-13: REAL-mode MSRPM passes OS MSRs (MCG_CAP, x2APIC) and traps SVM/platform MSRs.
+        let mut real_msrpm = Msrpm::zeroed();
+        real_msrpm.allow_real_os_msrs();
+        assert_eq!(real_msrpm.is_intercepted(msr::EFER), (true, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::VM_CR), (true, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::SYSCFG), (true, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::TOP_MEM), (true, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::IA32_TSC), (false, true));
+        assert_eq!(real_msrpm.is_intercepted(0x0179), (false, false)); // MCG_CAP
+        assert_eq!(real_msrpm.is_intercepted(0x0802), (false, false)); // x2APIC ID
+
+        // NEW-12: VMCB Decode Assists accessor.
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.bytes[vmcb_ctrl::NUM_GUEST_INSTR_BYTES] = 3;
+        vmcb.bytes[vmcb_ctrl::GUEST_INSTR_BYTES..vmcb_ctrl::GUEST_INSTR_BYTES + 3]
+            .copy_from_slice(&[0x41, 0x8B, 0x3B]);
+        assert_eq!(vmcb.guest_instr_bytes(), &[0x41, 0x8B, 0x3B]);
 
         // Host-sensitive / SVM / AMD platform MSRs remain trapped (HV-09).
         assert_eq!(msrpm.is_intercepted(msr::EFER), (true, true));

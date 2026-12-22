@@ -411,6 +411,47 @@ pub fn unmap_page_4k(pool: &mut NptPool<'_>, root: NptRoot, guest_pa: u64) -> Re
     Ok(())
 }
 
+/// Translate a 64-bit guest virtual address (`guest_va`) through the guest's
+/// 4-level x86-64 page tables rooted at `guest_cr3` using caller-provided
+/// `read_u64(gpa) -> Option<u64>` (NEW-12: fallback when SVM Decode Assists is
+/// unavailable, e.g. QEMU TCG).
+#[must_use]
+pub fn translate_guest_va_4level<F>(guest_cr3: u64, guest_va: u64, read_u64: F) -> Option<u64>
+where
+    F: Fn(u64) -> Option<u64>,
+{
+    let (i4, i3, i2, i1) = indices(guest_va);
+    let pml4_base = guest_cr3 & npt_pte::PA_MASK;
+    let pml4e = read_u64(pml4_base + (i4 as u64) * 8)?;
+    if pml4e & npt_pte::VALID == 0 {
+        return None;
+    }
+    let pdpt_base = pml4e & npt_pte::PA_MASK;
+    let pdpte = read_u64(pdpt_base + (i3 as u64) * 8)?;
+    if pdpte & npt_pte::VALID == 0 {
+        return None;
+    }
+    if pdpte & npt_pte::PAGE_SIZE_BIT != 0 {
+        let base = pdpte & !0x3FFF_FFFF & npt_pte::PA_MASK;
+        return Some(base | (guest_va & 0x3FFF_FFFF));
+    }
+    let pd_base = pdpte & npt_pte::PA_MASK;
+    let pde = read_u64(pd_base + (i2 as u64) * 8)?;
+    if pde & npt_pte::VALID == 0 {
+        return None;
+    }
+    if pde & npt_pte::PAGE_SIZE_BIT != 0 {
+        let base = pde & !(LARGE_PAGE_SIZE - 1) & npt_pte::PA_MASK;
+        return Some(base | (guest_va & (LARGE_PAGE_SIZE - 1)));
+    }
+    let pt_base = pde & npt_pte::PA_MASK;
+    let pte = read_u64(pt_base + (i1 as u64) * 8)?;
+    if pte & npt_pte::VALID == 0 {
+        return None;
+    }
+    Some((pte & npt_pte::PA_MASK) | (guest_va & (PAGE_SIZE - 1)))
+}
+
 /// Software walk of a guest physical address through `root`.
 ///
 /// Returns `Some(host_pa)` only when `VALID` and `USER` are set at every
@@ -659,5 +700,70 @@ mod tests {
             translate(&pool, root, slot_base + 0x20_0000),
             Some(slot_base + 0x20_0000)
         );
+    }
+
+    #[test]
+    fn separate_slot_npt_pools_isolate_exhaustion_and_protected_real_map() {
+        // NEW-11: exhausting Slot 1's NPT pool must not affect Slot 2's NPT pool.
+        let mut frames = vec![PageTable::zeroed(); 16];
+        let (f1, f2) = frames.split_at_mut(8);
+        let mut pool1 = NptPool::new(f1, BASE_PA);
+        let mut pool2 = NptPool::new(f2, BASE_PA + 8 * PAGE_SIZE);
+        let root1 = create_root(&mut pool1).unwrap();
+        let root2 = create_root(&mut pool2).unwrap();
+
+        // Exhaust pool1 completely.
+        let mut exhausted = false;
+        for i in 0..16u64 {
+            let gpa = (i + 1) * 0x80_0000_0000; // distinct PML4 entries
+            if map_page_4k(&mut pool1, root1, gpa, gpa, GUEST_RAM_FLAGS).is_err() {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted);
+        // pool2 still maps cleanly!
+        map_page_4k(&mut pool2, root2, 0x2000_0000, 0x2000_0000, GUEST_RAM_FLAGS).unwrap();
+        assert_eq!(translate(&pool2, root2, 0x2000_0000), Some(0x2000_0000));
+
+        // HV-02 REAL order: skip 2 MiB chunks overlapping hv_protected, map neighbors at 4 KiB.
+        let mut prot = ProtectedRanges::new();
+        assert!(prot.add(0x0040_1000, PAGE_SIZE));
+        let mut real_frames = vec![PageTable::zeroed(); 16];
+        let mut rpool = NptPool::new(&mut real_frames, BASE_PA);
+        let rroot = create_root(&mut rpool).unwrap();
+        for chunk in 0..4u64 {
+            let addr = chunk * LARGE_PAGE_SIZE;
+            if !prot.overlaps(addr, LARGE_PAGE_SIZE) {
+                map_identity_range(&mut rpool, rroot, addr, LARGE_PAGE_SIZE, GUEST_RAM_FLAGS)
+                    .unwrap();
+            }
+        }
+        assert_eq!(translate(&rpool, rroot, 0x0040_1000), None); // protected!
+        assert_eq!(translate(&rpool, rroot, 0x0020_0000), Some(0x0020_0000)); // normal RAM mapped
+        // Neighboring non-protected 4 KiB page maps lazily without touching protected page.
+        map_page_4k(&mut rpool, rroot, 0x0040_2000, 0x0040_2000, GUEST_RAM_FLAGS).unwrap();
+        assert_eq!(translate(&rpool, rroot, 0x0040_2000), Some(0x0040_2000));
+        assert_eq!(translate(&rpool, rroot, 0x0040_1000), None);
+    }
+
+    #[test]
+    fn translates_high_canonical_linux_va_through_guest_4level_pt() {
+        // NEW-12: verify high-canonical Linux kernel RIP (0xFFFF_FFFF_8100_0123)
+        // translates to physical address via guest CR3 4-level page tables.
+        let mut tables = [PageTable::zeroed(); 4];
+        let base = 0x1000_0000u64;
+        // VA 0xFFFF_FFFF_8100_0123 => i4=511, i3=510, i2=8, offset=0x123 (2 MiB page)
+        tables[0].entries[511] = (base + PAGE_SIZE) | npt_pte::VALID;
+        tables[1].entries[510] = (base + 2 * PAGE_SIZE) | npt_pte::VALID;
+        tables[2].entries[8] = 0x1200_0000 | npt_pte::VALID | npt_pte::PAGE_SIZE_BIT;
+
+        let pa = translate_guest_va_4level(base, 0xFFFF_FFFF_8100_0123, |gpa| {
+            let off = gpa.checked_sub(base)?;
+            let idx = (off / PAGE_SIZE) as usize;
+            let entry = ((off % PAGE_SIZE) / 8) as usize;
+            tables.get(idx).map(|t| t.entries[entry])
+        });
+        assert_eq!(pa, Some(0x1200_0123));
     }
 }

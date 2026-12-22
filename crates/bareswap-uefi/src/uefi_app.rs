@@ -49,7 +49,7 @@ use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, HvMailboxState, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, ProtectedRanges, build_guest_identity_pt_4gib,
-    create_root, map_identity_range, map_page_4k, npt_pte,
+    create_root, map_identity_range, map_page_4k, npt_pte, translate_guest_va_4level,
 };
 use bareswap_hv::pcie::{Bdf, EcamAction, PcieFilter};
 use bareswap_hv::protocol::SLOT_NONE;
@@ -611,13 +611,14 @@ fn main() -> Status {
             }
             return Status::UNSUPPORTED;
         }
-        // HV-09: configure default-deny MSRPM before Blue-Pill handoff (do NOT overwrite!).
+        // HV-09 & NEW-13: configure REAL-OS MSRPM before Blue-Pill handoff (intercepts
+        // SVM/EFER/SYSCFG/TOP_MEM/TSC-write while passing through architectural Windows/Linux MSRs).
         // SAFETY: `msrpm_pa` owns 2 contiguous 4 KiB pages; `iopm_pa` owns 3 pages.
         if unsafe { svm::enable_svm(bsp.hsave_pa) }.is_ok() {
             let iopm = unsafe { &mut *(pages.iopm_pa as *mut Iopm) };
             iopm.zero();
             let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
-            msrpm.allow_safe_guest_msrs();
+            msrpm.allow_real_os_msrs();
 
             if install_exit_boot_services_hook(&pages) {
                 log_line(&alloc::format!(
@@ -929,21 +930,31 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let shared1 = unsafe { &mut *(shared_1_pa as *mut SharedPage) };
     let shared2 = unsafe { &mut *(shared_2_pa as *mut SharedPage) };
 
-    // Configure PCIe ECAM GPU filter for Slot 2 (HV-07: honor ESP config.json gpu_pcie).
+    // Configure PCIe ECAM GPU filter for Slot 2 (HV-07 & NEW-09: honor ESP config.json
+    // gpu_pcie consistently across both the filter table and the DEMO test address).
     let ecam_base = acpi_plat.mcfg.map_or(0xE000_0000, |m| m.base_address);
     let mut slot2_pcie_filter = PcieFilter::new();
-    if let Some(bdf_str) = pages.hidden_gpu_bdf() {
-        if slot2_pcie_filter.hide_bdf_strings(&[bdf_str]).is_err() {
+    let hidden_bdf = if let Some(bdf_str) = pages.hidden_gpu_bdf() {
+        let Some(bdf) = Bdf::parse(bdf_str) else {
             let _ = writeln!(
                 uart,
                 "[HV] ERROR (HV-07): invalid gpu_pcie '{bdf_str}' in config.json"
             );
             return;
+        };
+        if !slot2_pcie_filter.hide_all_functions(bdf.bus, bdf.device) {
+            let _ = writeln!(
+                uart,
+                "[HV] ERROR (HV-07): failed to register gpu_pcie '{bdf_str}' in filter"
+            );
+            return;
         }
+        bdf
     } else {
         let _ = slot2_pcie_filter.hide_all_functions(0x01, 0x00);
-    }
-    let hidden_gpu_pa = ecam_base + Bdf::new(1, 0, 0).unwrap().ecam_offset(0);
+        Bdf::new(1, 0, 0).unwrap()
+    };
+    let hidden_gpu_pa = ecam_base + hidden_bdf.ecam_offset(0);
 
     // SAFETY: ring 0 in 64-bit long mode.
     let host = unsafe { svm::capture_host_state() };
@@ -2002,7 +2013,17 @@ fn run_two_linux_demo(
                         vmcb.inject_exception(13, Some(0));
                         continue;
                     }
-                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                    MsrAction::IgnoreWrite => {}
+                    MsrAction::Passthrough => {
+                        // SAFETY: ring 0, MSR was explicitly permitted by `emulate_msr_with_cr0`.
+                        if is_write {
+                            unsafe { svm::wrmsr(msr_id, write_val) };
+                        } else {
+                            let val = unsafe { svm::rdmsr(msr_id) };
+                            vmcb.set_rax(val & 0xFFFF_FFFF);
+                            regs.rdx = val >> 32;
+                        }
+                    }
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
             }
@@ -2054,21 +2075,53 @@ fn run_two_linux_demo(
                         is_write,
                     ) != EcamAction::Passthrough
                 {
-                    // HV-18: decode destination GPR and exact instruction length when
-                    // RIP lies inside the slot's identity-mapped RAM; inject #GP(0)
-                    // on undecodable non-MOV instructions instead of jumping into mid-op.
-                    if !is_write {
-                        let decoded = if rip >= my_slot.base
-                            && rip.saturating_add(15) <= my_slot.base + my_slot.size
+                    // HV-18 & NEW-12: fetch guest instruction bytes via AMD SVM Decode Assists
+                    // first, falling back to a 4-level guest CR3 VA->GPA->HPA walk confined to
+                    // `my_slot`'s RAM so high-canonical Linux RIPs (`0xFFFF_FFFF_81...`) decode
+                    // cleanly on both hardware and QEMU TCG.
+                    let my_low_hpa = if active_slot == 1 { low1_hpa } else { low2_hpa };
+                    let gpa_to_hpa = |gpa: u64, len: u64| -> Option<u64> {
+                        let end = gpa.checked_add(len)?;
+                        if end <= 0x10_0000 {
+                            Some(my_low_hpa + gpa)
+                        } else if gpa >= my_slot.base
+                            && end <= my_slot.base + my_slot.size
+                            && (end <= my_slot.base + 0x10_0000 || gpa >= my_slot.base + 0x20_0000)
                         {
-                            // SAFETY: `rip..rip+15` is verified within `my_slot`'s RAM.
-                            let code_bytes =
-                                unsafe { core::slice::from_raw_parts(rip as *const u8, 15) };
-                            PcieFilter::decode_ecam_mov_read(code_bytes)
+                            Some(gpa)
                         } else {
                             None
-                        };
-                        if let Some((gpr, len)) = decoded {
+                        }
+                    };
+                    let mut fetched = [0u8; 15];
+                    let da_bytes = vmcb.guest_instr_bytes();
+                    let code_bytes: &[u8] = if !da_bytes.is_empty() {
+                        da_bytes
+                    } else {
+                        let guest_cr3 = vmcb.cr3();
+                        let mut count = 0usize;
+                        for (i, slot) in fetched.iter_mut().enumerate() {
+                            let Some(va) = rip.checked_add(i as u64) else {
+                                break;
+                            };
+                            let Some(gpa) = translate_guest_va_4level(guest_cr3, va, |pt_gpa| {
+                                let hpa = gpa_to_hpa(pt_gpa, 8)?;
+                                // SAFETY: `hpa..hpa+8` is verified within `my_slot`'s RAM.
+                                Some(unsafe { core::ptr::read_unaligned(hpa as *const u64) })
+                            }) else {
+                                break;
+                            };
+                            let Some(hpa) = gpa_to_hpa(gpa, 1) else {
+                                break;
+                            };
+                            // SAFETY: `hpa` is verified within `my_slot`'s RAM.
+                            *slot = unsafe { core::ptr::read_volatile(hpa as *const u8) };
+                            count += 1;
+                        }
+                        &fetched[..count]
+                    };
+                    if !is_write {
+                        if let Some((gpr, len)) = PcieFilter::decode_ecam_mov_read(code_bytes) {
                             match gpr {
                                 0 => vmcb.set_rax(0xFFFF_FFFF),
                                 1 => regs.rcx = 0xFFFF_FFFF,
@@ -2098,6 +2151,12 @@ fn run_two_linux_demo(
                         } else {
                             vmcb.inject_exception(13, Some(0));
                         }
+                    } else if let Some(len) = PcieFilter::decode_ecam_mov_write(code_bytes) {
+                        vmcb.set_rip(if nrip != 0 {
+                            nrip
+                        } else {
+                            rip + u64::from(len)
+                        });
                     } else if nrip != 0 {
                         vmcb.set_rip(nrip);
                     } else {
@@ -2898,7 +2957,18 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                         vmcb.inject_exception(13, Some(0));
                         continue;
                     }
-                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                    MsrAction::IgnoreWrite => {}
+                    MsrAction::Passthrough => {
+                        // NEW-13: execute allowed passthrough MSR access in REAL mode.
+                        // SAFETY: ring 0, MSR was explicitly permitted by `emulate_msr_with_cr0`.
+                        if is_write {
+                            unsafe { svm::wrmsr(msr_id, write_val) };
+                        } else {
+                            let val = unsafe { svm::rdmsr(msr_id) };
+                            vmcb.set_rax(val & 0xFFFF_FFFF);
+                            ctx.regs.rdx = val >> 32;
+                        }
+                    }
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
             }
@@ -3163,7 +3233,18 @@ extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
                         vmcb.inject_exception(13, Some(0));
                         continue;
                     }
-                    MsrAction::IgnoreWrite | MsrAction::Passthrough => {}
+                    MsrAction::IgnoreWrite => {}
+                    MsrAction::Passthrough => {
+                        // NEW-13: execute allowed passthrough MSR access in REAL mode.
+                        // SAFETY: ring 0, MSR was explicitly permitted by `emulate_msr_with_cr0`.
+                        if is_write {
+                            unsafe { svm::wrmsr(msr_id, write_val) };
+                        } else {
+                            let val = unsafe { svm::rdmsr(msr_id) };
+                            vmcb.set_rax(val & 0xFFFF_FFFF);
+                            ctx.regs.rdx = val >> 32;
+                        }
+                    }
                 }
                 vmcb.set_rip(if nrip != 0 { nrip } else { rip + 2 });
             }

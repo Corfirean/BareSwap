@@ -223,6 +223,73 @@ impl PcieFilter {
         self.decide_ecam_access(ecam_base, fault_pa, is_write)
     }
 
+    /// Decode a 64-bit x86 ECAM write instruction (`mov [mem], r32/r64` opcode
+    /// `0x89`, `mov [mem], r8` opcode `0x88`, or `mov dword ptr [mem], imm32`
+    /// opcode `0xC7 /0`, optional `0x66` operand-size or REX prefix) into its
+    /// exact byte length so hidden-device ECAM writes can be cleanly dropped
+    /// without injecting `#GP(0)` (NEW-12).
+    #[must_use]
+    pub const fn decode_ecam_mov_write(bytes: &[u8]) -> Option<u8> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut op_size_16 = false;
+        if bytes[pos] == 0x66 {
+            op_size_16 = true;
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] >= 0x40 && bytes[pos] <= 0x4F {
+            pos += 1;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let opcode = bytes[pos];
+        if opcode != 0x88 && opcode != 0x89 && opcode != 0xC6 && opcode != 0xC7 {
+            return None;
+        }
+        pos += 1;
+        let modrm = bytes[pos];
+        pos += 1;
+        let mod_bits = modrm >> 6;
+        let rm = modrm & 0x7;
+        if mod_bits == 0b11 {
+            return None;
+        }
+        let mut sib_base = rm;
+        if rm == 4 {
+            if pos >= bytes.len() {
+                return None;
+            }
+            sib_base = bytes[pos] & 0x7;
+            pos += 1;
+        }
+        let disp_len = match mod_bits {
+            0b00 if rm == 5 || (rm == 4 && sib_base == 5) => 4,
+            0b00 => 0,
+            0b01 => 1,
+            0b10 => 4,
+            _ => return None,
+        };
+        let imm_len = match opcode {
+            0xC6 => 1,
+            0xC7 => {
+                if op_size_16 {
+                    2
+                } else {
+                    4
+                }
+            }
+            _ => 0,
+        };
+        pos += disp_len + imm_len;
+        if pos > 15 {
+            return None;
+        }
+        Some(pos as u8)
+    }
+
     /// Decode a 64-bit x86 `mov r32/r64, [mem]` ECAM read instruction (`0x8B` + ModRM,
     /// optional REX prefix `0x40..=0x4F`) into `(dest_gpr_idx, instr_len)` (HV-18).
     ///
@@ -388,5 +455,20 @@ mod tests {
         );
         // Non-MOV opcode rejected.
         assert_eq!(PcieFilter::decode_ecam_mov_read(&[0x90, 0x90]), None);
+
+        // NEW-12: ECAM write instruction lengths.
+        // `89 07` = `mov dword ptr [rdi], eax` -> len 2.
+        assert_eq!(PcieFilter::decode_ecam_mov_write(&[0x89, 0x07]), Some(2));
+        // `41 89 43 04` = `mov dword ptr [r11 + 4], eax` -> len 4.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_write(&[0x41, 0x89, 0x43, 0x04]),
+            Some(4)
+        );
+        // `C7 07 FF FF FF FF` = `mov dword ptr [rdi], 0xffffffff` -> len 6.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_write(&[0xC7, 0x07, 0xFF, 0xFF, 0xFF, 0xFF]),
+            Some(6)
+        );
+        assert_eq!(PcieFilter::decode_ecam_mov_write(&[0x90, 0x90]), None);
     }
 }
