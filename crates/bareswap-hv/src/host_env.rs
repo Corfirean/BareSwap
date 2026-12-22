@@ -14,6 +14,8 @@ pub const HOST_CS: u16 = 0x08;
 pub const HOST_DS: u16 = 0x10;
 /// 64-bit TSS segment selector (GDT index 3, occupies slots 3..=4).
 pub const HOST_TSS_SEL: u16 = 0x18;
+/// Dedicated non-resetting IDT vector for preemptive LAPIC watchdog timer ticks (HV-11).
+pub const WATCHDOG_IRQ_VECTOR: u8 = 0xEE;
 
 /// Standard 64-bit flat ring-0 code descriptor (`P=1, DPL=0, S=1, Type=0xA, L=1`).
 pub const GDT_ENTRY_CODE64: u64 = 0x00AF_9A00_0000_FFFF;
@@ -306,6 +308,48 @@ pub fn host_default_isr_addr() -> u64 {
     bareswap_host_default_isr as *const () as usize as u64
 }
 
+// Benign non-resetting IDT handler for `WATCHDOG_IRQ_VECTOR` (HV-11).
+//
+// In host mode `IF = 0` keeps external interrupts masked; while in guest mode
+// `INTERCEPT_INTR` intercepts the LAPIC timer tick as `VMEXIT_INTR` before
+// vector delivery. Installing an `iretq` gate at `WATCHDOG_IRQ_VECTOR` ensures
+// any stray delivery in host mode never triggers a platform reset.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".global bareswap_host_watchdog_isr",
+    "bareswap_host_watchdog_isr:",
+    "iretq",
+);
+
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn bareswap_host_watchdog_isr();
+}
+
+/// Address of the non-resetting preemptive watchdog timer ISR (`iretq`, HV-11).
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+#[must_use]
+pub fn host_watchdog_isr_addr() -> u64 {
+    bareswap_host_watchdog_isr as *const () as usize as u64
+}
+
+/// Load a dedicated hypervisor host `CR3` rooted in `RESERVED` memory (HV-01).
+///
+/// # Safety
+/// Ring 0, `IF = 0`, `cr3_pa` must be a valid 4 KiB-aligned PML4 physical
+/// address that identity-maps the executing hypervisor code, stack, and MMIO.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn load_host_cr3(cr3_pa: u64) {
+    // SAFETY: caller guarantees ring 0 and valid identity-mapped PML4 at `cr3_pa`.
+    unsafe {
+        core::arch::asm!(
+            "mov cr3, {}",
+            in(reg) cr3_pa,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 impl Default for HostDescriptorTables {
     fn default() -> Self {
         Self::new()
@@ -349,5 +393,13 @@ mod tests {
         assert_eq!(tables.idt[14].ist, 0); // #PF
         assert_eq!(tables.idt[8].handler_rip(), 0x0000_0000_1000_0500);
         assert_eq!(tables.idt[8].selector, HOST_CS);
+
+        // HV-11: dedicated non-resetting watchdog vector overrides default trap
+        tables.set_idt_gate(WATCHDOG_IRQ_VECTOR, 0x0000_0000_1000_0900, 0, false);
+        assert_eq!(
+            tables.idt[WATCHDOG_IRQ_VECTOR as usize].handler_rip(),
+            0x0000_0000_1000_0900
+        );
+        assert_eq!(tables.idt[WATCHDOG_IRQ_VECTOR as usize].selector, HOST_CS);
     }
 }

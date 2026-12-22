@@ -54,26 +54,47 @@ pub struct BootOption {
 }
 
 impl BootOption {
-    /// `true` if the first device path node looks like a bootable storage path.
-    ///
-    /// UEFI §10.3.1 device path types:
-    /// * `0x01` — Hardware (`PCI`, `MemoryMapped`, ...)
-    /// * `0x02` — ACPI (most full disk paths start with `PciRoot(...)`)
-    /// * `0x03` — Messaging (`NVMe`, `SATA`, `USB`, ...)
-    /// * `0x04` — Media (`HD(...)`, `FilePath(...)`, ...)
-    /// * `0x05` — BIOS Boot Specification
-    ///
-    /// TODO(stage-3): walk the full device path nodes properly instead.
+    /// Walk all `EFI_DEVICE_PATH_PROTOCOL` nodes in `FilePathList` and return
+    /// `true` if the path contains a valid bootable storage or EFI file node
+    /// (Media HardDrive `0x04/0x01`, Media FilePath `0x04/0x04`, or Storage
+    /// Messaging `0x03/{0x02,0x05,0x12,0x17}`), terminating cleanly at
+    /// `EndOfHardwareDevicePath (0x7F/0xFF)` or the end of `FilePathList`.
     #[allow(dead_code)] // used by the stage-3 ESP scan
     #[must_use]
     pub fn looks_like_disk(&self, data: &[u8]) -> bool {
-        if self.file_path_list_len == 0 {
-            return false;
-        }
-        let Some(&first) = data.get(self.device_path_offset) else {
+        let Some(end) = self
+            .device_path_offset
+            .checked_add(self.file_path_list_len as usize)
+        else {
             return false;
         };
-        matches!(first, 0x02..=0x04)
+        if end > data.len() || self.file_path_list_len < 4 {
+            return false;
+        }
+        let mut pos = self.device_path_offset;
+        let mut saw_storage = false;
+        while pos + 4 <= end {
+            let dp_type = data[pos];
+            let dp_sub = data[pos + 1];
+            let dp_len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            if dp_len < 4 || pos + dp_len > end {
+                return false;
+            }
+            if dp_type == 0x7F && dp_sub == 0xFF {
+                return saw_storage;
+            }
+            match (dp_type, dp_sub) {
+                // Media: HardDrive (0x01) or FilePath (0x04)
+                (0x04, 0x01 | 0x04)
+                // Messaging: SCSI (0x02), USB (0x05), SATA (0x12), NVMe (0x17)
+                | (0x03, 0x02 | 0x05 | 0x12 | 0x17) => {
+                    saw_storage = true;
+                }
+                _ => {}
+            }
+            pos += dp_len;
+        }
+        saw_storage
     }
 }
 
@@ -334,24 +355,26 @@ mod tests {
 
     #[test]
     fn parse_boot_option_active_preserves_first_char() {
-        // Real UEFI layout: 4B attrs + 2B FilePathListLength + UTF-16LE desc + NUL + ACPI DP.
-        let data = make_load_option(
-            LOAD_OPTION_ACTIVE,
-            "Windows Boot Manager",
-            &[0x02, 0x01, 0x0C, 0x00],
-        );
+        // Real UEFI layout: 4B attrs + 2B FilePathListLength + UTF-16LE desc + NUL + ACPI+HD DP.
+        let dp: &[u8] = &[
+            0x02, 0x01, 0x04, 0x00, // ACPI node (4B)
+            0x04, 0x01, 0x04, 0x00, // Media HardDrive node (4B)
+            0x7F, 0xFF, 0x04, 0x00, // EndOfHardwareDevicePath
+        ];
+        let data = make_load_option(LOAD_OPTION_ACTIVE, "Windows Boot Manager", dp);
         let opt = parse_boot_option(&data).unwrap();
         assert!(opt.active);
         let decoded = String::from_utf16(&opt.description[..opt.desc_len]).unwrap();
         assert_eq!(decoded, "Windows Boot Manager");
-        assert_eq!(opt.file_path_list_len, 4);
+        assert_eq!(opt.file_path_list_len, dp.len() as u16);
         assert_eq!(opt.device_path_offset, 6 + (decoded.len() + 1) * 2);
         assert!(opt.looks_like_disk(&data));
     }
 
     #[test]
     fn parse_boot_option_empty_desc_with_device_path() {
-        let data = make_load_option(0, "", &[0x04, 0x01, 0x2A, 0x00]);
+        let dp = [0x04, 0x01, 0x04, 0x00, 0x7F, 0xFF, 0x04, 0x00];
+        let data = make_load_option(0, "", &dp);
         let opt = parse_boot_option(&data).unwrap();
         assert!(!opt.active);
         assert_eq!(opt.desc_len, 0);
@@ -362,7 +385,7 @@ mod tests {
     #[test]
     fn parse_boot_option_long_desc_finds_true_device_path_offset() {
         let long_desc = "A".repeat(80);
-        let dp = [0x03, 0x17, 0x10, 0x00];
+        let dp = [0x03, 0x17, 0x04, 0x00, 0x7F, 0xFF, 0x04, 0x00];
         let data = make_load_option(LOAD_OPTION_ACTIVE, &long_desc, &dp);
         let opt = parse_boot_option(&data).unwrap();
         assert_eq!(opt.desc_len, 64);
@@ -450,5 +473,34 @@ mod tests {
         assert_eq!(desc, "BareSwap");
         assert_eq!(parsed.file_path_list_len, dp.len() as u16);
         assert_eq!(&buf[parsed.device_path_offset..len], &dp);
+    }
+
+    #[test]
+    fn looks_like_disk_walks_uefi_device_path_nodes() {
+        // ACPI PciRoot (len 12) + Media FilePath (len 8) + EndOfPath (0x7F/0xFF, len 4)
+        let dp_disk: &[u8] = &[
+            0x02, 0x01, 0x0C, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // ACPI
+            0x04, 0x04, 0x08, 0x00, b'\\', 0, 0, 0, // Media FilePath
+            0x7F, 0xFF, 0x04, 0x00, // End
+        ];
+        let mut buf = [0u8; 128];
+        let len = build_load_option(true, "Linux", dp_disk, &mut buf).unwrap();
+        let parsed = parse_boot_option(&buf[..len]).unwrap();
+        assert!(parsed.looks_like_disk(&buf[..len]));
+
+        // PXE/MAC network-only device path (Messaging MAC 0x03/0x0B) must NOT look like disk
+        let dp_net: &[u8] = &[
+            0x03, 0x0B, 0x08, 0x00, 0, 0, 0, 0, // Messaging MAC
+            0x7F, 0xFF, 0x04, 0x00, // End
+        ];
+        let len_net = build_load_option(true, "PXE", dp_net, &mut buf).unwrap();
+        let parsed_net = parse_boot_option(&buf[..len_net]).unwrap();
+        assert!(!parsed_net.looks_like_disk(&buf[..len_net]));
+
+        // Malformed node length (< 4) must return false
+        let dp_bad: &[u8] = &[0x04, 0x04, 0x02, 0x00];
+        let len_bad = build_load_option(true, "Bad", dp_bad, &mut buf).unwrap();
+        let parsed_bad = parse_boot_option(&buf[..len_bad]).unwrap();
+        assert!(!parsed_bad.looks_like_disk(&buf[..len_bad]));
     }
 }

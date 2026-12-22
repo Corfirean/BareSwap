@@ -8,8 +8,8 @@
 //! freezes the current OS instead of powering off, then hands control to the
 //! target OS wake vector.
 //!
-//! TODO(stage-2): wire the actual VMCALL entry once the hypervisor boots in
-//! QEMU. Until then the shared-page mailbox is the transport of record.
+//! Wired end-to-end via `VMMCALL` and the 4 KiB shared-page mailbox in
+//! `bareswap-uefi`, `drivers/linux`, and `drivers/windows`.
 
 use crate::{FRAME_SIZE, MAGIC, PROTOCOL_VERSION};
 

@@ -411,6 +411,53 @@ pub fn unmap_page_4k(pool: &mut NptPool<'_>, root: NptRoot, guest_pa: u64) -> Re
     Ok(())
 }
 
+/// Build a dedicated hypervisor host 4-level identity-mapped `CR3` covering
+/// `0..512 GiB` using 1 GiB huge pages (`2` pages total: `PML4` + `PDPT`, HV-01).
+///
+/// Requires CPU support for `PDPE1GB` (`CPUID 0x8000_0001:EDX[26]`).
+/// Returns the physical address of `pml4` suitable for loading into `CR3`.
+#[must_use]
+pub fn build_host_identity_cr3_1gib(
+    pml4: &mut PageTable,
+    pdpt: &mut PageTable,
+    pml4_pa: u64,
+    pdpt_pa: u64,
+) -> u64 {
+    *pml4 = PageTable::zeroed();
+    *pdpt = PageTable::zeroed();
+    let dir_flags = npt_pte::VALID | npt_pte::WRITABLE;
+    let leaf_1g_flags = npt_pte::VALID | npt_pte::WRITABLE | npt_pte::PAGE_SIZE_BIT;
+    pml4.entries[0] = (pdpt_pa & npt_pte::PA_MASK) | dir_flags;
+    for (i, entry) in pdpt.entries.iter_mut().enumerate() {
+        let pa = (i as u64) << 30; // 1 GiB per entry
+        *entry = pa | leaf_1g_flags;
+    }
+    pml4_pa & npt_pte::PA_MASK
+}
+
+/// Build a dedicated hypervisor host 4-level identity-mapped `CR3` covering
+/// `0..4 GiB` using 2 MiB huge pages (`6` pages total: `PML4` + `PDPT` + `4x PD`,
+/// HV-01 fallback when `PDPE1GB` is unavailable).
+#[must_use]
+pub fn build_host_identity_cr3_2mib(tables: &mut [PageTable; 6], base_pa: u64) -> u64 {
+    for t in tables.iter_mut() {
+        *t = PageTable::zeroed();
+    }
+    let dir_flags = npt_pte::VALID | npt_pte::WRITABLE;
+    let leaf_2m_flags = npt_pte::VALID | npt_pte::WRITABLE | npt_pte::PAGE_SIZE_BIT;
+    let pdpt_pa = base_pa + PAGE_SIZE;
+    tables[0].entries[0] = (pdpt_pa & npt_pte::PA_MASK) | dir_flags;
+    for gb in 0..4usize {
+        let pd_pa = base_pa + ((2 + gb) as u64) * PAGE_SIZE;
+        tables[1].entries[gb] = (pd_pa & npt_pte::PA_MASK) | dir_flags;
+        for (mb2, entry) in tables[2 + gb].entries.iter_mut().enumerate() {
+            let pa = ((gb as u64) << 30) | ((mb2 as u64) << 21);
+            *entry = pa | leaf_2m_flags;
+        }
+    }
+    base_pa & npt_pte::PA_MASK
+}
+
 /// Translate a 64-bit guest virtual address (`guest_va`) through the guest's
 /// 4-level x86-64 page tables rooted at `guest_cr3` using caller-provided
 /// `read_u64(gpa) -> Option<u64>` (NEW-12: fallback when SVM Decode Assists is
@@ -765,5 +812,36 @@ mod tests {
             tables.get(idx).map(|t| t.entries[entry])
         });
         assert_eq!(pa, Some(0x1200_0123));
+    }
+
+    #[test]
+    fn host_identity_cr3_builders_map_512gib_1g_and_4gib_2m() {
+        // 1 GiB builder (0..512 GiB)
+        let mut pml4 = PageTable::zeroed();
+        let mut pdpt = PageTable::zeroed();
+        let base = 0x0010_0000u64;
+        let cr3 = build_host_identity_cr3_1gib(&mut pml4, &mut pdpt, base, base + PAGE_SIZE);
+        assert_eq!(cr3, base);
+        assert_eq!(pml4.entries[0] & npt_pte::PA_MASK, base + PAGE_SIZE);
+        assert_eq!(
+            pdpt.entries[0],
+            npt_pte::VALID | npt_pte::WRITABLE | npt_pte::PAGE_SIZE_BIT
+        );
+        assert_eq!(
+            pdpt.entries[511] & !0x3FFF_FFFF & npt_pte::PA_MASK,
+            511u64 << 30
+        );
+
+        // 2 MiB fallback builder (0..4 GiB)
+        let mut tables = [PageTable::zeroed(); 6];
+        let cr3_2m = build_host_identity_cr3_2mib(&mut tables, base);
+        assert_eq!(cr3_2m, base);
+        let pa = translate_guest_va_4level(cr3_2m, 0xE000_1234, |gpa| {
+            let off = gpa.checked_sub(base)?;
+            let idx = (off / PAGE_SIZE) as usize;
+            let entry = ((off % PAGE_SIZE) / 8) as usize;
+            tables.get(idx).map(|t| t.entries[entry])
+        });
+        assert_eq!(pa, Some(0xE000_1234));
     }
 }

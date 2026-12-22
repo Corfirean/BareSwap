@@ -295,12 +295,122 @@ pub mod iommu_mmio {
     pub const EVTBUF_BASE: usize = 0x0010;
     /// IOMMU Control Register (`u64`).
     pub const CONTROL: usize = 0x0018;
+    /// Command Buffer Head Pointer Register (`u64`, bits `18:4`).
+    pub const CMD_BUF_HEAD: usize = 0x2000;
+    /// Command Buffer Tail Pointer Register (`u64`, bits `18:4`).
+    pub const CMD_BUF_TAIL: usize = 0x2008;
+    /// Event Log Head Pointer Register (`u64`, bits `18:4`).
+    pub const EVT_LOG_HEAD: usize = 0x2010;
+    /// Event Log Tail Pointer Register (`u64`, bits `18:4`).
+    pub const EVT_LOG_TAIL: usize = 0x2018;
+    /// IOMMU Status Register (`u64`).
+    pub const STATUS: usize = 0x2020;
     /// `CONTROL` bit 0: `IommuEn`.
     pub const CTRL_IOMMU_EN: u64 = 1 << 0;
     /// `CONTROL` bit 2: `EvtLogEn`.
     pub const CTRL_EVT_LOG_EN: u64 = 1 << 2;
     /// `CONTROL` bit 12: `CmdBufEn`.
     pub const CTRL_CMD_BUF_EN: u64 = 1 << 12;
+}
+
+/// Encode an AMD-Vi Command Buffer or Event Log Base Address register
+/// (`CMDBUF_BASE` / `EVTBUF_BASE`, AMD IOMMU Spec §3.3.2–3.3.3).
+///
+/// `len_log2` must be in `8..=15` (`256..=32768` 16-byte entries, i.e.,
+/// `4 KiB..=512 KiB` ring buffer).
+#[must_use]
+pub const fn encode_ring_base(phys_pa: u64, len_log2: u8) -> Option<u64> {
+    if phys_pa == 0
+        || (phys_pa & 0xFFF) != 0
+        || (phys_pa & !dte_bits::ROOT_PTR_MASK) != 0
+        || len_log2 < 8
+        || len_log2 > 15
+    {
+        return None;
+    }
+    Some((phys_pa & dte_bits::ROOT_PTR_MASK) | ((len_log2 as u64) << 56))
+}
+
+/// Build a 16-byte AMD-Vi `INVALIDATE_DEVTAB_ENTRY` command (opcode `0x02`,
+/// AMD IOMMU Spec §3.7.2) for PCIe `DeviceID` (`(bus << 8) | (dev << 3) | fn`).
+#[must_use]
+pub const fn build_invalidate_devtab_entry_cmd(dev_id: u16) -> [u64; 2] {
+    let qw0 = (dev_id as u64) | (0x02u64 << 60);
+    [qw0, 0]
+}
+
+/// Build a 16-byte AMD-Vi `INVALIDATE_IOMMU_ALL` command (opcode `0x08`,
+/// AMD IOMMU Spec §3.7.8) flushing all cached DTEs and I/O TLB entries.
+#[must_use]
+pub const fn build_invalidate_iommu_all_cmd() -> [u64; 2] {
+    [0x08u64 << 60, 0]
+}
+
+/// Program an AMD-Vi IOMMU hardware unit's `DEVTAB_BASE`, `CMDBUF_BASE`,
+/// `EVTBUF_BASE`, reset head/tail pointers, and enable `IommuEn | CmdBufEn | EvtLogEn`
+/// (HV-05).
+///
+/// # Safety
+/// Ring 0, `mmio_base` must be a valid identity-mapped AMD-Vi MMIO base from
+/// ACPI `IVRS`, and `devtab_pa`, `cmd_buf_pa`, `evt_log_pa` must point to
+/// dedicated `RESERVED` zeroed 4 KiB-aligned backing buffers protected in NPT.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn activate_iommu_unit(
+    mmio_base: u64,
+    devtab_pa: u64,
+    devtab_pages: u16,
+    cmd_buf_pa: u64,
+    evt_log_pa: u64,
+) -> bool {
+    let Some(devtab_reg) = encode_devtab_base(devtab_pa, devtab_pages) else {
+        return false;
+    };
+    let Some(cmd_reg) = encode_ring_base(cmd_buf_pa, 8) else {
+        return false;
+    };
+    let Some(evt_reg) = encode_ring_base(evt_log_pa, 8) else {
+        return false;
+    };
+    // SAFETY: caller guarantees valid identity-mapped AMD-Vi MMIO aperture and RESERVED rings.
+    unsafe {
+        let base = mmio_base as usize;
+        // Disable IOMMU before reprogramming base pointers.
+        core::ptr::write_volatile((base + iommu_mmio::CONTROL) as *mut u64, 0);
+        core::ptr::write_volatile((base + iommu_mmio::DEVTAB_BASE) as *mut u64, devtab_reg);
+        core::ptr::write_volatile((base + iommu_mmio::CMDBUF_BASE) as *mut u64, cmd_reg);
+        core::ptr::write_volatile((base + iommu_mmio::EVTBUF_BASE) as *mut u64, evt_reg);
+        core::ptr::write_volatile((base + iommu_mmio::CMD_BUF_HEAD) as *mut u64, 0);
+        core::ptr::write_volatile((base + iommu_mmio::CMD_BUF_TAIL) as *mut u64, 0);
+        core::ptr::write_volatile((base + iommu_mmio::EVT_LOG_HEAD) as *mut u64, 0);
+        core::ptr::write_volatile((base + iommu_mmio::EVT_LOG_TAIL) as *mut u64, 0);
+        let ctrl =
+            iommu_mmio::CTRL_IOMMU_EN | iommu_mmio::CTRL_CMD_BUF_EN | iommu_mmio::CTRL_EVT_LOG_EN;
+        core::ptr::write_volatile((base + iommu_mmio::CONTROL) as *mut u64, ctrl);
+    }
+    true
+}
+
+/// Enqueue an `INVALIDATE_IOMMU_ALL` command into a 4 KiB (256-entry) AMD-Vi
+/// command buffer and advance `CMD_BUF_TAIL` (HV-05).
+///
+/// # Safety
+/// Ring 0, `mmio_base` and `cmd_buf_pa` must be active buffers initialized by
+/// [`activate_iommu_unit`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn submit_iommu_invalidate_all(mmio_base: u64, cmd_buf_pa: u64, tail_idx: &mut u32) {
+    let slot = (*tail_idx & 0xFF) as usize;
+    let cmd = build_invalidate_iommu_all_cmd();
+    // SAFETY: `cmd_buf_pa` owns 256 16-byte command slots (4 KiB).
+    unsafe {
+        let dst = (cmd_buf_pa as *mut [u64; 2]).add(slot);
+        core::ptr::write_volatile(dst, cmd);
+        *tail_idx = (*tail_idx + 1) & 0xFF;
+        let tail_bytes = u64::from(*tail_idx) * 16;
+        core::ptr::write_volatile(
+            (mmio_base as usize + iommu_mmio::CMD_BUF_TAIL) as *mut u64,
+            tail_bytes,
+        );
+    }
 }
 
 /// Encode the AMD-Vi `DEVTAB_BASE` MMIO register value for a 4 KiB-aligned
@@ -556,5 +666,18 @@ mod tests {
         assert_eq!(dte.root_ptr(), root.phys);
         assert_eq!(encode_devtab_base(0x3000_0000, 16), Some(0x3000_000F));
         assert_eq!(encode_devtab_base(0x3000_0000, 0), None);
+
+        // HV-05: ring buffer base & invalidation command encoders
+        assert_eq!(
+            encode_ring_base(0x3001_0000, 8),
+            Some(0x3001_0000 | (8u64 << 56))
+        );
+        assert_eq!(encode_ring_base(0x3001_0000, 7), None);
+        assert_eq!(encode_ring_base(0x3001_0000, 16), None);
+        let inv_dte = build_invalidate_devtab_entry_cmd(0x0100);
+        assert_eq!(inv_dte[0] >> 60, 0x02);
+        assert_eq!(inv_dte[0] & 0xFFFF, 0x0100);
+        let inv_all = build_invalidate_iommu_all_cmd();
+        assert_eq!(inv_all[0] >> 60, 0x08);
     }
 }

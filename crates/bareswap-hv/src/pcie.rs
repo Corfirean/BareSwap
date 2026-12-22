@@ -366,6 +366,89 @@ impl PcieFilter {
     }
 }
 
+/// Fixed-capacity `no_std` table of hidden PCIe device BAR MMIO apertures
+/// trapped on `#NPF` alongside ECAM config space (HV-06).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarTrapTable {
+    entries: [(u64, u64); 16],
+    count: usize,
+}
+
+impl BarTrapTable {
+    /// Create an empty BAR MMIO trap table.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [(0, 0); 16],
+            count: 0,
+        }
+    }
+
+    /// Register a hidden PCIe BAR MMIO aperture `[base, base + size)`.
+    ///
+    /// Returns `false` if `size == 0`, overflows `u64`, or the table is full.
+    pub fn add(&mut self, base: u64, size: u64) -> bool {
+        if size == 0 || base.checked_add(size).is_none() || self.count >= self.entries.len() {
+            return false;
+        }
+        self.entries[self.count] = (base, size);
+        self.count += 1;
+        true
+    }
+
+    /// Returns `true` if `pa` falls inside any registered hidden BAR aperture.
+    #[must_use]
+    pub fn contains(&self, pa: u64) -> bool {
+        self.entries[..self.count]
+            .iter()
+            .any(|&(b, s)| pa >= b && pa < b.saturating_add(s))
+    }
+
+    /// Returns `true` if `[start, start + size)` overlaps any hidden BAR aperture.
+    #[must_use]
+    pub fn overlaps(&self, start: u64, size: u64) -> bool {
+        let end = start.saturating_add(size);
+        self.entries[..self.count]
+            .iter()
+            .any(|&(b, s)| start < b.saturating_add(s) && end > b)
+    }
+
+    /// Number of registered hidden BAR apertures.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if no BAR apertures are registered.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Decode a PCIe memory BAR physical base address from raw `BAR[n]` (and
+/// optional upper 32-bit `BAR[n+1]` when bits `2:1 == 0b10` indicate a 64-bit
+/// memory BAR). Returns `None` for I/O BARs (`bit 0 == 1`) or zeroed BARs.
+#[must_use]
+pub const fn decode_pci_mem_bar_base(bar_low: u32, bar_high: Option<u32>) -> Option<u64> {
+    if (bar_low & 1) != 0 {
+        return None; // I/O space BAR
+    }
+    let bar_type = (bar_low >> 1) & 0x3;
+    let low_base = (bar_low & !0xF) as u64;
+    let base = match bar_type {
+        0b00 => low_base,
+        0b10 => {
+            let Some(hi) = bar_high else {
+                return None;
+            };
+            ((hi as u64) << 32) | low_base
+        }
+        _ => return None,
+    };
+    if base == 0 { None } else { Some(base) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +553,29 @@ mod tests {
             Some(6)
         );
         assert_eq!(PcieFilter::decode_ecam_mov_write(&[0x90, 0x90]), None);
+    }
+
+    #[test]
+    fn bar_trap_table_and_mem_bar_decoder() {
+        // 64-bit prefetchable GPU VRAM BAR at 0x0000_00F0_0000_0000
+        assert_eq!(
+            decode_pci_mem_bar_base(0x0000_000C, Some(0x0000_00F0)),
+            Some(0x0000_00F0_0000_0000)
+        );
+        // 32-bit NVMe BAR0 at 0xFC80_0000
+        assert_eq!(
+            decode_pci_mem_bar_base(0xFC80_0000, None),
+            Some(0xFC80_0000)
+        );
+        // I/O BAR rejected
+        assert_eq!(decode_pci_mem_bar_base(0x0000_E001, None), None);
+
+        let mut bars = BarTrapTable::new();
+        assert!(bars.is_empty());
+        assert!(bars.add(0xFC80_0000, 0x4000));
+        assert_eq!(bars.len(), 1);
+        assert!(bars.contains(0xFC80_1000));
+        assert!(!bars.contains(0xFC80_4000));
+        assert!(bars.overlaps(0xFC80_0000, 0x20_0000));
     }
 }

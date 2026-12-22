@@ -250,6 +250,132 @@ impl SmpCoordinator {
     }
 }
 
+/// Decoded Local APIC Interrupt Command Register (`ICR_LOW` / `ICR_HIGH`)
+/// delivery event for SMP AP bring-up interception (HV-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpiEvent {
+    /// `INIT` IPI (`delivery_mode = 0b101`, level assert) targeting `dest_apic_id`.
+    Init {
+        /// Destination Local APIC ID.
+        dest_apic_id: u8,
+    },
+    /// `SIPI` (`delivery_mode = 0b110`) targeting `dest_apic_id` at real-mode
+    /// startup page `vector_page` (`RIP = 0`, `CS = vector_page << 8`).
+    Startup {
+        /// Destination Local APIC ID.
+        dest_apic_id: u8,
+        /// Real-mode 4 KiB startup page number (`0x00..=0xFF`).
+        vector_page: u8,
+    },
+    /// Fixed vector IPI (`delivery_mode = 0b000`).
+    Fixed {
+        /// Destination Local APIC ID.
+        dest_apic_id: u8,
+        /// Interrupt vector (`0x00..=0xFF`).
+        vector: u8,
+    },
+}
+
+/// Decode an xAPIC `ICR_LOW` (`0x300`) + `ICR_HIGH` (`0x310`) register pair
+/// into an [`IpiEvent`] (HV-04).
+#[must_use]
+pub const fn decode_lapic_icr(icr_low: u32, icr_high: u32) -> Option<IpiEvent> {
+    let dest_apic_id = (icr_high >> 24) as u8;
+    let delivery_mode = (icr_low >> 8) & 0x7;
+    let vector = (icr_low & 0xFF) as u8;
+    match delivery_mode {
+        0b000 => Some(IpiEvent::Fixed {
+            dest_apic_id,
+            vector,
+        }),
+        // INIT assert (bit 14 = Level Assert; ignore de-assert)
+        0b101 if (icr_low & (1 << 14)) != 0 => Some(IpiEvent::Init { dest_apic_id }),
+        0b110 => Some(IpiEvent::Startup {
+            dest_apic_id,
+            vector_page: vector,
+        }),
+        _ => None,
+    }
+}
+
+/// Initialize an Application Processor's [`Vmcb`](crate::svm::Vmcb) in 16-bit
+/// real mode at the intercepted `SIPI` vector page (`CS.sel = vector << 8`,
+/// `CS.base = vector << 12`, `RIP = 0`, `N_CR3 = npt_cr3`, HV-04).
+pub fn init_ap_real_mode_vmcb(
+    vmcb: &mut crate::svm::Vmcb,
+    sipi_vector_page: u8,
+    npt_cr3: u64,
+    asid: u32,
+    iopm_pa: u64,
+    msrpm_pa: u64,
+) {
+    use crate::svm::{VMCB_STATE_SAVE_OFFSET, msr, vmcb_ctrl, vmcb_state};
+
+    *vmcb = crate::svm::Vmcb::zeroed();
+    vmcb.set_guest_asid(asid);
+    vmcb.enable_npt(npt_cr3);
+    vmcb.enable_iopm(iopm_pa);
+    vmcb.enable_msrpm(msrpm_pa);
+    vmcb.enable_preemptive_intr_intercept();
+
+    // Standard intercepts (CPUID, HLT, IOIO, MSR, SHUTDOWN, VMMCALL, nested SVM)
+    vmcb.write_u32(
+        vmcb_ctrl::INTERCEPT_MISC1,
+        vmcb_ctrl::INTERCEPT_INTR
+            | vmcb_ctrl::INTERCEPT_CPUID
+            | vmcb_ctrl::INTERCEPT_HLT
+            | vmcb_ctrl::INTERCEPT_IOIO
+            | vmcb_ctrl::INTERCEPT_MSR
+            | vmcb_ctrl::INTERCEPT_SHUTDOWN,
+    );
+    vmcb.write_u32(
+        vmcb_ctrl::INTERCEPT_MISC2,
+        vmcb_ctrl::INTERCEPT_VMRUN
+            | vmcb_ctrl::INTERCEPT_VMMCALL
+            | vmcb_ctrl::INTERCEPT_VMLOAD
+            | vmcb_ctrl::INTERCEPT_VMSAVE
+            | vmcb_ctrl::INTERCEPT_STGI
+            | vmcb_ctrl::INTERCEPT_CLGI
+            | vmcb_ctrl::INTERCEPT_SKINIT
+            | vmcb_ctrl::INTERCEPT_INVLPGA,
+    );
+
+    // Real-mode architectural state at SIPI startup vector (AMD APM Vol. 2 §14.1.3)
+    let cs_sel = u16::from(sipi_vector_page) << 8;
+    let cs_base = u64::from(sipi_vector_page) << 12;
+    vmcb.write_segment(vmcb_state::CS_SEL, cs_sel, 0x009B, 0xFFFF, cs_base);
+    vmcb.write_segment(vmcb_state::DS_SEL, 0, 0x0093, 0xFFFF, 0);
+    vmcb.write_segment(vmcb_state::ES_SEL, 0, 0x0093, 0xFFFF, 0);
+    vmcb.write_segment(vmcb_state::SS_SEL, 0, 0x0093, 0xFFFF, 0);
+    vmcb.write_segment(vmcb_state::GDTR, 0, 0, 0xFFFF, 0);
+    vmcb.write_segment(vmcb_state::IDTR, 0, 0, 0xFFFF, 0);
+
+    vmcb.write_u64(
+        (VMCB_STATE_SAVE_OFFSET + vmcb_state::CR0) as usize,
+        0x6000_0010,
+    ); // CD | NW | ET
+    vmcb.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::CR4) as usize, 0);
+    vmcb.set_efer(msr::EFER_SVME);
+    vmcb.write_u64(
+        (VMCB_STATE_SAVE_OFFSET + vmcb_state::RFLAGS) as usize,
+        0x0002,
+    );
+    vmcb.set_rip(0);
+    vmcb.write_u64((VMCB_STATE_SAVE_OFFSET + vmcb_state::RSP) as usize, 0);
+    vmcb.write_u64(
+        (VMCB_STATE_SAVE_OFFSET + vmcb_state::DR6) as usize,
+        0xFFFF_0FF0,
+    );
+    vmcb.write_u64(
+        (VMCB_STATE_SAVE_OFFSET + vmcb_state::DR7) as usize,
+        0x0000_0400,
+    );
+    vmcb.write_u64(
+        (VMCB_STATE_SAVE_OFFSET + vmcb_state::G_PAT) as usize,
+        0x0007_0406_0007_0406,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +426,35 @@ mod tests {
         for cpu in 0..16 {
             assert!(smp.consume_tlb_flush(cpu));
         }
+    }
+
+    #[test]
+    fn decodes_lapic_icr_and_builds_real_mode_ap_vmcb() {
+        // INIT assert to APIC ID 3
+        assert_eq!(
+            decode_lapic_icr(0x0000_4500, 3 << 24),
+            Some(IpiEvent::Init { dest_apic_id: 3 })
+        );
+        // INIT de-assert ignored
+        assert_eq!(decode_lapic_icr(0x0000_0500, 3 << 24), None);
+        // SIPI vector 0x08 to APIC ID 3
+        assert_eq!(
+            decode_lapic_icr(0x0000_4608, 3 << 24),
+            Some(IpiEvent::Startup {
+                dest_apic_id: 3,
+                vector_page: 0x08,
+            })
+        );
+
+        let mut vmcb = crate::svm::Vmcb::zeroed();
+        init_ap_real_mode_vmcb(&mut vmcb, 0x08, 0x2000_0000, 1, 0x3000_0000, 0x3000_3000);
+        assert_eq!(vmcb.rip(), 0);
+        let cs_off = (crate::svm::VMCB_STATE_SAVE_OFFSET + crate::svm::vmcb_state::CS_SEL) as usize;
+        assert_eq!(
+            u16::from_le_bytes(vmcb.bytes[cs_off..cs_off + 2].try_into().unwrap()),
+            0x0800
+        );
+        assert_eq!(vmcb.read_u64(cs_off + 8), 0x8000);
+        assert_eq!(vmcb.efer(), crate::svm::msr::EFER_SVME);
     }
 }

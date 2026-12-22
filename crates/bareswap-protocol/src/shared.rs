@@ -12,9 +12,8 @@
 //! | 0x80   | 64 B | [`HvResponse`](crate::abi::HvResponse) mailbox (hv writes)   |
 //! | 0xC0   | 64 B | reserved / future mailboxes       |
 //!
-//! TODO(stage-2): the agent currently reaches the hypervisor through the
-//! mailbox frames; a real shared page requires a hypervisor driver on
-//! Windows and an `/dev/bareswap` char device on Linux.
+//! Exposed to user-mode agents via `/dev/bareswap` (`drivers/linux`) and
+//! `\\.\BareSwap` (`drivers/windows`) kernel mailbox drivers.
 
 use crate::MAGIC;
 

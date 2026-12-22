@@ -1940,6 +1940,99 @@ pub unsafe fn restore_extended_state(state: &ExtendedCpuState) {
     }
 }
 
+/// Local APIC MMIO register offsets for preemptive watchdog timer programming (HV-11).
+pub const LAPIC_REG_EOI: u64 = 0x0B0;
+/// Local APIC LVT Timer Register offset.
+pub const LAPIC_REG_LVT_TIMER: u64 = 0x320;
+/// Local APIC Timer Initial Count Register offset.
+pub const LAPIC_REG_TIMER_INIT: u64 = 0x380;
+/// Local APIC Timer Divide Configuration Register offset.
+pub const LAPIC_REG_TIMER_DIV: u64 = 0x3E0;
+
+/// Encode the Local APIC LVT Timer register for periodic mode (bit 17 = 1, unmasked)
+/// delivering `vector` (HV-11).
+#[must_use]
+pub const fn lapic_lvt_timer_periodic(vector: u8) -> u32 {
+    (1u32 << 17) | (vector as u32)
+}
+
+/// Encode the Local APIC Timer Divide Configuration Register value for a
+/// power-of-two divisor (`1, 2, 4, 8, 16, 32, 64, 128`) (HV-11).
+#[must_use]
+pub const fn lapic_divide_config(divisor: u32) -> Option<u32> {
+    match divisor {
+        1 => Some(0x0B),
+        2 => Some(0x00),
+        4 => Some(0x01),
+        8 => Some(0x02),
+        16 => Some(0x03),
+        32 => Some(0x08),
+        64 => Some(0x09),
+        128 => Some(0x0A),
+        _ => None,
+    }
+}
+
+/// Decode `IA32_APIC_BASE` MSR into the xAPIC MMIO base address when the APIC
+/// is globally enabled (bit 11 = 1) and in xAPIC MMIO mode (bit 10 = 0).
+#[must_use]
+pub const fn decode_apic_base_xapic_mmio(apic_base_msr: u64) -> Option<u64> {
+    let enabled = (apic_base_msr & (1 << 11)) != 0;
+    let x2apic = (apic_base_msr & (1 << 10)) != 0;
+    if enabled && !x2apic {
+        let base = apic_base_msr & 0x000F_FFFF_FFFF_F000;
+        if base != 0 { Some(base) } else { None }
+    } else {
+        None
+    }
+}
+
+/// Check whether the host CPU supports 1 GiB pages (`CPUID 0x8000_0001:EDX[26]`, HV-01).
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+#[must_use]
+pub fn cpu_supports_1gib_pages() -> bool {
+    (cpuid_count(CPUID_LEAF_EXT_FEATURES, 0).edx & (1 << 26)) != 0
+}
+
+/// Arm the Local APIC periodic timer in xAPIC MMIO mode so even a busy-looping
+/// guest triggers periodic `VMEXIT_INTR` watchdog ticks (HV-11).
+///
+/// # Safety
+/// Ring 0, `lapic_base` must be the valid identity-mapped xAPIC MMIO base
+/// obtained from [`decode_apic_base_xapic_mmio`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn arm_lapic_periodic_timer(
+    lapic_base: u64,
+    vector: u8,
+    divide_cfg: u32,
+    initial_count: u32,
+) {
+    // SAFETY: caller guarantees valid identity-mapped xAPIC MMIO base.
+    unsafe {
+        core::ptr::write_volatile((lapic_base + LAPIC_REG_TIMER_DIV) as *mut u32, divide_cfg);
+        core::ptr::write_volatile(
+            (lapic_base + LAPIC_REG_LVT_TIMER) as *mut u32,
+            lapic_lvt_timer_periodic(vector),
+        );
+        core::ptr::write_volatile(
+            (lapic_base + LAPIC_REG_TIMER_INIT) as *mut u32,
+            initial_count,
+        );
+    }
+}
+
+/// Acknowledge a Local APIC interrupt via MMIO EOI (`0x0B0`, HV-11).
+///
+/// # Safety
+/// Ring 0, `lapic_base` must be a valid identity-mapped xAPIC MMIO base.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn lapic_eoi(lapic_base: u64) {
+    // SAFETY: caller guarantees valid identity-mapped xAPIC MMIO base.
+    unsafe {
+        core::ptr::write_volatile((lapic_base + LAPIC_REG_EOI) as *mut u32, 0);
+    }
+}
+
 /// Compute the 32-bit Local APIC Timer Initial Count register value for a
 /// periodic watchdog tick of `interval_ms` milliseconds given the LAPIC bus
 /// clock `bus_hz` and divider `divide_by` (1, 2, 4, 8, 16, 32, 64, or 128) (HV-11).
@@ -2433,5 +2526,11 @@ mod tests {
         assert_eq!(compute_apic_timer_initial_count(0, 16, 50), None);
         assert_eq!(compute_apic_timer_initial_count(100_000_000, 0, 50), None);
         assert_eq!(compute_apic_timer_initial_count(100_000_000, 16, 0), None);
+        assert_eq!(lapic_lvt_timer_periodic(0xEE), (1 << 17) | 0xEE);
+        assert_eq!(lapic_divide_config(16), Some(0x03));
+        assert_eq!(lapic_divide_config(3), None);
+        assert_eq!(decode_apic_base_xapic_mmio(0xFEE0_0900), Some(0xFEE0_0000));
+        assert_eq!(decode_apic_base_xapic_mmio(0xFEE0_0D00), None); // x2APIC bit 10 set
+        assert_eq!(decode_apic_base_xapic_mmio(0xFEE0_0000), None); // disabled
     }
 }

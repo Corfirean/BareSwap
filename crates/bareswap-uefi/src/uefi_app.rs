@@ -49,9 +49,10 @@ use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, HvMailboxState, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, ProtectedRanges, build_guest_identity_pt_4gib,
-    create_root, map_identity_range, map_page_4k, npt_pte, translate_guest_va_4level,
+    build_host_identity_cr3_1gib, build_host_identity_cr3_2mib, create_root, map_identity_range,
+    map_page_4k, npt_pte, translate_guest_va_4level,
 };
-use bareswap_hv::pcie::{Bdf, EcamAction, PcieFilter};
+use bareswap_hv::pcie::{BarTrapTable, Bdf, EcamAction, PcieFilter};
 use bareswap_hv::protocol::SLOT_NONE;
 use bareswap_hv::protocol::abi::{HYPERCALL_HEARTBEAT, HvRequest, HvResponse};
 use bareswap_hv::protocol::shared::{SharedHeader, shared_flags};
@@ -182,6 +183,8 @@ struct BackingPages {
     hv_image_bytes: u64,
     shadow_lapic1_pa: u64,
     shadow_lapic2_pa: u64,
+    host_cr3_pa: u64,
+    iommu_buf_pa: u64,
     smp_cpus: usize,
     smp_aps_ready: usize,
     watchdog_timeout_ms: u64,
@@ -463,7 +466,11 @@ fn main() -> Status {
     // RESERVED_MEMORY_TYPE so real guest OSes never reclaim HV RAM (HV-01).
     const HV_STACK_PAGES: usize = 16; // 64 KiB dedicated hypervisor host stack
     // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack
-    // + 2x 4 KiB dedicated shadow LAPIC pages (HV-01, NEW-08).
+    // + 2x 4 KiB dedicated shadow LAPIC pages (HV-01, NEW-08)
+    // + 6x 4 KiB dedicated host CR3 page tables (HV-01)
+    // + 6x 4 KiB AMD-Vi Device Table (4 pages) + CmdBuf (1 page) + EvtLog (1 page) (HV-05).
+    const HOST_CR3_PAGES: usize = 6;
+    const IOMMU_BUF_PAGES: usize = 6;
     let host_tables_pages =
         core::mem::size_of::<HostDescriptorTables>().div_ceil(PAGE_SIZE as usize);
     let host_env_total_pages = host_tables_pages + 1;
@@ -476,6 +483,8 @@ fn main() -> Status {
         Ok(hv_stack_ptr),
         Ok(host_env_ptr),
         Ok(lapic_ptr),
+        Ok(host_cr3_ptr),
+        Ok(iommu_buf_ptr),
     ) = (
         uefi::boot::allocate_pages(
             AllocateType::AnyPages,
@@ -492,9 +501,15 @@ fn main() -> Status {
             host_env_total_pages,
         ),
         uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, 2),
+        uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::RESERVED, HOST_CR3_PAGES),
+        uefi::boot::allocate_pages(
+            AllocateType::AnyPages,
+            MemoryType::RESERVED,
+            IOMMU_BUF_PAGES,
+        ),
     )
     else {
-        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack/GDT-IDT/LAPIC backing pages");
+        log_err("[HV] failed to allocate SVM/NPT/IOPM/MSRPM/stack/GDT-IDT/CR3/IOMMU backing pages");
         return Status::OUT_OF_RESOURCES;
     };
 
@@ -523,6 +538,16 @@ fn main() -> Status {
             host_env_total_pages * PAGE_SIZE as usize,
         );
         core::ptr::write_bytes(lapic_ptr.as_ptr(), 0, 2 * PAGE_SIZE as usize);
+        core::ptr::write_bytes(
+            host_cr3_ptr.as_ptr(),
+            0,
+            HOST_CR3_PAGES * PAGE_SIZE as usize,
+        );
+        core::ptr::write_bytes(
+            iommu_buf_ptr.as_ptr(),
+            0,
+            IOMMU_BUF_PAGES * PAGE_SIZE as usize,
+        );
     }
 
     let mut per_cpu = [PerCpuPages::default(); MAX_SMP_CPUS];
@@ -572,6 +597,8 @@ fn main() -> Status {
         hv_image_bytes,
         shadow_lapic1_pa: lapic_ptr.as_ptr() as u64,
         shadow_lapic2_pa: lapic_ptr.as_ptr() as u64 + PAGE_SIZE,
+        host_cr3_pa: host_cr3_ptr.as_ptr() as u64,
+        iommu_buf_pa: iommu_buf_ptr.as_ptr() as u64,
         smp_cpus,
         smp_aps_ready: aps_enabled,
         watchdog_timeout_ms: u64::from(esp_cfg.watchdog_timeout_secs.unwrap_or(15).clamp(5, 60))
@@ -727,16 +754,39 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
     let _ = writeln!(uart, "[HV] post-ExitBootServices active on COM1");
     draw_status_bar(pages.gop_fb, 0x003B_82F6, 1); // Blue: post-ExitBootServices
 
-    // HV-01: switch onto dedicated RESERVED host GDT/TSS64/IDT with IST1 fault isolation.
-    // SAFETY: `host_tables_pa` owns pinned RESERVED memory; ring 0, IF=0.
-    unsafe {
+    // HV-01: build and load dedicated RESERVED host CR3 (1 GiB 0..512 GiB or 2 MiB 0..4 GiB),
+    // then switch onto dedicated RESERVED host GDT/TSS64/IDT with IST1 + non-resetting
+    // watchdog vector `WATCHDOG_IRQ_VECTOR` (HV-11).
+    // SAFETY: `host_cr3_pa` and `host_tables_pa` own pinned RESERVED memory; ring 0, IF=0.
+    let active_host_cr3 = unsafe {
+        let cr3_pa = if svm::cpu_supports_1gib_pages() {
+            let pml4 = &mut *(pages.host_cr3_pa as *mut PageTable);
+            let pdpt = &mut *((pages.host_cr3_pa + PAGE_SIZE) as *mut PageTable);
+            build_host_identity_cr3_1gib(
+                pml4,
+                pdpt,
+                pages.host_cr3_pa,
+                pages.host_cr3_pa + PAGE_SIZE,
+            )
+        } else {
+            let tables = &mut *(pages.host_cr3_pa as *mut [PageTable; 6]);
+            build_host_identity_cr3_2mib(tables, pages.host_cr3_pa)
+        };
+        host_env::load_host_cr3(cr3_pa);
         let host_tables = &mut *(pages.host_tables_pa as *mut HostDescriptorTables);
         host_tables.init(pages.ist1_stack_top_pa, host_env::host_default_isr_addr());
+        host_tables.set_idt_gate(
+            host_env::WATCHDOG_IRQ_VECTOR,
+            host_env::host_watchdog_isr_addr(),
+            0,
+            false,
+        );
         host_tables.load();
-    }
+        cr3_pa
+    };
     let _ = writeln!(
         uart,
-        "[HV] host GDT/TSS64/IDT loaded (base=0x{:x}, ist1=0x{:x}, img=0x{:x}+{}KiB)",
+        "[HV] host CR3=0x{active_host_cr3:x} + GDT/TSS64/IDT loaded (base=0x{:x}, ist1=0x{:x}, img=0x{:x}+{}KiB)",
         pages.host_tables_pa,
         pages.ist1_stack_top_pa,
         pages.hv_image_base_pa,
@@ -752,6 +802,59 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let initial = unsafe { acpi::read_pm_timer(port) };
         PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
     });
+    // HV-06: trap pre-programmed BAR MMIO apertures of Slot 2's hidden GPU if present.
+    let mut slot2_bars = BarTrapTable::new();
+    if let Some(mcfg) = acpi_plat.mcfg
+        && let Some(bdf_str) = pages.hidden_gpu_bdf()
+        && let Some(bdf) = Bdf::parse(bdf_str)
+    {
+        let cfg_base = mcfg.base_address + bdf.ecam_offset(0);
+        // SAFETY: ECAM config space is identity-mapped; read vendor ID before probing BARs.
+        let vid = unsafe { core::ptr::read_volatile(cfg_base as *const u32) };
+        if (vid & 0xFFFF) != 0xFFFF {
+            let mut bar_idx = 0u16;
+            while bar_idx < 6 {
+                let off = 0x10 + bar_idx * 4;
+                // SAFETY: valid PCIe config header BAR offset within ECAM.
+                let lo =
+                    unsafe { core::ptr::read_volatile((cfg_base + u64::from(off)) as *const u32) };
+                let is_64 = (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0b10 && bar_idx + 1 < 6;
+                let hi = if is_64 {
+                    Some(unsafe {
+                        core::ptr::read_volatile((cfg_base + u64::from(off + 4)) as *const u32)
+                    })
+                } else {
+                    None
+                };
+                if let Some(bar_pa) = bareswap_hv::pcie::decode_pci_mem_bar_base(lo, hi) {
+                    let _ = slot2_bars.add(bar_pa, 0x10_0000); // trap 1 MiB minimum aperture
+                }
+                bar_idx += if is_64 { 2 } else { 1 };
+            }
+        }
+    }
+    // HV-11: arm hardware LAPIC periodic watchdog timer in xAPIC MMIO mode so
+    // even a busy-looping guest triggers periodic VMEXIT_INTR ticks.
+    let host_lapic_base = {
+        // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
+        let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
+        svm::decode_apic_base_xapic_mmio(apic_msr)
+    };
+    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
+        host_lapic_base,
+        svm::lapic_divide_config(16),
+        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
+    ) {
+        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
+        unsafe {
+            svm::arm_lapic_periodic_timer(
+                lapic_base,
+                host_env::WATCHDOG_IRQ_VECTOR,
+                div_cfg,
+                init_cnt,
+            );
+        }
+    }
 
     // 1) Convert & normalize EFI memory map.
     let mut raw = [Region {
@@ -1066,7 +1169,11 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
 
         match code {
             exit_codes::INTR => {
-                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
+                if let Some(lapic_base) = host_lapic_base {
+                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
+                    unsafe { svm::lapic_eoi(lapic_base) };
+                }
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
@@ -1739,6 +1846,8 @@ fn run_two_linux_demo(
     prot_ok &= hv_protected.add(pages.host_tables_pa, pages.host_tables_bytes);
     prot_ok &= hv_protected.add(pages.shadow_lapic1_pa, PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.shadow_lapic2_pa, PAGE_SIZE);
+    prot_ok &= hv_protected.add(pages.host_cr3_pa, 6 * PAGE_SIZE);
+    prot_ok &= hv_protected.add(pages.iommu_buf_pa, 6 * PAGE_SIZE);
     if pages.hv_image_base_pa != 0 && pages.hv_image_bytes != 0 {
         prot_ok &= hv_protected.add(pages.hv_image_base_pa, pages.hv_image_bytes);
     }
@@ -1777,7 +1886,8 @@ fn run_two_linux_demo(
     }
 
     // HV-05 / NEW-07: if ACPI IVRS reports AMD-Vi IOMMU hardware, build dedicated
-    // 4-level AMD-Vi I/O Page Tables (Next Level + IR + IW) and DTEs per slot.
+    // 4-level AMD-Vi I/O Page Tables (Next Level + IR + IW), populate DTEs in
+    // RESERVED Device Table memory, and activate hardware MMIO units.
     if let Some(ivrs) = acpi_plat.ivrs
         && ivrs.count > 0
         && let (Ok(io_pt1), Ok(io_pt2)) = (
@@ -1787,9 +1897,35 @@ fn run_two_linux_demo(
     {
         let dte1 = Dte::for_slot_npt(io_pt1.phys, 1);
         let dte2 = Dte::for_slot_npt(io_pt2.phys, 2);
+        let devtab_pa = pages.iommu_buf_pa;
+        let cmd_buf_pa = pages.iommu_buf_pa + 4 * PAGE_SIZE;
+        let evt_log_pa = pages.iommu_buf_pa + 5 * PAGE_SIZE;
+        let mut activated = 0usize;
+        if let Some(d1) = dte1 {
+            // SAFETY: `devtab_pa` owns 4 contiguous RESERVED pages (512 DTEs).
+            unsafe {
+                let dtes = core::slice::from_raw_parts_mut(devtab_pa as *mut Dte, 512);
+                for entry in dtes.iter_mut() {
+                    *entry = d1;
+                }
+            }
+            for unit in ivrs.units() {
+                let mut tail = 0u32;
+                // SAFETY: `unit.mmio_base` came from validated ACPI IVRS; rings are RESERVED.
+                if unsafe {
+                    iommu::activate_iommu_unit(unit.mmio_base, devtab_pa, 4, cmd_buf_pa, evt_log_pa)
+                } {
+                    unsafe {
+                        iommu::submit_iommu_invalidate_all(unit.mmio_base, cmd_buf_pa, &mut tail)
+                    };
+                    activated += 1;
+                }
+            }
+        }
         let _ = writeln!(
             uart,
-            "[HV] AMD-Vi I/O PT ready: slot1=0x{:x} (dte={}) slot2=0x{:x} (dte={})",
+            "[HV] AMD-Vi I/O PT active: units={activated}/{} slot1=0x{:x} (dte={}) slot2=0x{:x} (dte={})",
+            ivrs.count,
             io_pt1.phys,
             dte1.is_some(),
             io_pt2.phys,
@@ -1913,6 +2049,59 @@ fn run_two_linux_demo(
         let initial = unsafe { acpi::read_pm_timer(port) };
         PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
     });
+    // HV-06: trap pre-programmed BAR MMIO apertures of Slot 2's hidden GPU if present.
+    let mut slot2_bars = BarTrapTable::new();
+    if let Some(mcfg) = acpi_plat.mcfg
+        && let Some(bdf_str) = pages.hidden_gpu_bdf()
+        && let Some(bdf) = Bdf::parse(bdf_str)
+    {
+        let cfg_base = mcfg.base_address + bdf.ecam_offset(0);
+        // SAFETY: ECAM config space is identity-mapped; read vendor ID before probing BARs.
+        let vid = unsafe { core::ptr::read_volatile(cfg_base as *const u32) };
+        if (vid & 0xFFFF) != 0xFFFF {
+            let mut bar_idx = 0u16;
+            while bar_idx < 6 {
+                let off = 0x10 + bar_idx * 4;
+                // SAFETY: valid PCIe config header BAR offset within ECAM.
+                let lo =
+                    unsafe { core::ptr::read_volatile((cfg_base + u64::from(off)) as *const u32) };
+                let is_64 = (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0b10 && bar_idx + 1 < 6;
+                let hi = if is_64 {
+                    Some(unsafe {
+                        core::ptr::read_volatile((cfg_base + u64::from(off + 4)) as *const u32)
+                    })
+                } else {
+                    None
+                };
+                if let Some(bar_pa) = bareswap_hv::pcie::decode_pci_mem_bar_base(lo, hi) {
+                    let _ = slot2_bars.add(bar_pa, 0x10_0000); // trap 1 MiB minimum aperture
+                }
+                bar_idx += if is_64 { 2 } else { 1 };
+            }
+        }
+    }
+    // HV-11: arm hardware LAPIC periodic watchdog timer in xAPIC MMIO mode so
+    // even a busy-looping guest triggers periodic VMEXIT_INTR ticks.
+    let host_lapic_base = {
+        // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
+        let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
+        svm::decode_apic_base_xapic_mmio(apic_msr)
+    };
+    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
+        host_lapic_base,
+        svm::lapic_divide_config(16),
+        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
+    ) {
+        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
+        unsafe {
+            svm::arm_lapic_periodic_timer(
+                lapic_base,
+                host_env::WATCHDOG_IRQ_VECTOR,
+                div_cfg,
+                init_cnt,
+            );
+        }
+    }
 
     for _exit_num in 0..500_000u32 {
         // HV-11: advance hardware PM Timer watchdog on every VMEXIT and roll back on expiry.
@@ -1980,7 +2169,11 @@ fn run_two_linux_demo(
 
         match code {
             exit_codes::INTR => {
-                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
+                if let Some(lapic_base) = host_lapic_base {
+                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
+                    unsafe { svm::lapic_eoi(lapic_base) };
+                }
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
@@ -2036,7 +2229,10 @@ fn run_two_linux_demo(
                 let is_write = (vmcb.exitinfo1() & 0x2) != 0; // HV-18: decode read vs write
                 // HV-02: enforce strict cross-slot RAM isolation, block all HV
                 // backing ranges, AMD FCH reset MMIO, and >48-bit GPAs.
-                if fault_pa >= (1u64 << 48) || hv_protected.contains(fault_pa) {
+                if fault_pa >= (1u64 << 48)
+                    || hv_protected.contains(fault_pa)
+                    || (active_slot == 2 && slot2_bars.contains(fault_pa))
+                {
                     vmcb.inject_exception(13, Some(0)); // #GP(0)
                 } else if (0xFEE0_0000..0xFEE0_1000).contains(&fault_pa) {
                     // HV-02 & NEW-08: map guest LAPIC MMIO to the dedicated RESERVED
@@ -2174,7 +2370,8 @@ fn run_two_linux_demo(
                     let must_4k = page_2m == 0
                         || overlaps_other
                         || in_ecam
-                        || hv_protected.overlaps(page_2m, 0x20_0000);
+                        || hv_protected.overlaps(page_2m, 0x20_0000)
+                        || (active_slot == 2 && slot2_bars.overlaps(page_2m, 0x20_0000));
                     let flags = if in_ecam {
                         GUEST_RAM_FLAGS | npt_pte::NO_EXECUTE
                     } else {
@@ -2787,6 +2984,7 @@ struct ExitBsHookState {
     ist1_stack_top_pa: u64,
     hv_image_base_pa: u64,
     hv_image_bytes: u64,
+    host_cr3_pa: u64,
     gop_fb: Option<GopFb>,
 }
 
@@ -2813,6 +3011,7 @@ static mut EXIT_BS_HOOK_STATE: ExitBsHookState = ExitBsHookState {
     ist1_stack_top_pa: 0,
     hv_image_base_pa: 0,
     hv_image_bytes: 0,
+    host_cr3_pa: 0,
     gop_fb: None,
 };
 static mut RESIDENT_BP_CTX: BluepillContext = BluepillContext {
@@ -2846,13 +3045,54 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
     let ctx = unsafe { &mut *ctx_ptr };
     let st = unsafe { core::ptr::read(&raw const EXIT_BS_HOOK_STATE) };
 
-    // HV-01: load dedicated RESERVED host GDT/TSS64/IDT with IST1 in REAL mode too.
+    // HV-01: switch onto dedicated RESERVED host CR3 + GDT/TSS64/IDT with IST1
+    // and non-resetting watchdog vector `WATCHDOG_IRQ_VECTOR` in REAL mode too.
+    if st.host_cr3_pa != 0 {
+        // SAFETY: `host_cr3_pa` owns 6 pinned RESERVED pages; ring 0, IF=0.
+        unsafe {
+            let cr3_pa = if svm::cpu_supports_1gib_pages() {
+                let pml4 = &mut *(st.host_cr3_pa as *mut PageTable);
+                let pdpt = &mut *((st.host_cr3_pa + PAGE_SIZE) as *mut PageTable);
+                build_host_identity_cr3_1gib(pml4, pdpt, st.host_cr3_pa, st.host_cr3_pa + PAGE_SIZE)
+            } else {
+                let tables = &mut *(st.host_cr3_pa as *mut [PageTable; 6]);
+                build_host_identity_cr3_2mib(tables, st.host_cr3_pa)
+            };
+            host_env::load_host_cr3(cr3_pa);
+        }
+    }
     if st.host_tables_pa != 0 {
         // SAFETY: `host_tables_pa` owns pinned RESERVED memory; ring 0, IF=0.
         unsafe {
             let host_tables = &mut *(st.host_tables_pa as *mut HostDescriptorTables);
             host_tables.init(st.ist1_stack_top_pa, host_env::host_default_isr_addr());
+            host_tables.set_idt_gate(
+                host_env::WATCHDOG_IRQ_VECTOR,
+                host_env::host_watchdog_isr_addr(),
+                0,
+                false,
+            );
             host_tables.load();
+        }
+    }
+    let host_lapic_base = {
+        // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
+        let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
+        svm::decode_apic_base_xapic_mmio(apic_msr)
+    };
+    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
+        host_lapic_base,
+        svm::lapic_divide_config(16),
+        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
+    ) {
+        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
+        unsafe {
+            svm::arm_lapic_periodic_timer(
+                lapic_base,
+                host_env::WATCHDOG_IRQ_VECTOR,
+                div_cfg,
+                init_cnt,
+            );
         }
     }
 
@@ -2866,6 +3106,9 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
     prot_ok &= hv_protected.add(st.npt_pool_pa, (NPT_POOL_PAGES as u64) * PAGE_SIZE);
     prot_ok &= hv_protected.add(st.hv_stack_base_pa, st.hv_stack_bytes);
     prot_ok &= hv_protected.add(st.host_tables_pa, st.host_tables_bytes);
+    if st.host_cr3_pa != 0 {
+        prot_ok &= hv_protected.add(st.host_cr3_pa, 6 * PAGE_SIZE);
+    }
     if st.hv_image_base_pa != 0 && st.hv_image_bytes != 0 {
         prot_ok &= hv_protected.add(st.hv_image_base_pa, st.hv_image_bytes);
     }
@@ -2924,7 +3167,11 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
 
         match code {
             exit_codes::INTR => {
-                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
+                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
+                if let Some(lapic_base) = host_lapic_base {
+                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
+                    unsafe { svm::lapic_eoi(lapic_base) };
+                }
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
@@ -3094,6 +3341,7 @@ fn install_exit_boot_services_hook(pages: &BackingPages) -> bool {
             ist1_stack_top_pa: pages.ist1_stack_top_pa,
             hv_image_base_pa: pages.hv_image_base_pa,
             hv_image_bytes: pages.hv_image_bytes,
+            host_cr3_pa: pages.host_cr3_pa,
             gop_fb: pages.gop_fb,
         };
         let orig = (*bs).exit_boot_services as *mut core::ffi::c_void;
@@ -3199,9 +3447,7 @@ extern "sysv64" fn bluepill_test_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         let rax = vmcb.rax();
 
         match code {
-            exit_codes::INTR => {
-                // HV-11: preemptive external interrupt exit -> resume guest (watchdog ticked per exit).
-            }
+            exit_codes::INTR => {}
             exit_codes::CPUID => {
                 let leaf = rax as u32;
                 let subleaf = ctx.regs.rcx as u32;
