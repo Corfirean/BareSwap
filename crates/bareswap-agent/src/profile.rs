@@ -28,6 +28,10 @@ pub struct OsProfile {
     /// PCIe address of the GPU assigned to this slot (e.g. `01:00.0` or
     /// `0000:01:00.0`); `None` means "no GPU filtering for this slot".
     pub gpu_pcie: Option<String>,
+    /// PCIe address of the NVMe controller holding this OS (HV-07). The
+    /// hypervisor denies it (config space, BARs and DMA) to the other slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_pcie: Option<String>,
     /// Disk partitions this OS considers its own.
     ///
     /// Use cross-OS **GPT Partition GUIDs (`PARTUUID`)** (e.g.
@@ -82,11 +86,6 @@ pub(crate) fn parse_pcie_bdf(s: &str) -> Option<(u16, u8, u8, u8)> {
     }
 }
 
-/// Validate a PCIe BDF address string (`"BB:DD.F"` or `"DDDD:BB:DD.F"`).
-pub(crate) fn is_valid_pcie_bdf(s: &str) -> bool {
-    parse_pcie_bdf(s).is_some()
-}
-
 /// Validate canonical GPT `PARTUUID` format (`8-4-4-4-12` ASCII hex, optional `{...}`, APP-07).
 fn is_valid_partuuid(raw: &str) -> bool {
     let s = canonical_partition_id(raw);
@@ -129,10 +128,24 @@ impl OsProfile {
         if self.ram_quota == 0 {
             return Err(ProfileError::ZeroQuota);
         }
+        // The hypervisor filters PCI segment 0 only, so reject other domains.
         if let Some(gpu) = self.gpu_pcie.as_deref()
-            && !is_valid_pcie_bdf(gpu)
+            && !parse_pcie_bdf(gpu).is_some_and(|b| b.0 == 0)
         {
             return Err(ProfileError::InvalidGpuPcie);
+        }
+        if let Some(nvme) = self.nvme_pcie.as_deref() {
+            let Some(n) = parse_pcie_bdf(nvme).filter(|b| b.0 == 0) else {
+                return Err(ProfileError::InvalidNvmePcie);
+            };
+            if self
+                .gpu_pcie
+                .as_deref()
+                .and_then(parse_pcie_bdf)
+                .is_some_and(|g| (g.1, g.2) == (n.1, n.2))
+            {
+                return Err(ProfileError::InvalidNvmePcie);
+            }
         }
         if self.partitions.len() > 16 || !self.partitions.iter().all(|p| is_valid_partuuid(p)) {
             return Err(ProfileError::InvalidPartitionId);
@@ -190,8 +203,10 @@ pub enum ProfileError {
     EmptyEfiPath,
     /// RAM quota must be positive.
     ZeroQuota,
-    /// `gpu_pcie` is not a valid `BB:DD.F` or `DDDD:BB:DD.F` address.
+    /// `gpu_pcie` is not a valid segment-0 `BB:DD.F` or `0000:BB:DD.F` address.
     InvalidGpuPcie,
+    /// `nvme_pcie` is invalid, outside segment 0, or the same device as the GPU.
+    InvalidNvmePcie,
     /// Partition list exceeds 16 entries or contains a non-GUID identifier (APP-07).
     InvalidPartitionId,
     /// Explicit `os_family` contradicts `efi_path` (APP-06).
@@ -205,7 +220,10 @@ impl core::fmt::Display for ProfileError {
             Self::EmptyName => "OS name must be 1..=64 bytes",
             Self::EmptyEfiPath => "EFI loader path must not be empty",
             Self::ZeroQuota => "RAM quota must be positive",
-            Self::InvalidGpuPcie => "GPU PCIe address must be BB:DD.F or DDDD:BB:DD.F",
+            Self::InvalidGpuPcie => "GPU PCIe address must be BB:DD.F or 0000:BB:DD.F",
+            Self::InvalidNvmePcie => {
+                "NVMe PCIe address must be BB:DD.F or 0000:BB:DD.F and differ from the GPU"
+            }
             Self::InvalidPartitionId => "partitions must be <= 16 canonical GPT PARTUUIDs",
             Self::OsFamilyMismatch => "explicit os_family contradicts efi_path",
         };
@@ -227,6 +245,7 @@ mod tests {
             efi_path: "EFI/Test/test.efi".into(),
             ram_quota: 16 * 1024 * 1024 * 1024,
             gpu_pcie: None,
+            nvme_pcie: None,
             partitions: vec!["12345678-1234-1234-1234-123456789abc".into()],
         }
     }
@@ -247,6 +266,20 @@ mod tests {
         assert_eq!(p.validate(), Err(ProfileError::InvalidGpuPcie));
         p.gpu_pcie = Some("not-a-bdf".into());
         assert_eq!(p.validate(), Err(ProfileError::InvalidGpuPcie));
+        p.gpu_pcie = Some("0001:01:00.0".into());
+        assert_eq!(p.validate(), Err(ProfileError::InvalidGpuPcie));
+    }
+
+    #[test]
+    fn nvme_pcie_validated_and_distinct_from_gpu() {
+        let mut p = profile(1);
+        p.nvme_pcie = Some("02:00.0".into());
+        assert_eq!(p.validate(), Ok(()));
+        p.gpu_pcie = Some("02:00.1".into());
+        assert_eq!(p.validate(), Err(ProfileError::InvalidNvmePcie));
+        p.gpu_pcie = None;
+        p.nvme_pcie = Some("zz".into());
+        assert_eq!(p.validate(), Err(ProfileError::InvalidNvmePcie));
     }
 
     #[test]

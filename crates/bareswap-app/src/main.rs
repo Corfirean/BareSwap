@@ -9,8 +9,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    if std::env::args().any(|a| a == "--confirm-boot") {
-        match bareswap_app_lib::run_confirm_boot_cli() {
+    let cli: Option<fn() -> Result<String, String>> =
+        if std::env::args().any(|a| a == "--confirm-boot") {
+            Some(bareswap_app_lib::run_confirm_boot_cli)
+        } else if std::env::args().any(|a| a == "--register-boot-confirm") {
+            Some(bareswap_app_lib::run_register_boot_confirm_cli)
+        } else {
+            None
+        };
+    if let Some(run_cli) = cli {
+        match run_cli() {
             Ok(msg) => {
                 println!("{msg}");
                 std::process::exit(0);

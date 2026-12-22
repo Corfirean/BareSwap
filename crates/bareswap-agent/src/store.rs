@@ -104,13 +104,17 @@ pub struct ConflictReport {
     pub shared_partitions: Vec<String>,
     /// PCIe GPU address assigned to both slots, if any.
     pub shared_gpu: Option<String>,
+    /// PCIe device (`DDDD:BB:DD`) given to one slot as NVMe and to the other
+    /// as NVMe or GPU (HV-07): it cannot be isolated, so the HV refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_nvme: Option<String>,
 }
 
 impl ConflictReport {
     /// `true` when no partition or GPU conflict exists.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.shared_partitions.is_empty() && self.shared_gpu.is_none()
+        self.shared_partitions.is_empty() && self.shared_gpu.is_none() && self.shared_nvme.is_none()
     }
 }
 
@@ -210,6 +214,7 @@ impl ProfileConfig {
                     efi_path: "EFI/Microsoft/Boot/bootmgfw.efi".into(),
                     ram_quota: 16 * GIB,
                     gpu_pcie: Some("01:00.0".into()),
+                    nvme_pcie: None,
                     partitions: Vec::new(),
                 },
                 OsProfile {
@@ -219,6 +224,7 @@ impl ProfileConfig {
                     efi_path: "EFI/Linux/vmlinuz.efi".into(),
                     ram_quota: 16 * GIB,
                     gpu_pcie: None,
+                    nvme_pcie: None,
                     partitions: Vec::new(),
                 },
             ],
@@ -272,6 +278,16 @@ impl ProfileConfig {
             ) && (ga.0, ga.1, ga.2) == (gb.0, gb.1, gb.2)
             {
                 report.shared_gpu = Some(format!("{:04x}:{:02x}:{:02x}", ga.0, ga.1, ga.2));
+            }
+            // HV-07: an NVMe controller of one slot must not be any device of the other.
+            let dev = |s: Option<&str>| s.and_then(parse_pcie_bdf).map(|b| (b.0, b.1, b.2));
+            let (ga, na) = (dev(a.gpu_pcie.as_deref()), dev(a.nvme_pcie.as_deref()));
+            let (gb, nb) = (dev(b.gpu_pcie.as_deref()), dev(b.nvme_pcie.as_deref()));
+            let clash = [(na, nb), (na, gb), (ga, nb)]
+                .into_iter()
+                .find_map(|(x, y)| x.zip(y).filter(|(x, y)| x == y).map(|(x, _)| x));
+            if let Some(d) = clash {
+                report.shared_nvme = Some(format!("{:04x}:{:02x}:{:02x}", d.0, d.1, d.2));
             }
         }
         Ok(report)
@@ -355,6 +371,7 @@ mod tests {
             efi_path: "EFI/Test/boot.efi".into(),
             ram_quota: 16 * 1024 * 1024 * 1024,
             gpu_pcie: gpu.map(str::to_owned),
+            nvme_pcie: None,
             partitions: vec![part.into()],
         }
     }
@@ -411,6 +428,16 @@ mod tests {
         assert!(!report.is_clean());
         assert_eq!(report.shared_partitions.len(), 1);
         assert_eq!(report.shared_gpu.as_deref(), Some("0000:01:00"));
+        assert!(report.shared_nvme.is_none());
+
+        let mut nv = cfg.clone();
+        nv.profiles[0].gpu_pcie = None;
+        nv.profiles[1].gpu_pcie = None;
+        nv.profiles[0].nvme_pcie = Some("02:00.0".into());
+        nv.profiles[1].nvme_pcie = Some("0000:02:00.0".into());
+        let r = nv.validate_all().unwrap();
+        assert_eq!(r.shared_nvme.as_deref(), Some("0000:02:00"));
+        assert!(!r.is_clean());
 
         // APP-04: different notations and sibling functions of the same GPU must conflict.
         for (a, b) in [

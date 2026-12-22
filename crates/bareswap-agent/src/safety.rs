@@ -80,16 +80,20 @@ pub struct HostSafetySnapshot {
     pub s3_sleep_supported: Option<bool>,
     /// Partitions currently claimed/mounted RW by both slots.
     pub shared_writable_partitions: Vec<String>,
-    /// Both Linux slots share the same swap partition or `resume=` target.
-    pub shared_linux_swap: bool,
+    /// Both Linux slots share the same swap partition or `resume=` target;
+    /// `None` when it could not be determined (APP-03).
+    pub shared_linux_swap: Option<bool>,
     /// Linux currently has `/boot/efi` (ESP) mounted read-write.
     pub esp_mounted_rw_in_linux: bool,
     /// GPU PCIe BDF claimed by both slots.
     pub shared_gpu_bdf: Option<String>,
     /// Storage controller PCIe BDF claimed by both slots (Mode A).
     pub shared_nvme_bdf: Option<String>,
-    /// Current `BareSwapBootState.fail_count`.
-    pub boot_guard_fail_count: u8,
+    /// Every slot has an `nvme_pcie` controller configured, so dedicated-disk
+    /// mode actually hides one slot's disk from the other (HV-07 / APP-03).
+    pub dedicated_nvme_configured: bool,
+    /// Current `BareSwapBootState.fail_count`; `None` when unreadable (APP-03).
+    pub boot_guard_fail_count: Option<u8>,
     /// Configured `BareSwapBootState.max_failures`.
     pub boot_guard_max_failures: u8,
     /// Free bytes on the EFI System Partition, if known.
@@ -111,11 +115,12 @@ impl Default for HostSafetySnapshot {
             bitlocker_recovery_key_backed_up: false,
             s3_sleep_supported: Some(true),
             shared_writable_partitions: Vec::new(),
-            shared_linux_swap: false,
+            shared_linux_swap: Some(false),
             esp_mounted_rw_in_linux: false,
             shared_gpu_bdf: None,
             shared_nvme_bdf: None,
-            boot_guard_fail_count: 0,
+            dedicated_nvme_configured: true,
+            boot_guard_fail_count: Some(0),
             boot_guard_max_failures: 2,
             esp_free_bytes: Some(64 * 1024 * 1024),
             config_validation_error: None,
@@ -179,6 +184,18 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
             title: format!("NVMe controller {nvme} is assigned to both slots"),
             remediation:
                 "Assign separate NVMe controllers per OS or switch to SharedDiskPartitions mode."
+                    .into(),
+        });
+    }
+
+    if snap.disk_mode == DiskIsolationMode::DedicatedPcieNvme && !snap.dedicated_nvme_configured {
+        findings.push(SafetyFinding {
+            code: "NVME_ISOLATION_UNCONFIGURED".into(),
+            severity: SafetySeverity::Blocker,
+            title: "Dedicated-NVMe mode is selected, but not every slot has an NVMe controller"
+                .into(),
+            remediation:
+                "Set `nvme_pcie` for both slots (the hypervisor then hides each controller from the other slot) or switch to SharedDiskPartitions mode."
                     .into(),
         });
     }
@@ -281,13 +298,22 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
             remediation: "Mount /boot/efi read-only (`ro`) or let the pre-swap hook remount/unmount it before swap.".into(),
         });
     }
-    if both_linux && snap.shared_linux_swap {
-        findings.push(SafetyFinding {
-            code: "SHARED_LINUX_SWAP".into(),
-            severity: SafetySeverity::Blocker,
-            title: "Both Linux slots share the same swap partition".into(),
-            remediation: "Give each Linux slot its own swap partition/file and separate `resume=` kernel parameters.".into(),
-        });
+    if both_linux {
+        match snap.shared_linux_swap {
+            Some(true) => findings.push(SafetyFinding {
+                code: "SHARED_LINUX_SWAP".into(),
+                severity: SafetySeverity::Blocker,
+                title: "Both Linux slots share the same swap partition".into(),
+                remediation: "Give each Linux slot its own swap partition/file and separate `resume=` kernel parameters.".into(),
+            }),
+            None => findings.push(SafetyFinding {
+                code: "SHARED_LINUX_SWAP_UNKNOWN".into(),
+                severity: SafetySeverity::Warning,
+                title: "Could not verify that the two Linux slots use separate swap".into(),
+                remediation: "Check `/proc/swaps` and `resume=` in both slots; a shared swap area corrupts hibernation images.".into(),
+            }),
+            Some(false) => {}
+        }
     }
 
     // 5. Platform sleep & firmware guards (APP-02: unknown S3 fails closed).
@@ -309,27 +335,39 @@ pub fn audit_safety(snap: &HostSafetySnapshot) -> SafetyReport {
         }),
         Some(true) => {}
     }
-    if let Some(free) = snap.esp_free_bytes
-        && free < MIN_SAFE_ESP_FREE_BYTES
-    {
-        findings.push(SafetyFinding {
+    match snap.esp_free_bytes {
+        Some(free) if free < MIN_SAFE_ESP_FREE_BYTES => findings.push(SafetyFinding {
             code: "ESP_LOW_SPACE".into(),
             severity: SafetySeverity::Warning,
             title: format!("ESP free space is low ({} KiB < 4096 KiB)", free / 1024),
             remediation: "Free space on the EFI System Partition; ESP boot logging is automatically paused below 4 MiB.".into(),
-        });
+        }),
+        None => findings.push(SafetyFinding {
+            code: "ESP_FREE_UNKNOWN".into(),
+            severity: SafetySeverity::Warning,
+            title: "Could not determine free space on the EFI System Partition".into(),
+            remediation: "Make sure the ESP has at least 4 MiB free; BOOT.LOG is skipped below that.".into(),
+        }),
+        Some(_) => {}
     }
-    if snap.boot_guard_fail_count > 0 {
-        findings.push(SafetyFinding {
+    match snap.boot_guard_fail_count {
+        Some(0) => {}
+        Some(n) => findings.push(SafetyFinding {
             code: "BOOT_GUARD_UNCONFIRMED".into(),
             severity: SafetySeverity::Warning,
             title: format!(
                 "Boot Guard recorded {}/{} unconfirmed boots",
-                snap.boot_guard_fail_count,
+                n,
                 snap.boot_guard_max_failures.max(1)
             ),
             remediation: "Inspect recent boot logs before swapping; reaching the limit automatically bypasses the hypervisor.".into(),
-        });
+        }),
+        None => findings.push(SafetyFinding {
+            code: "BOOT_GUARD_UNKNOWN".into(),
+            severity: SafetySeverity::Warning,
+            title: "Boot Guard state (BareSwapBootState) is unreadable or not installed".into(),
+            remediation: "Run as Administrator/root, or install BareSwap so the Boot Guard counter exists.".into(),
+        }),
     }
 
     let has_blocker = findings
@@ -379,7 +417,7 @@ mod tests {
         let snap = HostSafetySnapshot {
             slot1_os: OsFamily::Linux,
             slot2_os: OsFamily::Linux,
-            shared_linux_swap: true,
+            shared_linux_swap: Some(true),
             esp_mounted_rw_in_linux: true,
             ..HostSafetySnapshot::default()
         };
@@ -436,5 +474,38 @@ mod tests {
         assert!(codes.contains(&"WIN_HIBERNATION_UNKNOWN"));
         assert!(codes.contains(&"WIN_BITLOCKER_UNKNOWN"));
         assert!(codes.contains(&"ACPI_S3_UNKNOWN"));
+    }
+
+    #[test]
+    fn unknown_host_facts_warn_and_missing_nvme_isolation_blocks() {
+        // APP-03: unknown swap / ESP / Boot Guard facts are reported, never
+        // silently treated as "fine".
+        let snap = HostSafetySnapshot {
+            slot1_os: OsFamily::Linux,
+            slot2_os: OsFamily::Linux,
+            shared_linux_swap: None,
+            esp_free_bytes: None,
+            boot_guard_fail_count: None,
+            ..HostSafetySnapshot::default()
+        };
+        let report = audit_safety(&snap);
+        let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&"SHARED_LINUX_SWAP_UNKNOWN"));
+        assert!(codes.contains(&"ESP_FREE_UNKNOWN"));
+        assert!(codes.contains(&"BOOT_GUARD_UNKNOWN"));
+        assert!(report.can_swap, "unknowns are warnings");
+
+        let snap = HostSafetySnapshot {
+            dedicated_nvme_configured: false,
+            ..HostSafetySnapshot::default()
+        };
+        let report = audit_safety(&snap);
+        assert!(!report.can_swap);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "NVME_ISOLATION_UNCONFIGURED")
+        );
     }
 }

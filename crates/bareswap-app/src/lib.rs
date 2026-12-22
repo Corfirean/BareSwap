@@ -156,8 +156,19 @@ fn save_config(
     if let Some(mirror) = config.protection.esp_mirror_path.as_deref()
         && !mirror.trim().is_empty()
     {
+        // APP-08: only ever write onto a real EFI System Partition.
+        let mirror_path = std::path::Path::new(mirror.trim());
+        let on_esp = mirror_path
+            .parent()
+            .is_some_and(|dir| CurrentPlatform::default().is_on_esp(dir) == Some(true));
+        if !on_esp {
+            return Err(format!(
+                "saved local config, but refused ESP mirror: {} is not on a mounted EFI System Partition",
+                mirror_path.display()
+            ));
+        }
         config
-            .save_to_file_atomic(std::path::Path::new(mirror))
+            .save_to_file_atomic(mirror_path)
             .map_err(|e| format!("saved local config, but ESP mirror failed: {e}"))?;
     }
     Ok(report)
@@ -189,14 +200,36 @@ fn preview_install_plan(state: tauri::State<AppState>) -> Result<InstallPlan, St
             || "boot_backup.json".into(),
             |p| p.to_string_lossy().into_owned(),
         );
-    plan_install(
-        &[0x0001, 0x0002],
-        &[0x0000, 0x0001, 0x0002],
+    // APP-10: plan against the real firmware BootOrder and Boot#### entries.
+    let boot_order = platform
+        .read_efi_global_var("BootOrder")
+        .and_then(|raw| bareswap_agent::platform::decode_boot_order(&raw));
+    let mut existing: Vec<u16> = boot_order.clone().unwrap_or_default();
+    for id in 0u16..0x80 {
+        if !existing.contains(&id)
+            && platform
+                .read_efi_global_var(&format!("Boot{id:04X}"))
+                .is_some()
+        {
+            existing.push(id);
+        }
+    }
+    let mut plan = plan_install(
+        boot_order.as_deref().unwrap_or(&[]),
+        &existing,
         &config,
         platform.fast_startup_enabled(),
         &backup_path,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if boot_order.is_none() {
+        plan.warnings.push(
+            "Firmware BootOrder could not be read (run as Administrator/root on a UEFI system); the plan cannot be trusted."
+                .into(),
+        );
+        plan.ready = false;
+    }
+    Ok(plan)
 }
 
 /// Resolve OS family fail-closed (APP-06): honor explicit `profile.os_family`
@@ -252,11 +285,14 @@ fn build_safety_report(
         bitlocker_recovery_key_backed_up: config.protection.bitlocker_recovery_key_backed_up,
         s3_sleep_supported: platform.s3_sleep_supported(),
         shared_writable_partitions: conflicts.shared_partitions,
-        shared_linux_swap: false,
+        // APP-03: not probed yet -> reported as unknown, never assumed safe.
+        shared_linux_swap: None,
         esp_mounted_rw_in_linux: platform.esp_mounted_rw_in_linux(),
         shared_gpu_bdf: conflicts.shared_gpu,
-        shared_nvme_bdf: None,
-        boot_guard_fail_count: platform.boot_guard_fail_count().unwrap_or(0),
+        shared_nvme_bdf: conflicts.shared_nvme,
+        dedicated_nvme_configured: config.profiles.len() == 2
+            && config.profiles.iter().all(|p| p.nvme_pcie.is_some()),
+        boot_guard_fail_count: platform.boot_guard_fail_count(),
         boot_guard_max_failures: config.protection.boot_guard_max_failures,
         esp_free_bytes: None,
         config_validation_error,
@@ -291,6 +327,16 @@ fn get_safety_audit(state: tauri::State<AppState>) -> Result<SafetyReport, Strin
 /// or Linux systemd oneshot service, NEW-03).
 pub fn run_confirm_boot_cli() -> Result<String, String> {
     confirm_boot_healthy()
+}
+
+/// Headless CLI entry point that registers the elevated boot confirmation task
+/// (`bareswap-app --register-boot-confirm`, run by the perMachine installer or
+/// an administrator, NEW-03). Registers the running, installed executable.
+pub fn run_register_boot_confirm_cli() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    bareswap_agent::installer::register_boot_confirm_service(&exe)
+        .map(|()| "Boot confirmation task registered.".into())
+        .map_err(|e| e.to_string())
 }
 
 /// Confirm a healthy OS boot and reset Boot Guard NVRAM failure counter (NEW-03).
@@ -330,12 +376,24 @@ fn read_capped_log(path: &std::path::Path) -> Option<String> {
 /// (read-only, capped at 64 KiB) so the Safety & Logs tab can display bare-metal UEFI logs.
 #[tauri::command]
 fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, String> {
-    if let Ok(cfg) = state.config.lock()
-        && let Some(mirror) = cfg.protection.esp_mirror_path.as_deref()
-        && let Some(parent) = std::path::Path::new(mirror).parent()
-    {
+    // APP-12: only read BOOT.LOG from a volume that is an EFI System Partition.
+    let platform = CurrentPlatform::default();
+    let read_from_esp = |p: &std::path::Path| -> Option<String> {
+        if !p.is_file() || platform.is_on_esp(p) != Some(true) {
+            return None;
+        }
+        read_capped_log(p)
+    };
+    let mirror_dir = state.config.lock().ok().and_then(|cfg| {
+        cfg.protection.esp_mirror_path.as_deref().and_then(|m| {
+            std::path::Path::new(m)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+    });
+    if let Some(parent) = mirror_dir {
         let candidate = parent.join("BOOT.LOG");
-        if let Some(text) = read_capped_log(&candidate) {
+        if let Some(text) = read_from_esp(&candidate) {
             return Ok(Some(format!("[{}]\n{}", candidate.display(), text)));
         }
     }
@@ -345,7 +403,7 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
             "/boot/efi/EFI/BARESWAP/BOOT.LOG",
             "/efi/EFI/BARESWAP/BOOT.LOG",
         ] {
-            if let Some(text) = read_capped_log(std::path::Path::new(p)) {
+            if let Some(text) = read_from_esp(std::path::Path::new(p)) {
                 return Ok(Some(format!("[{p}]\n{text}")));
             }
         }
@@ -354,7 +412,7 @@ fn get_esp_boot_log(state: tauri::State<AppState>) -> Result<Option<String>, Str
     {
         for letter in b'D'..=b'Z' {
             let p = format!("{}:\\EFI\\BARESWAP\\BOOT.LOG", letter as char);
-            if let Some(text) = read_capped_log(std::path::Path::new(&p)) {
+            if let Some(text) = read_from_esp(std::path::Path::new(&p)) {
                 return Ok(Some(format!("[{p}]\n{text}")));
             }
         }
@@ -435,15 +493,38 @@ fn request_swap(
             details: None,
         });
     }
-    let mut client = state.client.lock().map_err(|e| e.to_string())?;
-    let status = client
-        .request_swap(target_os)
-        .map_err(|err: ClientError| err.to_string())?;
-    if status == bareswap_agent::protocol::status::HvStatus::Ok {
-        Ok(status.to_string())
-    } else {
-        Err(format!("Hypervisor rejected swap: {status}"))
+    let status = {
+        let mut client = state.client.lock().map_err(|e| e.to_string())?;
+        client
+            .request_swap(target_os)
+            .map_err(|err: ClientError| err.to_string())?
+    };
+    if status != bareswap_agent::protocol::status::HvStatus::Ok {
+        return Err(format!("Hypervisor rejected swap: {status}"));
     }
+    // APP-11: the hypervisor has armed S3 interception; the swap happens when this
+    // OS enters ACPI S3. Without this call an accepted swap would never run.
+    platform.enter_sleep_s3().map_err(|err| {
+        let msg = format!("Hypervisor accepted the swap, but entering S3 failed: {err}");
+        if let Some(log) = resolve_event_log(&state) {
+            let _ = log.append(&SwapEvent {
+                timestamp_ms: now_ms,
+                kind: SwapEventKind::PreSwapBlocked,
+                slot_from: 0,
+                slot_to: target_os,
+                summary: msg.clone(),
+                details: None,
+            });
+        }
+        msg
+    })?;
+    Ok(status.to_string())
+}
+
+/// Heartbeat period: a third of the configured watchdog timeout, so two
+/// heartbeats can be lost before the hypervisor rolls back (HV-15).
+fn heartbeat_interval(watchdog_timeout_secs: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from((watchdog_timeout_secs / 3).max(1)))
 }
 
 /// Run the desktop + tray application (blocking).
@@ -493,6 +574,22 @@ pub fn run() {
                     *cp = Some(path);
                 }
             }
+            // HV-15: keep the hypervisor watchdog fed for as long as the agent runs.
+            let hb_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    let state = hb_handle.state::<AppState>();
+                    let timeout = state
+                        .config
+                        .lock()
+                        .map_or(15, |c| c.protection.watchdog_timeout_secs);
+                    std::thread::sleep(heartbeat_interval(timeout));
+                    if let Ok(mut client) = state.client.lock() {
+                        let _ = client.heartbeat();
+                    }
+                }
+            });
+
             // NEW-03: when actually running inside live BareSwap HV, automatically
             // confirm healthy boot so Boot Guard resets `fail_count = 0`.
             if let Ok(mut client) = app.state::<AppState>().client.lock()
@@ -575,6 +672,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_interval_is_a_third_of_the_watchdog() {
+        assert_eq!(heartbeat_interval(15), std::time::Duration::from_secs(5));
+        assert_eq!(heartbeat_interval(1), std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn fallback_status_marks_inactive_os_cold() {

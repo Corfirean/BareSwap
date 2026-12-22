@@ -75,6 +75,18 @@ pub trait PlatformOps {
         None
     }
 
+    /// Read an `EFI_GLOBAL_VARIABLE` (e.g. `BootOrder`, `Boot0001`) payload,
+    /// without attributes. `None` when absent or unreadable (APP-10).
+    fn read_efi_global_var(&self, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether `path` lives on a GPT EFI System Partition (APP-08 / APP-12).
+    /// `None` when it cannot be determined; callers must treat that as "no".
+    fn is_on_esp(&self, _path: &std::path::Path) -> Option<bool> {
+        None
+    }
+
     /// Confirm a healthy OS boot by resetting `BareSwapBootState` (`fail_count = 0`,
     /// clearing `TRIAL_BOOT`/`LAST_ROLLBACK`/`BYPASS_LOCKED`, NEW-03).
     fn confirm_healthy_boot(&self) -> Result<(), PlatformError> {
@@ -275,6 +287,72 @@ pub fn parse_linux_esp_rw(proc_mounts: &str) -> bool {
     false
 }
 
+/// Windows-style `EFI_GLOBAL_VARIABLE` vendor GUID.
+pub const EFI_GLOBAL_GUID_WIN: &str = "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+
+/// `true` for UEFI variable names this agent may read (`BootOrder`,
+/// `Boot####`, ...): ASCII alphanumerics only, so a name can never escape
+/// the efivarfs directory.
+#[must_use]
+pub fn is_plain_efi_var_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32 && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Decode a `BootOrder` payload (little-endian `u16` list).
+#[must_use]
+pub fn decode_boot_order(raw: &[u8]) -> Option<Vec<u16>> {
+    let (pairs, rest) = raw.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(pairs.iter().map(|&p| u16::from_le_bytes(p)).collect())
+}
+
+/// GPT partition type GUID of an EFI System Partition.
+pub const ESP_PARTITION_TYPE_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+
+/// `true` when `raw` (with or without braces, any case) is the ESP type GUID.
+#[must_use]
+pub fn is_esp_type_guid(raw: &str) -> bool {
+    let t = raw.trim();
+    let t = t
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(t);
+    t.eq_ignore_ascii_case(ESP_PARTITION_TYPE_GUID)
+}
+
+/// From `/proc/self/mountinfo`, the `major:minor` device of the mount that
+/// contains the absolute, canonical `path` (longest mount-point prefix).
+#[must_use]
+pub fn mountinfo_device_for(mountinfo: &str, path: &str) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mountinfo.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let (dev, mp) = (f[2], f[4]);
+        let covers = mp == "/"
+            || path == mp
+            || (path.starts_with(mp) && path.as_bytes().get(mp.len()) == Some(&b'/'));
+        if covers && best.is_none_or(|(len, _)| mp.len() >= len) {
+            best = Some((mp.len(), dev));
+        }
+    }
+    best.map(|(_, d)| d.to_owned())
+}
+
+/// `true` when a udev database record (`/run/udev/data/b<maj>:<min>`) marks
+/// the block device as an EFI System Partition.
+#[must_use]
+pub fn udev_record_is_esp(record: &str) -> bool {
+    record
+        .lines()
+        .filter_map(|l| l.strip_prefix("E:ID_PART_ENTRY_TYPE="))
+        .any(is_esp_type_guid)
+}
+
 /// Resolve a Windows system executable inside `%SystemRoot%\System32` (APP-09).
 #[cfg(windows)]
 fn win_system32(exe: &str) -> std::path::PathBuf {
@@ -430,6 +508,76 @@ fn query_win_power_capabilities() -> Option<(bool, bool)> {
     }
 }
 
+/// Longest time any external system tool may run before it is killed, so a
+/// hung `reg`/`powershell`/`sync` can never freeze the UI thread (APP-09).
+pub const EXTERNAL_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run external commands with [`EXTERNAL_COMMAND_TIMEOUT`] (APP-09).
+pub(crate) trait CommandTimeoutExt {
+    /// Like [`std::process::Command::output`], but kills the child and returns
+    /// `ErrorKind::TimedOut` after [`EXTERNAL_COMMAND_TIMEOUT`]. Stdin is null.
+    fn output_timeout(&mut self) -> std::io::Result<std::process::Output>;
+    /// [`Self::output_timeout`] returning only the exit status.
+    fn status_timeout(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.output_timeout().map(|o| o.status)
+    }
+}
+
+impl CommandTimeoutExt for std::process::Command {
+    fn output_timeout(&mut self) -> std::io::Result<std::process::Output> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = self
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Drain both pipes on helper threads so a chatty child cannot block on a
+        // full pipe while we wait for it.
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(p) = pipe {
+                    let _ = p.take(1 << 20).read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let out_t = drain(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let err_t = drain(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let deadline = std::time::Instant::now() + EXTERNAL_COMMAND_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "external command timed out",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: out_t.join().unwrap_or_default(),
+            stderr: err_t.join().unwrap_or_default(),
+        })
+    }
+}
+
 /// Pure command specification for Windows S3 sleep entry (`SetSuspendState`).
 #[must_use]
 pub const fn windows_s3_sleep_command() -> (&'static str, &'static [&'static str]) {
@@ -460,7 +608,7 @@ impl PlatformOps for Windows {
                     "/v",
                     "HiberbootEnabled",
                 ])
-                .output()
+                .output_timeout()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -508,7 +656,7 @@ impl PlatformOps for Windows {
             let (bin, args) = windows_reboot_fw_command();
             let status = std::process::Command::new(win_system32(bin))
                 .args(args)
-                .status()
+                .status_timeout()
                 .map_err(|_| PlatformError::Io)?;
             if status.success() {
                 Ok(())
@@ -534,7 +682,7 @@ impl PlatformOps for Windows {
                     "-Command",
                     "$ErrorActionPreference='Stop'; Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter -ErrorAction Stop }",
                 ])
-                .status()
+                .status_timeout()
                 .map_err(|_| PlatformError::Io)?;
             if status.success() {
                 Ok(())
@@ -560,7 +708,7 @@ impl PlatformOps for Windows {
                     "/v",
                     "HibernateEnabled",
                 ])
-                .output()
+                .output_timeout()
                 && output.status.success()
                 && let Some(val) = parse_reg_dword_bool(
                     &String::from_utf8_lossy(&output.stdout),
@@ -589,7 +737,7 @@ impl PlatformOps for Windows {
                     "-Command",
                     "(Get-CimInstance -Namespace 'Root\\CIMV2\\Security\\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='C:'\" -ErrorAction Stop).ProtectionStatus",
                 ])
-                .output()
+                .output_timeout()
                 && output.status.success()
             {
                 match String::from_utf8_lossy(&output.stdout).trim() {
@@ -600,7 +748,7 @@ impl PlatformOps for Windows {
             }
             let output = std::process::Command::new(win_system32("manage-bde.exe"))
                 .args(["-status", "C:"])
-                .output()
+                .output_timeout()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -622,7 +770,7 @@ impl PlatformOps for Windows {
             }
             let output = std::process::Command::new(win_system32("powercfg.exe"))
                 .arg("/a")
-                .output()
+                .output_timeout()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -733,6 +881,79 @@ impl PlatformOps for Windows {
             Err(PlatformError::NotImplemented)
         }
     }
+
+    fn is_on_esp(&self, path: &std::path::Path) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let canonical = std::fs::canonicalize(path).ok()?;
+            let text = canonical.to_str()?;
+            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+            let b = text.as_bytes();
+            if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+                return None;
+            }
+            let letter = b[0] as char;
+            let output = std::process::Command::new(win_powershell())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("(Get-Partition -DriveLetter {letter} -ErrorAction Stop).GptType"),
+                ])
+                .output_timeout()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(is_esp_type_guid(&String::from_utf8_lossy(&output.stdout)))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    fn read_efi_global_var(&self, name: &str) -> Option<Vec<u8>> {
+        #[cfg(windows)]
+        {
+            if !is_plain_efi_var_name(name) {
+                return None;
+            }
+            let _ = enable_win_privilege("SeSystemEnvironmentPrivilege");
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetFirmwareEnvironmentVariableW(
+                    lp_name: *const u16,
+                    lp_guid: *const u16,
+                    p_buffer: *mut core::ffi::c_void,
+                    n_size: u32,
+                ) -> u32;
+            }
+            let wname: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+            let guid: Vec<u16> = format!("{EFI_GLOBAL_GUID_WIN}\0").encode_utf16().collect();
+            let mut buf = vec![0u8; 4096];
+            // SAFETY: NUL-terminated UTF-16 strings and a 4 KiB output buffer.
+            let n = unsafe {
+                GetFirmwareEnvironmentVariableW(
+                    wname.as_ptr(),
+                    guid.as_ptr(),
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if n == 0 {
+                return None;
+            }
+            buf.truncate(n as usize);
+            Some(buf)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            None
+        }
+    }
 }
 
 /// Linux implementation (stage 4).
@@ -764,9 +985,13 @@ impl PlatformOps for Linux {
     fn reboot_to_firmware(&self) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            let status = std::process::Command::new("/usr/bin/systemctl")
+            let systemctl = ["/usr/bin/systemctl", "/bin/systemctl"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .ok_or(PlatformError::Io)?;
+            let status = std::process::Command::new(systemctl)
                 .args(["reboot", "--firmware-setup"])
-                .status()
+                .status_timeout()
                 .map_err(|_| PlatformError::Io)?;
             if status.success() {
                 Ok(())
@@ -783,8 +1008,13 @@ impl PlatformOps for Linux {
     fn sync_filesystems(&self) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            let status = std::process::Command::new("sync")
-                .status()
+            // APP-09: absolute path, never a PATH lookup.
+            let sync_bin = ["/usr/bin/sync", "/bin/sync"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .ok_or(PlatformError::Io)?;
+            let status = std::process::Command::new(sync_bin)
+                .status_timeout()
                 .map_err(|_| PlatformError::Io)?;
             if status.success() {
                 Ok(())
@@ -850,17 +1080,77 @@ impl PlatformOps for Linux {
             let mut payload = [0u8; 4 + BOOT_GUARD_SIZE];
             payload[0..4].copy_from_slice(&EFI_VAR_ATTR_NV_BS_RT.to_le_bytes());
             payload[4..].copy_from_slice(&updated);
-            std::fs::write(EFIVARFS_BOOT_GUARD_PATH, payload).map_err(|e| {
+            let map_err = |e: std::io::Error| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     PlatformError::PermissionDenied
                 } else {
                     PlatformError::Io
                 }
-            })
+            };
+            match std::fs::write(EFIVARFS_BOOT_GUARD_PATH, payload) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // NEW-03: efivarfs marks non-standard variables immutable;
+                    // clear the flag (root only), write, then restore it.
+                    let chattr = ["/usr/bin/chattr", "/bin/chattr"]
+                        .into_iter()
+                        .find(|p| std::path::Path::new(p).is_file())
+                        .ok_or(PlatformError::PermissionDenied)?;
+                    let cleared = std::process::Command::new(chattr)
+                        .args(["-i", EFIVARFS_BOOT_GUARD_PATH])
+                        .status_timeout()
+                        .map_err(|_| PlatformError::Io)?;
+                    if !cleared.success() {
+                        return Err(PlatformError::PermissionDenied);
+                    }
+                    let result = std::fs::write(EFIVARFS_BOOT_GUARD_PATH, payload).map_err(map_err);
+                    let _ = std::process::Command::new(chattr)
+                        .args(["+i", EFIVARFS_BOOT_GUARD_PATH])
+                        .status_timeout();
+                    result
+                }
+                Err(e) => Err(map_err(e)),
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
             Err(PlatformError::NotImplemented)
+        }
+    }
+
+    fn is_on_esp(&self, path: &std::path::Path) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let canonical = std::fs::canonicalize(path).ok()?;
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+            let dev = mountinfo_device_for(&mountinfo, canonical.to_str()?)?;
+            let record = std::fs::read_to_string(format!("/run/udev/data/b{dev}")).ok()?;
+            Some(udev_record_is_esp(&record))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    fn read_efi_global_var(&self, name: &str) -> Option<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        {
+            if !is_plain_efi_var_name(name) {
+                return None;
+            }
+            let raw = std::fs::read(format!(
+                "/sys/firmware/efi/efivars/{name}-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+            ))
+            .ok()?;
+            // efivarfs prefixes the payload with a 4-byte attribute word.
+            (raw.len() >= 4).then(|| raw[4..].to_vec())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            None
         }
     }
 }
@@ -902,6 +1192,63 @@ pub type CurrentPlatform = UnsupportedPlatform;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_order_decoding_and_var_names() {
+        assert_eq!(decode_boot_order(&[1, 0, 0x10, 0]), Some(vec![1, 0x10]));
+        assert_eq!(decode_boot_order(&[1]), None);
+        assert!(is_plain_efi_var_name("Boot000A"));
+        assert!(!is_plain_efi_var_name("../BootOrder"));
+        assert!(!is_plain_efi_var_name(""));
+    }
+
+    #[test]
+    fn esp_detection_parsers() {
+        assert!(is_esp_type_guid(
+            "{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}\r\n"
+        ));
+        assert!(!is_esp_type_guid("{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"));
+        let mi = "22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n\
+                  30 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n\
+                  31 22 259:3 / /boot/efi2 rw - vfat /dev/nvme0n1p3 rw\n";
+        assert_eq!(
+            mountinfo_device_for(mi, "/boot/efi/EFI/BARESWAP/config.json").as_deref(),
+            Some("259:1")
+        );
+        assert_eq!(
+            mountinfo_device_for(mi, "/boot/efi2/x").as_deref(),
+            Some("259:3")
+        );
+        assert_eq!(
+            mountinfo_device_for(mi, "/home/u/EFI/x").as_deref(),
+            Some("259:2")
+        );
+        assert!(udev_record_is_esp(
+            "S:disk/by-uuid/1\nE:ID_PART_ENTRY_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n"
+        ));
+        assert!(!udev_record_is_esp(
+            "E:ID_PART_ENTRY_TYPE=0fc63daf-8483-4772-8e79-3d69d8477de4\n"
+        ));
+    }
+
+    #[test]
+    fn external_commands_capture_output_and_exit_status() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new(win_system32("cmd.exe"));
+            c.args(["/C", "echo bareswap"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", "echo bareswap"]);
+            c
+        };
+        let out = cmd.output_timeout().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("bareswap"));
+    }
 
     #[test]
     fn windows_command_builders_are_well_formed() {
