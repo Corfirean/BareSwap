@@ -49,8 +49,8 @@ use bareswap_hv::linux_boot::{BootParams, init_linux_guest_vmcb, parse_bzimage};
 use bareswap_hv::mailbox::{self, HvMailboxState, MailboxAction, SharedPage};
 use bareswap_hv::npt::{
     GUEST_RAM_FLAGS, NptPool, PAGE_SIZE, PageTable, ProtectedRanges, build_guest_identity_pt_4gib,
-    build_host_identity_cr3_1gib, build_host_identity_cr3_2mib, create_root, map_identity_range,
-    map_page_4k, npt_pte, translate_guest_va_4level,
+    build_host_identity_cr3_1gib, build_host_identity_cr3_2mib, create_root,
+    map_host_cr3_high_1gib, map_identity_range, map_page_4k, npt_pte, translate_guest_va_4level,
 };
 use bareswap_hv::pcie::{BarTrapTable, Bdf, EcamAction, PcieFilter};
 use bareswap_hv::protocol::SLOT_NONE;
@@ -468,9 +468,10 @@ fn main() -> Status {
     // Dedicated host GDT/TSS64/IDT (`HostDescriptorTables` = 8 KiB) + 4 KiB IST1 stack
     // + 2x 4 KiB dedicated shadow LAPIC pages (HV-01, NEW-08)
     // + 6x 4 KiB dedicated host CR3 page tables (HV-01)
-    // + 6x 4 KiB AMD-Vi Device Table (4 pages) + CmdBuf (1 page) + EvtLog (1 page) (HV-05).
+    // + 515x 4 KiB AMD-Vi full 2 MiB Device Table (512 pages = 65,536 DeviceIDs) +
+    //   CmdBuf (1 page) + EvtLog (1 page) + Completion Flag (1 page) (HV-05 / NEW-15).
     const HOST_CR3_PAGES: usize = 6;
-    const IOMMU_BUF_PAGES: usize = 6;
+    const IOMMU_BUF_PAGES: usize = iommu::FULL_DEVTAB_PAGES + 3;
     let host_tables_pages =
         core::mem::size_of::<HostDescriptorTables>().div_ceil(PAGE_SIZE as usize);
     let host_env_total_pages = host_tables_pages + 1;
@@ -762,12 +763,19 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let cr3_pa = if svm::cpu_supports_1gib_pages() {
             let pml4 = &mut *(pages.host_cr3_pa as *mut PageTable);
             let pdpt = &mut *((pages.host_cr3_pa + PAGE_SIZE) as *mut PageTable);
-            build_host_identity_cr3_1gib(
+            let cr3 = build_host_identity_cr3_1gib(
                 pml4,
                 pdpt,
                 pages.host_cr3_pa,
                 pages.host_cr3_pa + PAGE_SIZE,
-            )
+            );
+            // HV-01: map high Resizable BAR GOP framebuffer (>512 GiB) if present.
+            if let Some(fb) = pages.gop_fb {
+                let high_pdpt_pa = pages.host_cr3_pa + 2 * PAGE_SIZE;
+                let high_pdpt = &mut *(high_pdpt_pa as *mut PageTable);
+                map_host_cr3_high_1gib(pml4, high_pdpt, high_pdpt_pa, fb.base);
+            }
+            cr3
         } else {
             let tables = &mut *(pages.host_cr3_pa as *mut [PageTable; 6]);
             build_host_identity_cr3_2mib(tables, pages.host_cr3_pa)
@@ -775,6 +783,8 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         host_env::load_host_cr3(cr3_pa);
         let host_tables = &mut *(pages.host_tables_pa as *mut HostDescriptorTables);
         host_tables.init(pages.ist1_stack_top_pa, host_env::host_default_isr_addr());
+        // NEW-14 / HV-11: vector 2 (NMI) on IST1 consumes periodic LAPIC NMI watchdog ticks.
+        host_tables.set_idt_gate(2, host_env::host_watchdog_isr_addr(), 1, false);
         host_tables.set_idt_gate(
             host_env::WATCHDOG_IRQ_VECTOR,
             host_env::host_watchdog_isr_addr(),
@@ -802,59 +812,6 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let initial = unsafe { acpi::read_pm_timer(port) };
         PmTimerClock::new(initial, acpi_plat.pm_tmr_32bit)
     });
-    // HV-06: trap pre-programmed BAR MMIO apertures of Slot 2's hidden GPU if present.
-    let mut slot2_bars = BarTrapTable::new();
-    if let Some(mcfg) = acpi_plat.mcfg
-        && let Some(bdf_str) = pages.hidden_gpu_bdf()
-        && let Some(bdf) = Bdf::parse(bdf_str)
-    {
-        let cfg_base = mcfg.base_address + bdf.ecam_offset(0);
-        // SAFETY: ECAM config space is identity-mapped; read vendor ID before probing BARs.
-        let vid = unsafe { core::ptr::read_volatile(cfg_base as *const u32) };
-        if (vid & 0xFFFF) != 0xFFFF {
-            let mut bar_idx = 0u16;
-            while bar_idx < 6 {
-                let off = 0x10 + bar_idx * 4;
-                // SAFETY: valid PCIe config header BAR offset within ECAM.
-                let lo =
-                    unsafe { core::ptr::read_volatile((cfg_base + u64::from(off)) as *const u32) };
-                let is_64 = (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0b10 && bar_idx + 1 < 6;
-                let hi = if is_64 {
-                    Some(unsafe {
-                        core::ptr::read_volatile((cfg_base + u64::from(off + 4)) as *const u32)
-                    })
-                } else {
-                    None
-                };
-                if let Some(bar_pa) = bareswap_hv::pcie::decode_pci_mem_bar_base(lo, hi) {
-                    let _ = slot2_bars.add(bar_pa, 0x10_0000); // trap 1 MiB minimum aperture
-                }
-                bar_idx += if is_64 { 2 } else { 1 };
-            }
-        }
-    }
-    // HV-11: arm hardware LAPIC periodic watchdog timer in xAPIC MMIO mode so
-    // even a busy-looping guest triggers periodic VMEXIT_INTR ticks.
-    let host_lapic_base = {
-        // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
-        let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
-        svm::decode_apic_base_xapic_mmio(apic_msr)
-    };
-    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
-        host_lapic_base,
-        svm::lapic_divide_config(16),
-        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
-    ) {
-        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
-        unsafe {
-            svm::arm_lapic_periodic_timer(
-                lapic_base,
-                host_env::WATCHDOG_IRQ_VECTOR,
-                div_cfg,
-                init_cnt,
-            );
-        }
-    }
 
     // 1) Convert & normalize EFI memory map.
     let mut raw = [Region {
@@ -1168,12 +1125,9 @@ fn stage2_main(uart: &mut bareswap_hv::com::Uart, mmap: &MemoryMapOwned, pages: 
         let rax = vmcb.rax();
 
         match code {
-            exit_codes::INTR => {
-                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
-                if let Some(lapic_base) = host_lapic_base {
-                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
-                    unsafe { svm::lapic_eoi(lapic_base) };
-                }
+            exit_codes::INTR | exit_codes::NMI => {
+                // NEW-14 / HV-11: preemptive LAPIC NMI watchdog exit (NMI is consumed
+                // cleanly on host IDT vector 2 / IST1 via `iretq`; watchdog already ticked).
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
@@ -1847,7 +1801,10 @@ fn run_two_linux_demo(
     prot_ok &= hv_protected.add(pages.shadow_lapic1_pa, PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.shadow_lapic2_pa, PAGE_SIZE);
     prot_ok &= hv_protected.add(pages.host_cr3_pa, 6 * PAGE_SIZE);
-    prot_ok &= hv_protected.add(pages.iommu_buf_pa, 6 * PAGE_SIZE);
+    prot_ok &= hv_protected.add(
+        pages.iommu_buf_pa,
+        ((iommu::FULL_DEVTAB_PAGES + 3) as u64) * PAGE_SIZE,
+    );
     if pages.hv_image_base_pa != 0 && pages.hv_image_bytes != 0 {
         prot_ok &= hv_protected.add(pages.hv_image_base_pa, pages.hv_image_bytes);
     }
@@ -1885,51 +1842,71 @@ fn run_two_linux_demo(
         iopm.set_port(port);
     }
 
-    // HV-05 / NEW-07: if ACPI IVRS reports AMD-Vi IOMMU hardware, build dedicated
-    // 4-level AMD-Vi I/O Page Tables (Next Level + IR + IW), populate DTEs in
-    // RESERVED Device Table memory, and activate hardware MMIO units.
+    // HV-05 / NEW-07 / NEW-15: if ACPI IVRS reports AMD-Vi IOMMU hardware, build
+    // dedicated 4-level AMD-Vi I/O Page Tables for Slot 1 & Slot 2, populate the
+    // full 2 MiB (65,536 DeviceID) RESERVED Device Table, and switch DTEs +
+    // INVALIDATE_IOMMU_ALL + COMPLETION_WAIT on every slot swap.
+    let hidden_gpu_bus_dev = pages
+        .hidden_gpu_bdf()
+        .and_then(Bdf::parse)
+        .map(|b| (b.bus, b.device))
+        .or(Some((0x01, 0x00)));
+    let mut iommu_ctx: Option<(IvrsInfo, Dte, Dte, u32, u64)> = None;
     if let Some(ivrs) = acpi_plat.ivrs
         && ivrs.count > 0
         && let (Ok(io_pt1), Ok(io_pt2)) = (
             iommu::build_iommu_io_pt(&mut pool1, slot1.base, slot1.size),
             iommu::build_iommu_io_pt(&mut pool2, slot2.base, slot2.size),
         )
+        && let (Some(d1), Some(d2)) = (
+            Dte::for_slot_npt(io_pt1.phys, 1),
+            Dte::for_slot_npt(io_pt2.phys, 2),
+        )
     {
-        let dte1 = Dte::for_slot_npt(io_pt1.phys, 1);
-        let dte2 = Dte::for_slot_npt(io_pt2.phys, 2);
         let devtab_pa = pages.iommu_buf_pa;
-        let cmd_buf_pa = pages.iommu_buf_pa + 4 * PAGE_SIZE;
-        let evt_log_pa = pages.iommu_buf_pa + 5 * PAGE_SIZE;
+        let cmd_buf_pa = pages.iommu_buf_pa + (iommu::FULL_DEVTAB_PAGES as u64) * PAGE_SIZE;
+        let evt_log_pa = cmd_buf_pa + PAGE_SIZE;
+        let comp_flag_pa = evt_log_pa + PAGE_SIZE;
+        let mut tail = 0u32;
+        let mut seq = 1u64;
+        // SAFETY: `devtab_pa` owns 512 contiguous RESERVED pages (65,536 DTEs).
+        unsafe {
+            let dtes =
+                core::slice::from_raw_parts_mut(devtab_pa as *mut Dte, iommu::FULL_DEVTAB_ENTRIES);
+            iommu::switch_devtab_to_slot(dtes, d1, None, Dte::blocked(3));
+        }
         let mut activated = 0usize;
-        if let Some(d1) = dte1 {
-            // SAFETY: `devtab_pa` owns 4 contiguous RESERVED pages (512 DTEs).
-            unsafe {
-                let dtes = core::slice::from_raw_parts_mut(devtab_pa as *mut Dte, 512);
-                for entry in dtes.iter_mut() {
-                    *entry = d1;
-                }
+        for unit in ivrs.units() {
+            // SAFETY: `unit.mmio_base` came from validated ACPI IVRS; rings are RESERVED.
+            if unsafe {
+                iommu::activate_iommu_unit(
+                    unit.mmio_base,
+                    devtab_pa,
+                    iommu::FULL_DEVTAB_PAGES as u16,
+                    cmd_buf_pa,
+                    evt_log_pa,
+                )
+            } {
+                let _ = unsafe {
+                    iommu::submit_iommu_invalidate_and_wait(
+                        unit.mmio_base,
+                        cmd_buf_pa,
+                        comp_flag_pa,
+                        &mut tail,
+                        seq,
+                    )
+                };
+                seq = seq.wrapping_add(1);
+                activated += 1;
             }
-            for unit in ivrs.units() {
-                let mut tail = 0u32;
-                // SAFETY: `unit.mmio_base` came from validated ACPI IVRS; rings are RESERVED.
-                if unsafe {
-                    iommu::activate_iommu_unit(unit.mmio_base, devtab_pa, 4, cmd_buf_pa, evt_log_pa)
-                } {
-                    unsafe {
-                        iommu::submit_iommu_invalidate_all(unit.mmio_base, cmd_buf_pa, &mut tail)
-                    };
-                    activated += 1;
-                }
-            }
+        }
+        if activated > 0 {
+            iommu_ctx = Some((ivrs, d1, d2, tail, seq));
         }
         let _ = writeln!(
             uart,
-            "[HV] AMD-Vi I/O PT active: units={activated}/{} slot1=0x{:x} (dte={}) slot2=0x{:x} (dte={})",
-            ivrs.count,
-            io_pt1.phys,
-            dte1.is_some(),
-            io_pt2.phys,
-            dte2.is_some()
+            "[HV] AMD-Vi I/O PT active: units={activated}/{} full_devtab=65536 slot1=0x{:x} slot2=0x{:x}",
+            ivrs.count, io_pt1.phys, io_pt2.phys
         );
     }
     let msrpm = unsafe { &mut *(pages.msrpm_pa as *mut Msrpm) };
@@ -1995,6 +1972,11 @@ fn run_two_linux_demo(
         pages.iopm_pa,
         pages.msrpm_pa,
     );
+    // NEW-14 / HV-11: intercept physical NMI on both Linux VMCBs so our periodic
+    // LAPIC NMI watchdog timer preempts even a `CLI`-hung guest via VMEXIT_NMI
+    // without touching guest PIC/APIC IRQs or leaking spurious vectors!
+    vmcb1.enable_nmi_intercept();
+    vmcb2.enable_nmi_intercept();
 
     let mut ext1 = ExtendedCpuState::zeroed();
     let mut ext2 = ExtendedCpuState::zeroed();
@@ -2092,18 +2074,51 @@ fn run_two_linux_demo(
         svm::lapic_divide_config(16),
         svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
     ) {
-        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
+        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode;
+        // host IDT vector 2 (NMI on IST1) runs `bareswap_host_watchdog_isr` (`iretq`).
         unsafe {
-            svm::arm_lapic_periodic_timer(
-                lapic_base,
-                host_env::WATCHDOG_IRQ_VECTOR,
-                div_cfg,
-                init_cnt,
-            );
+            svm::arm_lapic_periodic_nmi_timer(lapic_base, div_cfg, init_cnt);
         }
     }
 
+    let mut iommu_current_slot = 1u32;
     for _exit_num in 0..500_000u32 {
+        // NEW-15: whenever `active_slot` changes (swap or rollback), switch all 65,536
+        // AMD-Vi DTEs to the active slot (blocking hidden GPU on Slot 2) and wait for
+        // INVALIDATE_IOMMU_ALL + COMPLETION_WAIT before resuming the guest.
+        if active_slot != iommu_current_slot
+            && let Some((ref ivrs, d1, d2, ref mut tail, ref mut seq)) = iommu_ctx
+        {
+            let devtab_pa = pages.iommu_buf_pa;
+            let cmd_buf_pa = pages.iommu_buf_pa + (iommu::FULL_DEVTAB_PAGES as u64) * PAGE_SIZE;
+            let comp_flag_pa = cmd_buf_pa + 2 * PAGE_SIZE;
+            let (slot_dte, hide) = if active_slot == 1 {
+                (d1, None)
+            } else {
+                (d2, hidden_gpu_bus_dev)
+            };
+            // SAFETY: `devtab_pa` owns 512 contiguous RESERVED pages (65,536 DTEs).
+            unsafe {
+                let dtes = core::slice::from_raw_parts_mut(
+                    devtab_pa as *mut Dte,
+                    iommu::FULL_DEVTAB_ENTRIES,
+                );
+                iommu::switch_devtab_to_slot(dtes, slot_dte, hide, Dte::blocked(3));
+            }
+            for unit in ivrs.units() {
+                let _ = unsafe {
+                    iommu::submit_iommu_invalidate_and_wait(
+                        unit.mmio_base,
+                        cmd_buf_pa,
+                        comp_flag_pa,
+                        tail,
+                        *seq,
+                    )
+                };
+                *seq = seq.wrapping_add(1);
+            }
+            iommu_current_slot = active_slot;
+        }
         // HV-11: advance hardware PM Timer watchdog on every VMEXIT and roll back on expiry.
         let now_ms = sample_clock(acpi_plat.pm_tmr_port, &mut pm_clock, 0);
         if let WatchdogEvent::Expired {
@@ -2168,12 +2183,9 @@ fn run_two_linux_demo(
         let rax = vmcb.rax();
 
         match code {
-            exit_codes::INTR => {
-                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
-                if let Some(lapic_base) = host_lapic_base {
-                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
-                    unsafe { svm::lapic_eoi(lapic_base) };
-                }
+            exit_codes::INTR | exit_codes::NMI => {
+                // NEW-14 / HV-11: preemptive LAPIC NMI watchdog exit (NMI is consumed
+                // cleanly on host IDT vector 2 / IST1 via `iretq`; watchdog already ticked).
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;
@@ -3053,7 +3065,18 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
             let cr3_pa = if svm::cpu_supports_1gib_pages() {
                 let pml4 = &mut *(st.host_cr3_pa as *mut PageTable);
                 let pdpt = &mut *((st.host_cr3_pa + PAGE_SIZE) as *mut PageTable);
-                build_host_identity_cr3_1gib(pml4, pdpt, st.host_cr3_pa, st.host_cr3_pa + PAGE_SIZE)
+                let cr3 = build_host_identity_cr3_1gib(
+                    pml4,
+                    pdpt,
+                    st.host_cr3_pa,
+                    st.host_cr3_pa + PAGE_SIZE,
+                );
+                if let Some(fb) = st.gop_fb {
+                    let high_pdpt_pa = st.host_cr3_pa + 2 * PAGE_SIZE;
+                    let high_pdpt = &mut *(high_pdpt_pa as *mut PageTable);
+                    map_host_cr3_high_1gib(pml4, high_pdpt, high_pdpt_pa, fb.base);
+                }
+                cr3
             } else {
                 let tables = &mut *(st.host_cr3_pa as *mut [PageTable; 6]);
                 build_host_identity_cr3_2mib(tables, st.host_cr3_pa)
@@ -3075,26 +3098,7 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
             host_tables.load();
         }
     }
-    let host_lapic_base = {
-        // SAFETY: ring 0, IA32_APIC_BASE is architectural on x86_64.
-        let apic_msr = unsafe { svm::rdmsr(msr::IA32_APIC_BASE) };
-        svm::decode_apic_base_xapic_mmio(apic_msr)
-    };
-    if let (Some(lapic_base), Some(div_cfg), Some(init_cnt)) = (
-        host_lapic_base,
-        svm::lapic_divide_config(16),
-        svm::compute_apic_timer_initial_count(100_000_000, 16, 50),
-    ) {
-        // SAFETY: `lapic_base` came from validated `IA32_APIC_BASE` in xAPIC mode.
-        unsafe {
-            svm::arm_lapic_periodic_timer(
-                lapic_base,
-                host_env::WATCHDOG_IRQ_VECTOR,
-                div_cfg,
-                init_cnt,
-            );
-        }
-    }
+    // NEW-14: in REAL single-OS mode, do NOT reprogram the OS's Local APIC timer.
 
     // HV-02: build protected ranges BEFORE mapping NPT so protected pages are
     // NEVER mapped into the REAL-mode guest NPT.
@@ -3166,12 +3170,9 @@ extern "sysv64" fn resident_os_host_loop(ctx_ptr: *mut BluepillContext) -> ! {
         let rax = vmcb.rax();
 
         match code {
-            exit_codes::INTR => {
-                // HV-11: preemptive LAPIC watchdog interrupt exit -> acknowledge EOI and resume.
-                if let Some(lapic_base) = host_lapic_base {
-                    // SAFETY: `lapic_base` is valid identity-mapped xAPIC MMIO.
-                    unsafe { svm::lapic_eoi(lapic_base) };
-                }
+            exit_codes::INTR | exit_codes::NMI => {
+                // NEW-14 / HV-11: preemptive LAPIC NMI watchdog exit (NMI is consumed
+                // cleanly on host IDT vector 2 / IST1 via `iretq`; watchdog already ticked).
             }
             exit_codes::CPUID => {
                 let leaf = rax as u32;

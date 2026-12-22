@@ -390,6 +390,87 @@ pub unsafe fn activate_iommu_unit(
     true
 }
 
+/// Full 2 MiB Device Table size in 4 KiB pages covering all 65,536 PCIe
+/// `DeviceID`s (buses `0..=255`, NEW-15).
+pub const FULL_DEVTAB_PAGES: usize = 512;
+
+/// Number of 32-byte DTE entries in a full 2 MiB Device Table (`65,536`).
+pub const FULL_DEVTAB_ENTRIES: usize = (FULL_DEVTAB_PAGES * 4096) / 32;
+
+/// Build a 16-byte AMD-Vi `COMPLETION_WAIT` command (opcode `0x01`, `s = 1`,
+/// AMD IOMMU Spec §3.7.1) that writes `store_data` to `store_pa` once all
+/// preceding invalidation commands have completed (NEW-15).
+#[must_use]
+pub const fn build_completion_wait_cmd(store_pa: u64, store_data: u64) -> [u64; 2] {
+    // s=1 (bit 0 = Store), StoreAddr[51:3] in bits 51:3, opcode 0x01 in bits 63:60
+    let qw0 = (1u64 << 0) | (store_pa & 0x000F_FFFF_FFFF_FFF8) | (0x01u64 << 60);
+    [qw0, store_data]
+}
+
+/// Update every entry in a Device Table to point at `active_slot_dte`, while
+/// explicitly blocking DMA (`blocked_dte`) for all 8 functions of `hidden_bdf`
+/// (if specified) so hidden devices cannot perform DMA while the other slot
+/// runs (NEW-15).
+pub fn switch_devtab_to_slot(
+    dtes: &mut [Dte],
+    active_slot_dte: Dte,
+    hidden_bdf: Option<(u8, u8)>,
+    blocked_dte: Dte,
+) {
+    for entry in dtes.iter_mut() {
+        *entry = active_slot_dte;
+    }
+    if let Some((bus, dev)) = hidden_bdf {
+        let base_dev_id = ((bus as usize) << 8) | (((dev & 0x1F) as usize) << 3);
+        for func in 0..8usize {
+            if let Some(slot) = dtes.get_mut(base_dev_id + func) {
+                *slot = blocked_dte;
+            }
+        }
+    }
+}
+
+/// Enqueue `INVALIDATE_IOMMU_ALL` followed by `COMPLETION_WAIT` into a 4 KiB
+/// (256-entry) AMD-Vi command buffer, advance `CMD_BUF_TAIL`, and spin until
+/// `completion_flag_pa` observes `expected_seq` (bounded spin to avoid hangs,
+/// NEW-15).
+///
+/// # Safety
+/// Ring 0, `mmio_base`, `cmd_buf_pa`, and `completion_flag_pa` must be valid
+/// identity-mapped `RESERVED` buffers initialized by [`activate_iommu_unit`].
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn submit_iommu_invalidate_and_wait(
+    mmio_base: u64,
+    cmd_buf_pa: u64,
+    completion_flag_pa: u64,
+    tail_idx: &mut u32,
+    expected_seq: u64,
+) -> bool {
+    let inv_cmd = build_invalidate_iommu_all_cmd();
+    let wait_cmd = build_completion_wait_cmd(completion_flag_pa, expected_seq);
+    // SAFETY: `cmd_buf_pa` owns 256 16-byte command slots; `completion_flag_pa` is 8B-aligned.
+    unsafe {
+        let slot0 = (*tail_idx & 0xFF) as usize;
+        core::ptr::write_volatile((cmd_buf_pa as *mut [u64; 2]).add(slot0), inv_cmd);
+        *tail_idx = (*tail_idx + 1) & 0xFF;
+        let slot1 = (*tail_idx & 0xFF) as usize;
+        core::ptr::write_volatile((cmd_buf_pa as *mut [u64; 2]).add(slot1), wait_cmd);
+        *tail_idx = (*tail_idx + 1) & 0xFF;
+        let tail_bytes = u64::from(*tail_idx) * 16;
+        core::ptr::write_volatile(
+            (mmio_base as usize + iommu_mmio::CMD_BUF_TAIL) as *mut u64,
+            tail_bytes,
+        );
+        for _ in 0..100_000u32 {
+            if core::ptr::read_volatile(completion_flag_pa as *const u64) == expected_seq {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    false
+}
+
 /// Enqueue an `INVALIDATE_IOMMU_ALL` command into a 4 KiB (256-entry) AMD-Vi
 /// command buffer and advance `CMD_BUF_TAIL` (HV-05).
 ///
@@ -679,5 +760,24 @@ mod tests {
         assert_eq!(inv_dte[0] & 0xFFFF, 0x0100);
         let inv_all = build_invalidate_iommu_all_cmd();
         assert_eq!(inv_all[0] >> 60, 0x08);
+
+        // NEW-15: COMPLETION_WAIT encoder + full 65,536-entry DTE switch covering bus >= 2
+        let wait = build_completion_wait_cmd(0x3002_0000, 42);
+        assert_eq!(wait[0] >> 60, 0x01);
+        assert_eq!(wait[0] & 1, 1); // store bit
+        assert_eq!(wait[0] & 0x000F_FFFF_FFFF_FFF8, 0x3002_0000);
+        assert_eq!(wait[1], 42);
+
+        let dte2 = Dte::for_slot_npt(0x4000_0000, 2).unwrap();
+        let blocked = Dte::blocked(3);
+        let mut dtes = vec![Dte::zeroed(); 0x0300]; // covers buses 0, 1, 2
+        switch_devtab_to_slot(&mut dtes, dte2, Some((0x01, 0x00)), blocked);
+        // Bus 2 device 02:00.0 (DeviceID 0x200) gets Slot 2's DTE
+        assert_eq!(dtes[0x0200], dte2);
+        // Hidden GPU 01:00.0..7 (DeviceIDs 0x100..=0x107) are DMA-blocked!
+        for f in 0..8 {
+            assert_eq!(dtes[0x0100 + f], blocked);
+            assert!(!dtes[0x0100 + f].allows_dma());
+        }
     }
 }

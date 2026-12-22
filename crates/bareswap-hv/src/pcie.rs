@@ -252,6 +252,10 @@ impl PcieFilter {
         pos += 1;
         let modrm = bytes[pos];
         pos += 1;
+        // NEW-12: `0xC6 /0` and `0xC7 /0` require ModRM.reg == 0; reject invalid encodings.
+        if (opcode == 0xC6 || opcode == 0xC7) && ((modrm >> 3) & 0x7) != 0 {
+            return None;
+        }
         let mod_bits = modrm >> 6;
         let rm = modrm & 0x7;
         if mod_bits == 0b11 {
@@ -290,8 +294,10 @@ impl PcieFilter {
         Some(pos as u8)
     }
 
-    /// Decode a 64-bit x86 `mov r32/r64, [mem]` ECAM read instruction (`0x8B` + ModRM,
-    /// optional REX prefix `0x40..=0x4F`) into `(dest_gpr_idx, instr_len)` (HV-18).
+    /// Decode a 64-bit x86 `mov r8/r16/r32/r64, [mem]` ECAM read instruction
+    /// (`0x8A` byte read or `0x8B` word/dword/qword read, optional `0x66`
+    /// operand-size prefix and REX prefix `0x40..=0x4F`) into
+    /// `(dest_gpr_idx, instr_len)` (HV-18 / NEW-12).
     ///
     /// `dest_gpr_idx` uses standard x86-64 register numbering (`0=RAX, 1=RCX, 2=RDX,
     /// 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..=15=R8..=R15`).
@@ -301,12 +307,15 @@ impl PcieFilter {
             return None;
         }
         let mut pos = 0usize;
+        if bytes[pos] == 0x66 {
+            pos += 1;
+        }
         let mut rex = 0u8;
-        if bytes[pos] >= 0x40 && bytes[pos] <= 0x4F {
+        if pos < bytes.len() && bytes[pos] >= 0x40 && bytes[pos] <= 0x4F {
             rex = bytes[pos];
             pos += 1;
         }
-        if pos + 2 > bytes.len() || bytes[pos] != 0x8B {
+        if pos + 2 > bytes.len() || (bytes[pos] != 0x8A && bytes[pos] != 0x8B) {
             return None;
         }
         pos += 1;
@@ -536,10 +545,19 @@ mod tests {
             PcieFilter::decode_ecam_mov_read(&[0x4C, 0x8B, 0x44, 0x24, 0x08]),
             Some((8, 5))
         );
+        // NEW-12: byte (0x8A) and 16-bit word (0x66 0x8B) ECAM reads
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_read(&[0x8A, 0x07]),
+            Some((0, 2))
+        );
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_read(&[0x66, 0x8B, 0x43, 0x02]),
+            Some((0, 4))
+        );
         // Non-MOV opcode rejected.
         assert_eq!(PcieFilter::decode_ecam_mov_read(&[0x90, 0x90]), None);
 
-        // NEW-12: ECAM write instruction lengths.
+        // NEW-12: ECAM write instruction lengths + /0 reg check for C6/C7.
         // `89 07` = `mov dword ptr [rdi], eax` -> len 2.
         assert_eq!(PcieFilter::decode_ecam_mov_write(&[0x89, 0x07]), Some(2));
         // `41 89 43 04` = `mov dword ptr [r11 + 4], eax` -> len 4.
@@ -551,6 +569,11 @@ mod tests {
         assert_eq!(
             PcieFilter::decode_ecam_mov_write(&[0xC7, 0x07, 0xFF, 0xFF, 0xFF, 0xFF]),
             Some(6)
+        );
+        // Invalid C7 with ModRM.reg != 0 (`C7 0A ...`) must be rejected.
+        assert_eq!(
+            PcieFilter::decode_ecam_mov_write(&[0xC7, 0x0A, 0x00, 0x00, 0x00, 0x00]),
+            None
         );
         assert_eq!(PcieFilter::decode_ecam_mov_write(&[0x90, 0x90]), None);
     }

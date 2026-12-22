@@ -404,6 +404,8 @@ pub mod vmcb_ctrl {
 
     /// `INTERCEPT_MISC1` bit 0: intercept physical external interrupts (`INTR`, HV-11).
     pub const INTERCEPT_INTR: u32 = 1 << 0;
+    /// `INTERCEPT_MISC1` bit 1: intercept physical `NMI` (preemptive NMI watchdog, NEW-14).
+    pub const INTERCEPT_NMI: u32 = 1 << 1;
     /// `INTERCEPT_MISC1` bit 18: intercept `cpuid`.
     pub const INTERCEPT_CPUID: u32 = 1 << 18;
     /// `INTERCEPT_MISC1` bit 24: intercept `hlt`.
@@ -732,6 +734,31 @@ impl Vmcb {
         self.write_u64(vmcb_ctrl::MSRPM_BASE_PA, msrpm_pa);
     }
 
+    /// Enable `INTERCEPT_NMI` so a periodic LAPIC NMI watchdog timer preempts
+    /// even a `CLI`-hung guest via `VMEXIT_NMI (0x61)` without interfering
+    /// with guest PIC/APIC IRQs (NEW-14 / HV-11).
+    pub fn enable_nmi_intercept(&mut self) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(
+            &self.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4],
+        );
+        let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_NMI;
+        self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
+    }
+
+    /// Enable `INTERCEPT_INTR` without `V_INTR_MASKING` so physical external
+    /// interrupts (such as the hypervisor's periodic LAPIC watchdog timer on
+    /// vector `0xEE`) always trigger `VMEXIT_INTR` even while host `RFLAGS.IF == 0`
+    /// and regardless of guest `IF` (NEW-14 / HV-11).
+    pub fn enable_intr_intercept(&mut self) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(
+            &self.bytes[vmcb_ctrl::INTERCEPT_MISC1..vmcb_ctrl::INTERCEPT_MISC1 + 4],
+        );
+        let misc1 = u32::from_le_bytes(buf) | vmcb_ctrl::INTERCEPT_INTR;
+        self.write_u32(vmcb_ctrl::INTERCEPT_MISC1, misc1);
+    }
+
     /// Enable preemptive physical `INTR` interception with `V_INTR_MASKING`
     /// so a periodic LAPIC timer interrupt forces a `VMEXIT_INTR` even if the
     /// guest executes `CLI; jmp $` (HV-11).
@@ -946,21 +973,37 @@ impl Msrpm {
         self.set_intercept(msr::IA32_PRED_CMD, true, false);
     }
 
-    /// Configure an MSRPM tailored for single-OS real-OS Blue-Pill mode (NEW-13):
+    /// Configure an MSRPM tailored for single-OS real-OS Blue-Pill mode (NEW-13 / HV-09):
     /// allows standard architectural/OS MSRs (`MCG_CAP`, `PATCH_LEVEL`, `x2APIC`,
-    /// `SPEC_CTRL`, `PRED_CMD`, `MTRR`, `PERF`) natively so Windows/Linux boot
-    /// without `#GP` storms, while trapping hypervisor- and platform-sensitive
-    /// MSRs (`EFER`, `VM_CR`, `VM_HSAVE_PA`, `SYSCFG`, `TOP_MEM`, `TOP_MEM2`,
-    /// `IA32_TSC` writes).
+    /// `SPEC_CTRL`, `PRED_CMD`, `MTRR`, `PERF`) and safe reads of `SYSCFG`/`TOP_MEM`/
+    /// `TOP_MEM2`/`HWCR`/`MMIO_CFG_BASE` natively so Windows/Linux boot without `#GP`
+    /// storms, while trapping all SVM MSRs (`EFER`, `VM_CR`, `VM_HSAVE_PA`) and all
+    /// writes to memory-routing / platform-control MSRs (`SYSCFG`, `HWCR`, `IORR0..1`,
+    /// `TOP_MEM`, `TOP_MEM2`, `MMIO_CFG_BASE`, `SMM_ADDR`, `SMM_MASK`, `IA32_TSC`).
     pub fn allow_real_os_msrs(&mut self) {
         self.zero();
+        // SVM & EFER: trap both read and write
         self.set_intercept(msr::EFER, true, true);
         self.set_intercept(msr::VM_CR, true, true);
         self.set_intercept(msr::VM_HSAVE_PA, true, true);
-        self.set_intercept(msr::SYSCFG, true, true);
-        self.set_intercept(msr::TOP_MEM, true, true);
-        self.set_intercept(msr::TOP_MEM2, true, true);
-        self.set_intercept(msr::IA32_TSC, false, true);
+        // Platform / memory-routing MSRs: allow native RDMSR, trap WRMSR (HV-09)
+        const WRITE_ONLY_TRAP_MSRS: &[u32] = &[
+            msr::IA32_TSC,
+            msr::SYSCFG,
+            msr::HWCR,
+            0xC001_0016, // IORR_BASE0
+            0xC001_0017, // IORR_MASK0
+            0xC001_0018, // IORR_BASE1
+            0xC001_0019, // IORR_MASK1
+            msr::TOP_MEM,
+            msr::TOP_MEM2,
+            0xC001_0058, // MMIO_CFG_BASE
+            0xC001_0112, // SMM_ADDR
+            0xC001_0113, // SMM_MASK
+        ];
+        for &id in WRITE_ONLY_TRAP_MSRS {
+            self.set_intercept(id, false, true);
+        }
     }
 
     /// Map an MSR address to `(byte_offset, bit_shift)` inside `bytes`.
@@ -1956,6 +1999,14 @@ pub const fn lapic_lvt_timer_periodic(vector: u8) -> u32 {
     (1u32 << 17) | (vector as u32)
 }
 
+/// Encode the Local APIC LVT Timer register for periodic NMI delivery mode
+/// (bit 17 = Periodic, bits 10:8 = `0b100` NMI, unmasked) so the watchdog
+/// preempts `CLI` guests via `VMEXIT_NMI` without touching guest IRQs (NEW-14).
+#[must_use]
+pub const fn lapic_lvt_timer_periodic_nmi() -> u32 {
+    (1u32 << 17) | (0b100u32 << 8)
+}
+
 /// Encode the Local APIC Timer Divide Configuration Register value for a
 /// power-of-two divisor (`1, 2, 4, 8, 16, 32, 64, 128`) (HV-11).
 #[must_use]
@@ -1992,6 +2043,30 @@ pub const fn decode_apic_base_xapic_mmio(apic_base_msr: u64) -> Option<u64> {
 #[must_use]
 pub fn cpu_supports_1gib_pages() -> bool {
     (cpuid_count(CPUID_LEAF_EXT_FEATURES, 0).edx & (1 << 26)) != 0
+}
+
+/// Arm the Local APIC periodic timer in NMI delivery mode so even a `CLI`
+/// busy-looping guest triggers periodic `VMEXIT_NMI` watchdog ticks without
+/// interfering with guest PIC/APIC interrupts (NEW-14 / HV-11).
+///
+/// # Safety
+/// Ring 0, `lapic_base` must be the valid identity-mapped xAPIC MMIO base
+/// obtained from [`decode_apic_base_xapic_mmio`], and host IDT vector 2 (NMI)
+/// must point to a benign `iretq` handler on `IST1`.
+#[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
+pub unsafe fn arm_lapic_periodic_nmi_timer(lapic_base: u64, divide_cfg: u32, initial_count: u32) {
+    // SAFETY: caller guarantees valid identity-mapped xAPIC MMIO base and NMI IDT gate.
+    unsafe {
+        core::ptr::write_volatile((lapic_base + LAPIC_REG_TIMER_DIV) as *mut u32, divide_cfg);
+        core::ptr::write_volatile(
+            (lapic_base + LAPIC_REG_LVT_TIMER) as *mut u32,
+            lapic_lvt_timer_periodic_nmi(),
+        );
+        core::ptr::write_volatile(
+            (lapic_base + LAPIC_REG_TIMER_INIT) as *mut u32,
+            initial_count,
+        );
+    }
 }
 
 /// Arm the Local APIC periodic timer in xAPIC MMIO mode so even a busy-looping
@@ -2447,13 +2522,18 @@ mod tests {
         );
         assert_eq!(ext8.ebx, 1 << 12);
 
-        // NEW-13: REAL-mode MSRPM passes OS MSRs (MCG_CAP, x2APIC) and traps SVM/platform MSRs.
+        // NEW-13 / HV-09: REAL-mode MSRPM traps SVM R/W and memory-routing writes
+        // while allowing SYSCFG/TOP_MEM/MCG_CAP/x2APIC reads natively.
         let mut real_msrpm = Msrpm::zeroed();
         real_msrpm.allow_real_os_msrs();
         assert_eq!(real_msrpm.is_intercepted(msr::EFER), (true, true));
         assert_eq!(real_msrpm.is_intercepted(msr::VM_CR), (true, true));
-        assert_eq!(real_msrpm.is_intercepted(msr::SYSCFG), (true, true));
-        assert_eq!(real_msrpm.is_intercepted(msr::TOP_MEM), (true, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::SYSCFG), (false, true));
+        assert_eq!(real_msrpm.is_intercepted(msr::HWCR), (false, true));
+        assert_eq!(real_msrpm.is_intercepted(0xC001_0016), (false, true)); // IORR_BASE0
+        assert_eq!(real_msrpm.is_intercepted(0xC001_0058), (false, true)); // MMIO_CFG_BASE
+        assert_eq!(real_msrpm.is_intercepted(0xC001_0112), (false, true)); // SMM_ADDR
+        assert_eq!(real_msrpm.is_intercepted(msr::TOP_MEM), (false, true));
         assert_eq!(real_msrpm.is_intercepted(msr::IA32_TSC), (false, true));
         assert_eq!(real_msrpm.is_intercepted(0x0179), (false, false)); // MCG_CAP
         assert_eq!(real_msrpm.is_intercepted(0x0802), (false, false)); // x2APIC ID

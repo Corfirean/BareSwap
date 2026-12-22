@@ -411,6 +411,30 @@ pub fn unmap_page_4k(pool: &mut NptPool<'_>, root: NptRoot, guest_pa: u64) -> Re
     Ok(())
 }
 
+/// Map a high physical MMIO window (e.g. GOP framebuffer above 512 GiB under
+/// Resizable BAR on AM5) into an existing 1 GiB host identity `CR3` using one
+/// extra PDPT page (HV-01).
+pub fn map_host_cr3_high_1gib(
+    pml4: &mut PageTable,
+    extra_pdpt: &mut PageTable,
+    extra_pdpt_pa: u64,
+    phys_addr: u64,
+) {
+    let pml4_idx = ((phys_addr >> 39) & 0x1FF) as usize;
+    if pml4_idx == 0 {
+        return; // already covered by 0..512 GiB PDPT
+    }
+    let dir_flags = npt_pte::VALID | npt_pte::WRITABLE;
+    let leaf_1g_flags = npt_pte::VALID | npt_pte::WRITABLE | npt_pte::PAGE_SIZE_BIT;
+    if (pml4.entries[pml4_idx] & npt_pte::VALID) == 0 {
+        *extra_pdpt = PageTable::zeroed();
+        pml4.entries[pml4_idx] = (extra_pdpt_pa & npt_pte::PA_MASK) | dir_flags;
+    }
+    let pdpt_idx = ((phys_addr >> 30) & 0x1FF) as usize;
+    let aligned_1g = phys_addr & !0x3FFF_FFFF & npt_pte::PA_MASK;
+    extra_pdpt.entries[pdpt_idx] = aligned_1g | leaf_1g_flags;
+}
+
 /// Build a dedicated hypervisor host 4-level identity-mapped `CR3` covering
 /// `0..512 GiB` using 1 GiB huge pages (`2` pages total: `PML4` + `PDPT`, HV-01).
 ///
@@ -830,6 +854,21 @@ mod tests {
         assert_eq!(
             pdpt.entries[511] & !0x3FFF_FFFF & npt_pte::PA_MASK,
             511u64 << 30
+        );
+
+        // HV-01: map high Resizable BAR GOP framebuffer above 512 GiB (e.g. 0xFC00_0000_0000)
+        let mut high_pdpt = PageTable::zeroed();
+        let high_fb = 0x0000_00FC_0000_0000u64; // > 512 GiB (pml4_idx = 1)
+        map_host_cr3_high_1gib(&mut pml4, &mut high_pdpt, base + 2 * PAGE_SIZE, high_fb);
+        let pml4_idx = ((high_fb >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((high_fb >> 30) & 0x1FF) as usize;
+        assert_eq!(
+            pml4.entries[pml4_idx] & npt_pte::PA_MASK,
+            base + 2 * PAGE_SIZE
+        );
+        assert_eq!(
+            high_pdpt.entries[pdpt_idx] & !0x3FFF_FFFF & npt_pte::PA_MASK,
+            high_fb
         );
 
         // 2 MiB fallback builder (0..4 GiB)

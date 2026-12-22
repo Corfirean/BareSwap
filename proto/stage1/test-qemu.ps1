@@ -148,12 +148,21 @@ foreach ($pattern in $required) {
         $missing += $pattern
     }
 }
+$forbidden = @()
+if ($Linux) {
+    foreach ($badPattern in @("Stale IRR", "Spurious interrupt")) {
+        if ($logText -match $badPattern) {
+            $forbidden += $badPattern
+        }
+    }
+}
 
-if ($missing.Count -gt 0) {
+if ($missing.Count -gt 0 -or $forbidden.Count -gt 0) {
     Write-Host "--- SERIAL LOG ---"
     Write-Host $logText
     Write-Host "--- MISSING ASSERTIONS ---"
     $missing | ForEach-Object { Write-Host "  MISSING: $_" }
+    $forbidden | ForEach-Object { Write-Host "  FORBIDDEN MATCH: $_" }
     exit 1
 }
 

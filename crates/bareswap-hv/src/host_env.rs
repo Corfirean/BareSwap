@@ -308,12 +308,14 @@ pub fn host_default_isr_addr() -> u64 {
     bareswap_host_default_isr as *const () as usize as u64
 }
 
-// Benign non-resetting IDT handler for `WATCHDOG_IRQ_VECTOR` (HV-11).
+// Benign non-resetting IDT handler for preemptive LAPIC NMI watchdog ticks
+// (vector 2 on `IST1`, HV-11 / NEW-14).
 //
-// In host mode `IF = 0` keeps external interrupts masked; while in guest mode
-// `INTERCEPT_INTR` intercepts the LAPIC timer tick as `VMEXIT_INTR` before
-// vector delivery. Installing an `iretq` gate at `WATCHDOG_IRQ_VECTOR` ensures
-// any stray delivery in host mode never triggers a platform reset.
+// When the hypervisor arms the LAPIC periodic timer in NMI delivery mode with
+// `INTERCEPT_NMI` enabled in the guest VMCB, a tick preempts even a `CLI`-hung
+// guest via `VMEXIT_NMI (0x61)` without interfering with guest PIC/APIC IRQs.
+// On `stgi` after `vmrun`, the CPU delivers vector 2 to this handler on `IST1`,
+// consuming the NMI cleanly via `iretq` with zero EOI required.
 #[cfg(all(feature = "amdsvm", target_arch = "x86_64"))]
 core::arch::global_asm!(
     ".global bareswap_host_watchdog_isr",
