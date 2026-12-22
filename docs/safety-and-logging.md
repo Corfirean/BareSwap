@@ -3,7 +3,9 @@
 This document specifies BareSwap's defense-in-depth protections against
 bricking, ESP corruption, filesystem/OS damage, and silent boot failures
 across all supported v1 OS combinations (**Windows + Linux**,
-**Linux + Linux**, **Windows + Windows**).
+**Linux + Linux**, **Windows + Windows**). The swap of two installed
+systems ([real-os-swap-design.md](real-os-swap-design.md)) covers
+Windows + Linux first; the other combinations follow later.
 
 ## 1. Threat Model & Non-Negotiable Invariants
 
@@ -118,16 +120,16 @@ BareSwap supports both hardware and software disk isolation:
 
 | Mode | Topology | Mechanism | Protection Level |
 | --- | --- | --- | --- |
-| **Mode A: Dedicated NVMe/SATA per OS** (Recommended) | Each OS has its own physical PCIe storage controller | Hide the inactive slot's PCIe device BDF (`bus:dev.fn`) via `PcieFilter` + initial BAR MMIO trapping (`BarTrapTable`) + AMD-Vi IOMMU 4-level I/O page tables with full 65,536-entry Device Table switching on slot swap (`iommu.rs`, pending bare-metal IVRS verification) | **ECAM + BAR MMIO + AMD-Vi I/O PT** (per-slot NVMe BDF list and full BAR size probing remain planned; verify IOMMU logs on target hardware) |
-| **Mode B: Shared Disk, Separate Partitions** | Both OSes share one physical NVMe/SSD | Pre-swap hook enforces: (1) block swap if any partition in `other_slot.partitions` is mounted RW; (2) flush all filesystems (`sync` / `FlushFileBuffers`); (3) unmount shared data volumes or block swap if busy; (4) ESP kept `ro` or unmounted during swap | **Software-enforced** — prevents dirty cache collisions |
+| **Mode A: Dedicated NVMe/SATA per OS** (pinned storage; strongest, needs two drives) | Each OS has its own physical PCIe storage controller | Hide the inactive slot's PCIe device BDF (`bus:dev.fn`) via `PcieFilter` + initial BAR MMIO trapping (`BarTrapTable`) + AMD-Vi IOMMU 4-level I/O page tables with full 65,536-entry Device Table switching on slot swap (`iommu.rs`, pending bare-metal IVRS verification) | **ECAM + BAR MMIO + AMD-Vi I/O PT** (per-slot NVMe BDF list and full BAR size probing remain planned; verify IOMMU logs on target hardware) |
+| **Mode B: Shared Disk, Separate Partitions** (default with one drive) | Both OSes share one physical NVMe/SSD; the controller is reset on every swap | Pre-swap hook enforces: (1) block swap if any partition in `other_slot.partitions` is mounted RW; (2) flush all filesystems (`sync` / `FlushFileBuffers`); (3) unmount shared data volumes or block swap if busy; (4) ESP kept `ro` or unmounted during swap | **Software-enforced** — prevents dirty cache collisions |
 
 ### 3.3 OS Combination Safety Matrix
 
 | Combination | Mandatory Blockers (Swap / Install Refused) | Automated Pre-Swap Actions | Warnings & Recovery |
 | --- | --- | --- | --- |
-| **Windows 11 + Linux** | 1. Windows Fast Startup (`HiberbootEnabled == 1`)<br>2. Windows Hibernation enabled (`hiberfil.sys` active)<br>3. Shared writable NTFS/ext4/exFAT partition mounted in both slots<br>4. Same GPU BDF assigned to both slots | Windows: `FlushFileBuffers` on all volumes, verify no shared volume mounted, notify tray, `SetSuspendState(FALSE, FALSE, FALSE)`<br>Linux: `sync`, verify `/boot/efi` is `ro` or unmounted, verify no shared partition mounted, `systemd-sleep` / `/sys/power/state` | **BitLocker**: warn that chainloading under HV alters TPM PCR4/PCR7; require user confirmation that BitLocker recovery key is backed up.<br>**Modern Standby (S0ix)**: detect via `powercfg /a`; require S3 support.<br>**Windows Update**: may rewrite `BootOrder` to put Windows first — non-destructive; agent detects drift and offers 1-click re-enable. |
-| **Linux + Linux** | 1. Shared `swap` partition (`swapon --show` overlap)<br>2. Shared writable data/root partition<br>3. Kernel `resume=` pointing to another slot's swap<br>4. Same GPU BDF assigned to both slots | `sync`, unmount/remount-ro `/boot/efi`, verify no shared mounts, trigger S3 via `/sys/power/state` | Kernel updates (`mkinitcpio`/`update-initramfs`/`grub-mkconfig`) stay isolated to each distro's own `/boot` and `\EFI\<distro>\`. |
-| **Windows + Windows** | 1. Fast Startup or Hibernation enabled on either install<br>2. Shared writable NTFS partition mounted in both installs<br>3. Shared BCD/ESP bootloader path without distinct boot entries<br>4. Same GPU BDF assigned to both slots | `FlushFileBuffers`, dismount any shared data volume, trigger S3 | Prefer Mode A (separate NVMe per Windows install) so each Windows instance has an independent EFI/BCD and cannot mount the other's `C:` volume. |
+| **Windows 11 + Linux** | 1. Windows Fast Startup (`HiberbootEnabled == 1`)<br>2. Windows Hibernation enabled (`hiberfil.sys` active)<br>3. Shared writable NTFS/ext4/exFAT partition mounted in both slots<br>4. Same pinned device (GPU or storage) assigned to both slots | Windows: `FlushFileBuffers` on all volumes, verify no shared volume mounted, notify tray, `SetSuspendState(FALSE, FALSE, FALSE)`<br>Linux: `sync`, verify `/boot/efi` is `ro` or unmounted, verify no shared partition mounted, `systemd-sleep` / `/sys/power/state` | **BitLocker**: warn that chainloading under HV alters TPM PCR4/PCR7; require user confirmation that BitLocker recovery key is backed up.<br>**Modern Standby (S0ix)**: detect via `powercfg /a`; require S3 support.<br>**Windows Update**: may rewrite `BootOrder` to put Windows first — non-destructive; agent detects drift and offers 1-click re-enable. |
+| **Linux + Linux** | 1. Shared `swap` partition (`swapon --show` overlap)<br>2. Shared writable data/root partition<br>3. Kernel `resume=` pointing to another slot's swap<br>4. Same pinned device (GPU or storage) assigned to both slots | `sync`, unmount/remount-ro `/boot/efi`, verify no shared mounts, trigger S3 via `/sys/power/state` | Kernel updates (`mkinitcpio`/`update-initramfs`/`grub-mkconfig`) stay isolated to each distro's own `/boot` and `\EFI\<distro>\`. |
+| **Windows + Windows** | 1. Fast Startup or Hibernation enabled on either install<br>2. Shared writable NTFS partition mounted in both installs<br>3. Shared BCD/ESP bootloader path without distinct boot entries<br>4. Same pinned device (GPU or storage) assigned to both slots | `FlushFileBuffers`, dismount any shared data volume, trigger S3 | Prefer Mode A (separate NVMe per Windows install) so each Windows instance has an independent EFI/BCD and cannot mount the other's `C:` volume. |
 
 ### 3.4 Watchdog & Power-Loss Safety
 - Every swap arms the hardware ACPI PM Timer watchdog (default 15 s

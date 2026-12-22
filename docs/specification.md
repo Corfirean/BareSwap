@@ -12,8 +12,11 @@ Linux distro), switchable in seconds without a full reboot:
 
 - Each OS boots normally (standard UEFI boot chain, no custom kernels).
 - Each OS runs as a guest of a thin hypervisor with a fixed RAM quota.
-- Each OS can own a GPU (PCIe device filtering) and its own disk
-  partitions; shared partitions are flagged as conflicts.
+- Devices are time-shared: the running OS owns every device, and each
+  device is reset when it changes owner. A device that cannot be reset
+  safely is pinned to one OS and hidden from the other (PCIe device
+  filtering). Disk partitions stay per OS; shared partitions are
+  flagged as conflicts. Details: [real-os-swap-design.md](real-os-swap-design.md).
 - Switching = "fake S3": the current OS believes it is sleeping; the
   hypervisor actually hands the machine to the other slot.
 - A watchdog guarantees that a failed swap rolls back to the previous OS.
@@ -22,7 +25,8 @@ Linux distro), switchable in seconds without a full reboot:
 
 - More than two OS slots.
 - Live migration of a running OS between slots.
-- GPU sharing between slots (assignment is exclusive).
+- Two OSes using one GPU at the same moment (devices are time-shared,
+  with a reset between owners).
 - Supporting OSes other than Windows and Linux guests.
 
 ## 2. Swap mechanics (the core trick)
@@ -67,8 +71,9 @@ Fallback path (no hypervisor / broken swap): plain UEFI boot via the
   `COMPLETION_WAIT` (`bareswap-hv::iommu`, HV-05; unit-tested, pending
   bare-metal IVRS verification).
 - ACPI interception: PM1a `SLP_EN` handling as described in §2.
-- PCIe filtering: hide the non-active GPU from the guest (ECAM
-  config-space virtualization), assign GPUs per profile.
+- PCIe filtering: hide pinned devices from the slot that does not own
+  them (ECAM config-space virtualization); reset shared devices on
+  every swap.
 - Watchdog & recovery: heartbeat protocol, rollback to the previous
   slot, cold-boot fallback via `BootNext`.
 
@@ -84,8 +89,8 @@ Fallback path (no hypervisor / broken swap): plain UEFI boot via the
   mailbox; performs platform hooks.
 - Tray popover (Tauri 2): OS list with status (active / sleeping in
   RAM / cold), RAM/GPU summary per OS, one-click Swap, hotkey to toggle.
-- Settings: RAM quota sliders, GPU/monitor binding, disk conflict
-  checks, log export.
+- Settings: RAM quota sliders, device pinning (and the monitor binding
+  of a pinned GPU), disk conflict checks, log export.
 - Status indicator: green = hypervisor active; yellow = fallback mode
   (only "reboot to UEFI" available).
 

@@ -27,6 +27,12 @@ How the pieces fit together. Product intent lives in
 +--------------------------+   +--------------------------+
 ```
 
+The diagram shows GPUs pinned per slot, as in the DEMO and LINUX
+modes. For two installed systems the default is time-sharing: every
+device belongs to the running slot and is reset on each swap, and only
+devices that cannot be reset are pinned
+([real-os-swap-design.md](real-os-swap-design.md)).
+
 Boot flow:
 
 1. UEFI firmware → BareSwap loader (first entry in `BootOrder`).
@@ -199,8 +205,11 @@ Quit). Popover hides on focus loss. Connects via `auto_client()`.
    slot) and enables the PM1a intercept.
 4. Agent triggers OS sleep; OS writes `SLP_EN|SLP_TYPE(S3)` to
    `PM1a_CNT_BLK`.
-5. Hypervisor intercepts: freeze current slot, resume target slot
-   (`VMRUN` with its VMCB), deliver an S3-resume event to the target.
+5. Hypervisor intercepts: parks every CPU in the host, keeps the
+   current slot's RAM frozen, resets every shared device, switches NPT
+   and IOMMU to the target, and enters the target at its S3 waking
+   vector with freshly initialised CPU state (or cold-boots it). Full
+   design: [real-os-swap-design.md](real-os-swap-design.md).
 6. Target OS heartbeats → watchdog moves to `Watching`.
 7. No heartbeat within the deadline → rollback: resume the previous
    slot, mark the failed one cold, notify the UI.

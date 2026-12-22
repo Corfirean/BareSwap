@@ -84,6 +84,14 @@ install BareSwap from the tray app and swap between the OSes.
 
 Goal: the AMD B650 target machine.
 
+The plan for swapping two installed systems is in
+[real-os-swap-design.md](real-os-swap-design.md) (draft, revised after
+review): Design A, SMP in real-OS mode (phase P1, HV-04), in
+[real-os-smp-design.md](real-os-smp-design.md); Design B, the swap path
+(P2-P4: memory partition, runtime services broker, slot 2 UEFI firmware,
+fake S3, shared-device reset, rollback); Design C, deferred hardening
+(virtual IOMMU, Secure Boot for slot 2, SMM policy).
+
 - [x] Real ACPI table parsing (`RSDP -> XSDT/RSDT -> FADT/DSDT/MCFG`) +
       hardware PM Timer clock (`bareswap-hv::acpi`).
 - [x] PCIe ECAM filtering (`bareswap-hv::pcie`): hide inactive GPU BDF
@@ -178,4 +186,5 @@ rollback path verified.
 
 ## Out of scope (v1)
 
-- Intel VT-x, more than two slots, GPU sharing, live migration.
+- Intel VT-x, more than two slots, two OSes using one GPU at the same
+  moment (time-sharing with a reset is in scope), live migration.
