@@ -52,6 +52,13 @@ pub enum InstallStep {
         /// Resulting `BootOrder` list.
         new_order: Vec<u16>,
     },
+    /// Register the elevated boot-guard confirmation task/service running
+    /// `bareswap-app --confirm-boot` from a protected machine-wide path (NEW-03).
+    RegisterBootConfirmService {
+        /// Machine-wide executable path (e.g. `C:\Program Files\BareSwap\bareswap-app.exe`
+        /// or `/usr/bin/bareswap-app`).
+        executable_path: String,
+    },
     /// Persist the [`BootBackup`] JSON so uninstall can restore `BootOrder`.
     WriteBootBackup {
         /// Local path where the backup JSON will be stored.
@@ -169,6 +176,13 @@ pub fn plan_install(
             label: BARESWAP_BOOT_LABEL.into(),
             efi_path: BARESWAP_ESP_PATH.into(),
         },
+        InstallStep::RegisterBootConfirmService {
+            executable_path: if cfg!(windows) {
+                r"C:\Program Files\BareSwap\bareswap-app.exe".into()
+            } else {
+                "/usr/bin/bareswap-app".into()
+            },
+        },
         InstallStep::SetBootNext { boot_id },
     ];
     let post_trial_steps = vec![InstallStep::PrependBootOrder { new_order }];
@@ -219,7 +233,7 @@ pub fn generate_windows_boot_confirm_task_xml(exe_path: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;");
     format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>BareSwap Boot Guard healthy-boot confirmation (resets UEFI fail_count)</Description>
@@ -258,7 +272,7 @@ pub fn generate_windows_boot_confirm_task_xml(exe_path: &str) -> String {
 /// unattended (NEW-03).
 #[must_use]
 pub fn generate_linux_boot_confirm_systemd_unit(exe_path: &str) -> String {
-    let clean = exe_path.replace(['\r', '\n'], "");
+    let clean = exe_path.replace(['\r', '\n', '"'], "");
     format!(
         "[Unit]\n\
 Description=BareSwap Boot Guard healthy-boot confirmation\n\
@@ -267,7 +281,7 @@ After=local-fs.target\n\
 [Service]\n\
 Type=oneshot\n\
 User=root\n\
-ExecStart={clean} --confirm-boot\n\
+ExecStart=\"{clean}\" --confirm-boot\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n"
@@ -294,7 +308,7 @@ mod tests {
         assert!(plan.warnings.is_empty());
         assert_eq!(plan.backup.created_boot_id, Some(0x0003));
         assert_eq!(plan.backup.original_boot_order, vec![0x0001, 0x0002]);
-        assert_eq!(plan.steps.len(), 5);
+        assert_eq!(plan.steps.len(), 6);
         assert_eq!(plan.post_trial_steps.len(), 1);
         assert!(matches!(
             plan.steps[2],
@@ -302,6 +316,10 @@ mod tests {
         ));
         assert!(matches!(
             plan.steps[4],
+            InstallStep::RegisterBootConfirmService { .. }
+        ));
+        assert!(matches!(
+            plan.steps[5],
             InstallStep::SetBootNext { boot_id: 0x0003 }
         ));
         assert!(matches!(
@@ -338,13 +356,14 @@ mod tests {
     fn boot_confirm_service_manifests_contain_system_and_confirm_flag() {
         let xml =
             generate_windows_boot_confirm_task_xml(r"C:\Program Files\BareSwap\bareswap-app.exe");
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
         assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
         assert!(xml.contains("<Arguments>--confirm-boot</Arguments>"));
         assert!(xml.contains("<BootTrigger>"));
 
         let unit = generate_linux_boot_confirm_systemd_unit("/usr/bin/bareswap-app");
         assert!(unit.contains("User=root"));
-        assert!(unit.contains("ExecStart=/usr/bin/bareswap-app --confirm-boot"));
+        assert!(unit.contains("ExecStart=\"/usr/bin/bareswap-app\" --confirm-boot"));
         assert!(unit.contains("Type=oneshot"));
     }
 }

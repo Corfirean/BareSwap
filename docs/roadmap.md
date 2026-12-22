@@ -107,47 +107,53 @@ Goal: the AMD B650 target machine.
       - Dedicated 4 KiB-aligned hypervisor `GDT`/`TSS64`/`IDT` with `IST1`
         fault isolation, non-resetting `WATCHDOG_IRQ_VECTOR` (`0xEE`), full
         `CS`/`DS`/`ES`/`SS`/`TR` reload (`host_env.rs`, HV-01), and dedicated
-        `RESERVED` host identity `CR3` (1 GiB 0..512 GiB or 2 MiB 0..4 GiB
-        fallback) wired in DEMO, LINUX, and REAL modes, plus HV `LoadedImage`
-        and backing-page protection in `ProtectedRanges` (HV-02, enforced
-        before NPT mapping in REAL mode).
+        `RESERVED` host identity `CR3` (1 GiB 0..512 GiB + high-MMIO GOP
+        mapping via `map_host_cr3_high_1gib`, or 2 MiB 0..4 GiB fallback)
+        wired in DEMO, LINUX, and REAL modes, plus HV `LoadedImage` and
+        backing-page protection in `ProtectedRanges` (HV-02; note: HV image
+        still resides in `EfiLoaderCode` until self-relocation into `RESERVED`).
       - Extended CPU state isolation (`ExtendedCpuState`: host `CR4.OSXSAVE`
         + `CPUID 0xD` size check, 64-byte-aligned `XSAVE64`/`XRSTOR64` +
         `XCR0` + `DR0..=DR3` + `IBPB` on swap, HV-13).
       - `MSRPM` isolation (`Msrpm::allow_safe_guest_msrs()` default-deny in
-        DEMO/LINUX; `Msrpm::allow_real_os_msrs()` in REAL single-OS mode so
-        architectural OS MSRs pass through without `#GP`, NEW-13) +
-        `emulate_msr_with_cr0` (HV-09/10) + CPUID/MSR Spectre bit filtering
+        DEMO/LINUX; `Msrpm::allow_real_os_msrs()` in REAL single-OS mode
+        passing safe OS MSR reads including `SYSCFG`/`TOP_MEM`/`HWCR` while
+        trapping SVM R/W and memory-routing/SMM writes, HV-09/NEW-13) +
+        `emulate_msr_with_cr0` (HV-10) + CPUID/MSR Spectre bit filtering
         (`IBRS`/`STIBP`/`STIBP_ALWAYS_ON`/`SSBD` masked; `WRMSR IA32_PRED_CMD`
         passes directly to hardware so guest IBPB executes natively, NEW-10).
       - Zero-aliasing low-1 MiB shadow (`NEW-01`), 4 KiB fallback on
         `SmallPageConflict` (`NEW-02`), dedicated `RESERVED` per-slot shadow
         LAPIC pages (`NEW-08`), separate per-slot NPT pools (`NEW-11`),
-        MCFG `start_bus..=end_bus` bounds + hidden PCIe BAR MMIO trapping
-        (`BarTrapTable`, HV-06), `PcieFilter` ECAM `#NPF` read/write
-        instruction decoding via AMD SVM Decode Assists with 4-level guest
-        `CR3` VA-walk fallback (HV-18 / NEW-12), consistent `gpu_pcie` BDF
-        hiding across DEMO and LINUX (HV-07 / NEW-09), and HV-private
-        `HvMailboxState` (HV-17).
-      - Hardware AMD-Vi IOMMU MMIO activation (`activate_iommu_unit` +
-        `submit_iommu_invalidate_all` with `RESERVED` Device Table, Command
-        Buffer, and Event Log when ACPI `IVRS` reports units, HV-05).
-      - Hardware preemptive LAPIC periodic watchdog timer (`arm_lapic_periodic_timer`
-        + `lapic_eoi` on `VMEXIT_INTR` + non-resetting `WATCHDOG_IRQ_VECTOR`
-        IDT gate in LINUX and REAL modes, HV-11).
-      - Multi-core SMP `INIT`/`SIPI` LAPIC ICR decoder + real-mode AP VMCB
-        builder (`decode_lapic_icr` + `init_ap_real_mode_vmcb`, HV-04; REAL
-        `chainload_under_hv` remains fail-closed gated to 1 CPU until
-        bare-metal AM5 SMP soak testing).
+        MCFG `start_bus..=end_bus` bounds + initial hidden-GPU BAR MMIO
+        trapping (`BarTrapTable`, HV-06), `PcieFilter` ECAM `#NPF` read/write
+        decoding (`8A`/`8B`/`66 8B`/`88`/`89`/`C6 /0`/`C7 /0`) via AMD SVM
+        Decode Assists with 4-level guest `CR3` VA-walk fallback (HV-18 /
+        NEW-12), `gpu_pcie` BDF hiding across DEMO and LINUX (HV-07), and
+        HV-private `HvMailboxState` (HV-17).
+      - AMD-Vi IOMMU full 2 MiB (65,536 DeviceID) `RESERVED` Device Table
+        switching (`switch_devtab_to_slot` + `INVALIDATE_IOMMU_ALL` +
+        `COMPLETION_WAIT` on every slot swap, blocking hidden GPU on Slot 2;
+        implemented & unit-tested, pending bare-metal IVRS verification,
+        HV-05 / NEW-15).
+      - Preemptive LAPIC periodic NMI watchdog timer in LINUX mode
+        (`INTERCEPT_NMI` + `arm_lapic_periodic_nmi_timer` + benign `iretq`
+        handler on host IDT vector 2 / `IST1`, zero guest IRQ interference;
+        REAL mode intentionally leaves the OS's LAPIC untouched, HV-11 / NEW-14).
+      - Multi-core SMP `INIT`/`SIPI` ICR decoder + real-mode AP VMCB builder
+        (`smp.rs`, unit-tested; REAL `chainload_under_hv` remains fail-closed
+        gated to 1 CPU pending bare-metal AM5 SMP bring-up, HV-04).
       - Direct Win32 `CallNtPowerInformation` + `SetSuspendState` FFI (with
         `SeShutdownPrivilege` / `SeSystemEnvironmentPrivilege` verified via
         `GetLastError() == 0`), CIM `Win32_EncryptableVolume` probes
-        (APP-02/11), headless `bareswap-app --confirm-boot` CLI + Windows
-        SYSTEM Task Scheduler XML & Linux systemd oneshot unit generators +
-        Reset Boot Guard UI button (NEW-03), fail-closed `os_family` UI
-        selector (APP-06), Rust-side swap confirmation (APP-05), corrupt
-        `profiles.json` blocking (APP-14), and two-phase `BootNext` trial ->
-        `BootOrder` install plan (APP-10).
+        (APP-02/11), headless `bareswap-app --confirm-boot` CLI, UTF-8 Windows
+        SYSTEM Task Scheduler XML & quoted Linux systemd unit generators
+        (planned in `InstallPlan::RegisterBootConfirmService` with NSIS
+        `perMachine` Program Files install; actual OS task registration is
+        manual/dry-run only), Reset Boot Guard UI button (NEW-03), fail-closed
+        `os_family` UI selector (APP-06), Rust-side swap confirmation (APP-05),
+        corrupt `profiles.json` blocking (APP-14), and two-phase `BootNext`
+        trial -> `BootOrder` install plan (APP-10).
 
 Exit criterion: daily-driver use on the target hardware with the
 rollback path verified.

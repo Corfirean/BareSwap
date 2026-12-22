@@ -84,16 +84,18 @@ machines from hardware access:
   `IoioExitInfo` decoder, `GuestRegs`, `HostState`, `enable_svm`,
   `platform_reset_cf9`, and `vmrun_full` (`VMSAVE`/`VMLOAD` + `VMRUN`)
   assembly trampoline behind the `amdsvm` feature (verified end-to-end in
-  4-CPU QEMU). Also provides hardware preemptive `INTERCEPT_INTR` /
-  `V_INTR_MASKING` and xAPIC periodic timer programming
-  (`arm_lapic_periodic_timer`, `lapic_eoi`, `compute_apic_timer_initial_count`).
+  4-CPU QEMU). Also provides `INTERCEPT_NMI` and xAPIC periodic NMI timer
+  programming (`arm_lapic_periodic_nmi_timer`, `compute_apic_timer_initial_count`,
+  wired in LINUX mode with benign host IDT vector 2 / `IST1` `iretq`; REAL
+  mode leaves the OS's LAPIC untouched).
 - `iommu`: ACPI `IVRS` parser (`IVHD` `0x10`/`0x11`/`0x40` with MMIO
   deduplication; wired in `discover_acpi()` so discovered IOMMU MMIO
   apertures are added to `ProtectedRanges`), dedicated 4-level AMD-Vi
   I/O Page Table builder (`build_iommu_io_pt` with `Next Level` + `IR` +
-  `IW` on every level), 256-bit AMD-Vi `Dte` + `DEVTAB_BASE`/`CMDBUF_BASE`/
-  `EVTBUF_BASE` encoders, invalidation command builders, and hardware
-  MMIO activation (`activate_iommu_unit`, `submit_iommu_invalidate_all`).
+  `IW` on every level), 256-bit AMD-Vi `Dte` + full 2 MiB (65,536 DeviceID)
+  `switch_devtab_to_slot` + `INVALIDATE_IOMMU_ALL`/`COMPLETION_WAIT` and
+  hardware MMIO activation (`activate_iommu_unit`, `submit_iommu_invalidate_and_wait`;
+  unit-tested, pending bare-metal IVRS hardware verification).
 - `host_env`: 4 KiB-aligned hypervisor host `GDT`, 104-byte `Tss64`
   (`IST1` `#DF`/`NMI`), 256-entry `IDT` with non-resetting
   `WATCHDOG_IRQ_VECTOR` (`0xEE`), dedicated `RESERVED` host `CR3` loader

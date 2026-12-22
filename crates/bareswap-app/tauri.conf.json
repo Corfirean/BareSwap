@@ -29,6 +29,11 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine"
+      }
+    }
   }
 }

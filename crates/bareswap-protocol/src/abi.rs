@@ -8,8 +8,9 @@
 //! freezes the current OS instead of powering off, then hands control to the
 //! target OS wake vector.
 //!
-//! Wired end-to-end via `VMMCALL` and the 4 KiB shared-page mailbox in
-//! `bareswap-uefi`, `drivers/linux`, and `drivers/windows`.
+//! Wired via `VMMCALL` and the 4 KiB shared-page mailbox in `bareswap-uefi`
+//! (DEMO/LINUX modes; REAL-mode mailbox dispatch is pending), `drivers/linux`,
+//! and `drivers/windows`.
 
 use crate::{FRAME_SIZE, MAGIC, PROTOCOL_VERSION};
 

@@ -13,7 +13,8 @@
 //! | 0xC0   | 64 B | reserved / future mailboxes       |
 //!
 //! Exposed to user-mode agents via `/dev/bareswap` (`drivers/linux`) and
-//! `\\.\BareSwap` (`drivers/windows`) kernel mailbox drivers.
+//! `\\.\BareSwap` (`drivers/windows`) kernel mailbox drivers (DEMO/LINUX
+//! hypervisor mailbox active; REAL-mode mailbox dispatch is pending).
 
 use crate::MAGIC;
 

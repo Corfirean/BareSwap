@@ -62,8 +62,10 @@ Fallback path (no hypervisor / broken swap): plain UEFI boot via the
   to its quota; overlapping reservations are rejected.
 - Nested page tables (AMD NPT): each guest sees only its own RAM slice
   plus allowed MMIO; when ACPI `IVRS` reports AMD-Vi IOMMU hardware,
-  4-level AMD-Vi I/O page tables and `RESERVED` Device Tables are
-  activated per unit (`bareswap-hv::iommu`, HV-05).
+  4-level AMD-Vi I/O page tables and a full 2 MiB (65,536-entry) `RESERVED`
+  Device Table are switched per slot with `INVALIDATE_IOMMU_ALL` +
+  `COMPLETION_WAIT` (`bareswap-hv::iommu`, HV-05; unit-tested, pending
+  bare-metal IVRS verification).
 - ACPI interception: PM1a `SLP_EN` handling as described in §2.
 - PCIe filtering: hide the non-active GPU from the guest (ECAM
   config-space virtualization), assign GPUs per profile.
