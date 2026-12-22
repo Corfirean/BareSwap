@@ -1,78 +1,147 @@
 # BareSwap
 
-> Switch between two full OS installations (e.g. Windows + Linux) on one
-> machine in seconds — without rebooting through firmware.
+[![CI](https://github.com/Corfirean/BareSwap/actions/workflows/ci.yml/badge.svg)](https://github.com/Corfirean/BareSwap/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-**Status: stage 1 (prototype skeleton).** Nothing here boots a real swap
-yet; the repository contains the architecture, the wire protocol, and
-compile-ready stubs for every component. See [docs/roadmap.md](docs/roadmap.md).
+Two operating systems on one PC, and you switch between them the way you
+would put a laptop to sleep and wake it up. No reboot, no firmware menu,
+and the OS you leave keeps its open windows in RAM.
 
-## The idea
+BareSwap is a small UEFI hypervisor for AMD CPUs, plus a tray app that
+asks it to swap.
 
-BareSwap installs a thin type-1 hypervisor (AMD-V/SVM) on the EFI System
-Partition. Both OSes keep booting normally, but each one runs inside its
-own VM with a strict RAM quota. Switching OSes does not reboot the
-machine:
+> **Status: research prototype.** Two Linux kernels already boot and swap
+> back and forth under the hypervisor, in QEMU and on a real AMD B650
+> board. Swapping two installed systems (Windows and Linux) is not done
+> yet. Please don't install this on a machine you depend on.
 
-1. The tray agent requests a swap and tells the current OS to enter S3.
-2. The OS writes `SLP_EN` to the ACPI PM1 control block.
-3. The hypervisor intercepts that write, freezes the current OS (its RAM
-   stays allocated to it), and wakes the target slot instead.
-4. A watchdog rolls back to the previous OS if the target never checks in.
+## How it works
 
-The result feels like `Ctrl+Alt+F2`, but with two complete operating
-systems, each with its own GPU and RAM budget.
+The hypervisor starts from the EFI System Partition before either OS.
+Each OS then boots as usual, but inside its own "slot": a fixed share of
+RAM, its own GPU and its own disk.
 
-## Workspace layout
+A swap goes like this:
 
-| Crate | Target | Purpose |
-|---|---|---|
-| `crates/bareswap-protocol` | `no_std` | Wire ABI: hypercall frames, status codes, shared page |
-| `crates/bareswap-hv` | `no_std` | Hypervisor core: E820, slot allocation, watchdog, UART, SVM/NPT stubs, ACPI intercept logic |
-| `crates/bareswap-uefi` | `x86_64-unknown-uefi` | UEFI app: console/COM banner, `BootOrder` dump (ESP scan lands in stage 3) |
-| `crates/bareswap-agent` | std | OS-side agent: hypervisor client, OS profiles, platform hooks |
-| `crates/bareswap-app` | std | Tauri 2 tray application (popover UI, menu, status) |
+1. You press **Swap** in the tray app.
+2. The app puts the current OS to sleep (ACPI S3), just like the Sleep
+   button does.
+3. The hypervisor catches the moment the OS writes to the sleep register.
+   Instead of powering down, it freezes that slot, leaving its memory where
+   it is, and resumes the other one.
+4. If the other OS doesn't check in within a few seconds, a watchdog
+   switches back.
 
-## Building
-
-The toolchain is pinned in `rust-toolchain.toml` (nightly, needed for the
-`x86_64-unknown-uefi` target and edition 2024).
-
-```sh
-# host crates (protocol, hv, agent, app)
-cargo build --workspace
-cargo test --workspace
-
-# UEFI application
-cargo build -p bareswap-uefi --target x86_64-unknown-uefi
-
-# tray app (Windows)
-cargo build -p bareswap-app
+```
+          ┌──────────── RAM ────────────┐
+          │   Slot 1         Slot 2     │
+          │  (Windows)      (Linux)     │
+          │   running       frozen      │
+          └──────┬───────────────┬──────┘
+                 │  fake S3 ⇄    │
+        ┌────────┴───────────────┴────────┐
+        │   BareSwap hypervisor (AMD-V)   │
+        │ NPT · IOMMU · PCIe filter · WDT │
+        └─────────────────────────────────┘
+                     UEFI firmware
 ```
 
-A QEMU-based smoke test for the UEFI app lives in
-[`proto/stage1/`](proto/stage1/README.md).
+Each slot sees only its own memory (nested page tables) and its own
+devices. The PCIe filter hides the other slot's GPU and NVMe drive, and
+the IOMMU keeps those devices from reaching the slot's RAM through DMA.
+
+## What works today
+
+| Area | State |
+|---|---|
+| Hypervisor core: SVM, nested paging, per-slot memory | Works in QEMU and on real hardware |
+| Freeze one slot and resume the other (fake S3) | Works in QEMU with test guests |
+| Two Alpine Linux kernels swapping live | Works in QEMU and on Ryzen 7 7700X / B650 |
+| Watchdog with automatic rollback | Works in QEMU |
+| Hiding devices from a slot (ECAM, CF8/CFC, BARs) | Works in QEMU |
+| AMD-Vi IOMMU isolation | Written and unit-tested, not yet checked on hardware |
+| Boot guard: Esc to skip, fail counter, fallback to your OS | Works on real hardware |
+| Tray app, safety checks, install plan | Works. Writing the firmware boot order is still manual |
+| Swapping two installed systems (Windows + Linux) | Not done |
+| Multi-core guests in the real-OS mode | Not done. That mode runs on one CPU |
+
+The full checklist is in [docs/roadmap.md](docs/roadmap.md).
+
+## Requirements
+
+- An AMD CPU with SVM (AMD-V). Intel VT-x is not supported.
+- Rust nightly. The exact version is pinned in `rust-toolchain.toml`, and
+  rustup installs it on first build.
+- For testing: QEMU and OVMF firmware images.
+
+## Build
+
+```sh
+cargo build --workspace        # host crates and the tray app
+cargo test --workspace
+
+cargo build --release -p bareswap-uefi --target x86_64-unknown-uefi
+# -> target/x86_64-unknown-uefi/release/bareswap-uefi.efi
+```
+
+## Try it in QEMU
+
+Put `OVMF_CODE.fd` and `OVMF_VARS.fd` into `proto/stage1/ovmf/`, then:
+
+```powershell
+# hypervisor self-test: slot isolation, fake S3 swap, watchdog
+.\proto\stage1\test-qemu.ps1 -TrustOnFirstUse
+
+# two Linux kernels swapping under the hypervisor
+.\proto\stage1\test-qemu.ps1 -Linux -TrustOnFirstUse
+```
+
+The Linux test also needs a kernel: download Alpine's `vmlinuz-virt` and
+save it as `proto/stage1/work/vmlinuz`. The test builds the tiny initrd
+itself.
+
+`-TrustOnFirstUse` records the SHA-256 of the firmware and the kernel on
+the first run, and later runs refuse files that don't match. Drop the flag
+once the hashes are pinned. Details and the
+expected output are in [docs/prototype-stage1.md](docs/prototype-stage1.md).
+
+## Try it on real hardware
+
+Use a spare USB stick. Don't touch the internal disk. The steps are in
+[docs/hardware-bringup.md](docs/hardware-bringup.md). By default the app
+does nothing risky: unless `config.json` explicitly enables a demo, it
+just boots your normal OS. Holding Esc during start-up skips the
+hypervisor entirely.
+
+## Repository layout
+
+| Path | What's inside |
+|---|---|
+| `crates/bareswap-protocol` | Hypercall ABI shared by every part. No dependencies |
+| `crates/bareswap-hv` | Hypervisor core (`no_std`): paging, SVM, IOMMU, PCIe, ACPI, watchdog |
+| `crates/bareswap-uefi` | UEFI application that loads the hypervisor and starts the slots |
+| `crates/bareswap-agent` | OS-side library: profiles, safety checks, install plan, platform hooks |
+| `crates/bareswap-app` | Tauri 2 tray app |
+| `drivers/` | Small Linux and Windows drivers that pass requests to the hypervisor |
+| `proto/stage1/` | QEMU scripts and helpers that build the test disk image |
+| `docs/` | Specification, architecture, roadmap, safety notes |
 
 ## Documentation
 
-- [docs/specification.md](docs/specification.md) — full product specification
-- [docs/architecture.md](docs/architecture.md) — how the pieces fit together
-- [docs/roadmap.md](docs/roadmap.md) — the four delivery stages
-- [AGENTS.md](AGENTS.md) — rules for AI coding agents working in this repo
-- [CONTRIBUTING.md](CONTRIBUTING.md) — commit style, testing, review guide
+- [Specification](docs/specification.md): what BareSwap should do and why
+- [Architecture](docs/architecture.md): how the pieces fit together
+- [Roadmap](docs/roadmap.md): what's done and what's next
+- [Safety and logging](docs/safety-and-logging.md): how it avoids bricking your machine
+- [Hardware bring-up](docs/hardware-bringup.md): first boot on a real PC
 
-## Safety note
+## Contributing
 
-BareSwap touches hypervisor state, NVRAM boot variables and OS power
-management. Until stage 4 it is a research prototype: **do not install it
-on a machine you care about.** The QEMU prototype path is the supported
-one.
+Issues and pull requests are welcome. Before you open a PR, read
+[CONTRIBUTING.md](CONTRIBUTING.md); the short version is: `cargo fmt`,
+clippy with no warnings, tests passing, Conventional Commits. If you use
+an AI coding agent, point it at [AGENTS.md](AGENTS.md).
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE),
 at your option.
